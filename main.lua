@@ -188,6 +188,11 @@ local S = {
         maxRange = 50,
         autoEquipWeapon = false,
         autoM1 = true,
+        fastM1 = true,
+        instaKill = false,
+        instaKillThreshold = 80,
+        instaKillMethod = "Health (0)",
+        instaKillRange = 150,
         autoCritical = false,
         autoSkills = false,
         autoExecute = false,
@@ -1604,21 +1609,26 @@ do
                     hrp.AssemblyLinearVelocity = Vector3.zero
                     hrp.AssemblyAngularVelocity = Vector3.zero
                     hrp.CFrame = belowCF
-                    local equipped = char:GetAttribute("Equipped") == true
-                    if equipped then
-                        fireCharRemote("Toolbar", "Attack", true, false, false)
-                        task.wait(0.05)
-                        fireCharRemote("Toolbar", "M1", false)
+                    if S.farm.fastM1 and S._fastM1 then
+                        S._fastM1.markCombat(0.45)
+                        S._fastM1.firePulse(char)
                     else
-                        fireCharRemote("Attack", true, false, false, nil, false, nil, nil)
-                        task.wait(0.05)
-                        fireCharRemote("Attack", false)
+                        local equipped = char:GetAttribute("Equipped") == true
+                        if equipped then
+                            fireCharRemote("Toolbar", "Attack", true, false, false)
+                            task.wait(0.05)
+                            fireCharRemote("Toolbar", "M1", false)
+                        else
+                            fireCharRemote("Attack", true, false, false, nil, false, nil, nil)
+                            task.wait(0.05)
+                            fireCharRemote("Attack", false)
+                        end
                     end
                     if os.clock() - lastCommSkillAt >= 1.5 and S._useSkills then
                         lastCommSkillAt = os.clock()
                         pcall(S._useSkills)
                     end
-                    task.wait(0.1)
+                    task.wait(S.farm.fastM1 and 0.04 or 0.1)
                     return
                 end
             end
@@ -2005,9 +2015,334 @@ function S._ensureWeaponEquipped(char)
     end
 end
 
+-- Fast M1 (Zero-Gap Chaining): removes blocking M1 wait & chains instantly on ServerState -> Idle
+do
+    local fm = {
+        lastPulseAt = 0,
+        inCombatUntil = 0,
+        lmbHeld = false,
+        charConn = nil,
+    }
+    S._fastM1 = fm
+
+    local function isReadyState(st)
+        return st == nil or st == "Idle" or st == "Sprinting" or st == "Dashing"
+    end
+
+    function fm.markCombat(duration)
+        local untilAt = os.clock() + (duration or 0.45)
+        if untilAt > fm.inCombatUntil then
+            fm.inCombatUntil = untilAt
+        end
+    end
+
+    function fm.firePulse(char, minGap)
+        char = char or getChar()
+        if not char then return false end
+        local now = os.clock()
+        if (now - fm.lastPulseAt) < (minGap or 0.035) then
+            return false
+        end
+        if now < (S.parry.parryingUntil or 0) then
+            return false
+        end
+        local hum = getHum(char)
+        if not hum or hum.Health <= 0 then return false end
+        local st = char:GetAttribute("ServerState")
+        if not isReadyState(st) then return false end
+
+        fm.lastPulseAt = now
+        local equipped = char:GetAttribute("Equipped") == true
+        if equipped then
+            fireCharRemote("Toolbar", "Attack", true, false, false)
+            task.delay(0.02, function()
+                if S.live and not S.unloading and E.FourBluesLoadEpoch == loadEpoch then
+                    fireCharRemote("Toolbar", "M1", false)
+                end
+            end)
+        else
+            fireCharRemote("Attack", true, false, false, nil, false, nil, nil)
+            task.delay(0.02, function()
+                if S.live and not S.unloading and E.FourBluesLoadEpoch == loadEpoch then
+                    fireCharRemote("Attack", false)
+                end
+            end)
+        end
+        return true
+    end
+
+    local function shouldAutoChain(char)
+        if not (S.live and not S.unloading and E.FourBluesLoadEpoch == loadEpoch and S.farm.fastM1) then
+            return false
+        end
+        if S.farm.healingNow then
+            return false
+        end
+        local now = os.clock()
+        if now < (S.parry.parryingUntil or 0) then
+            return false
+        end
+        if S.farm.autoM1 and now <= fm.inCombatUntil then
+            return true
+        end
+        if fm.lmbHeld then
+            if not UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1) then
+                fm.lmbHeld = false
+                return false
+            end
+            if UserInputService:GetFocusedTextBox() ~= nil then
+                return false
+            end
+            if char and char:GetAttribute("FishingReeling") == true then
+                return false
+            end
+            if S.fishing and S.fishing.enabled then
+                return false
+            end
+            return true
+        end
+        return false
+    end
+
+    local function attachCharWatcher(char)
+        if fm.charConn then
+            pcall(function() fm.charConn:Disconnect() end)
+            fm.charConn = nil
+        end
+        if not char then return end
+        fm.charConn = addConn(char:GetAttributeChangedSignal("ServerState"):Connect(function()
+            if not shouldAutoChain(char) then return end
+            local st = char:GetAttribute("ServerState")
+            if isReadyState(st) then
+                fm.firePulse(char, 0.035)
+            end
+        end))
+    end
+
+    addConn(UserInputService.InputBegan:Connect(function(input, gameProcessed)
+        if not S.live or S.unloading then return end
+        if input.UserInputType == Enum.UserInputType.MouseButton1 then
+            if not gameProcessed and UserInputService:GetFocusedTextBox() == nil then
+                fm.lmbHeld = true
+                -- Let the game's own InputHandler send the initial click cleanly
+                fm.lastPulseAt = os.clock()
+            end
+        end
+    end))
+
+    addConn(UserInputService.InputEnded:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 then
+            fm.lmbHeld = false
+        end
+    end))
+
+    addConn(UserInputService.WindowFocusReleased:Connect(function()
+        fm.lmbHeld = false
+    end))
+
+    if LocalPlayer.Character then
+        attachCharWatcher(LocalPlayer.Character)
+    end
+    addConn(LocalPlayer.CharacterAdded:Connect(function(char)
+        fm.lmbHeld = false
+        attachCharWatcher(char)
+    end))
+
+    spawnLoop("FastM1Chain", function()
+        local char = getChar()
+        if shouldAutoChain(char) then
+            if char and isReadyState(char:GetAttribute("ServerState")) then
+                -- Fallback poll uses 0.14s guard so we don't spam during server RTT
+                fm.firePulse(char, 0.14)
+            end
+            task.wait(0.04)
+        else
+            task.wait(0.15)
+        end
+    end)
+end
+
+-- Network-Ownership InstaKill: only triggers when local client owns the mob assembly & HP% <= threshold
+do
+    local ik = {
+        kills = 0,
+        ownedNearby = 0,
+        totalNearby = 0,
+        status = "Off",
+        lastSimPulseAt = 0,
+        lastKillAt = setmetatable({}, { __mode = "k" }),
+    }
+    S._instaKill = ik
+
+    local hasNetOwner = type(isnetworkowner) == "function"
+    local hasSetHidden = type(sethiddenproperty) == "function"
+    local hasSetSim = type(setsimulationradius) == "function"
+
+    local function claimSimulationRadius()
+        if not (S.live and not S.unloading and S.farm.instaKill) then return end
+        local now = os.clock()
+        if (now - ik.lastSimPulseAt) < 0.25 then return end
+        ik.lastSimPulseAt = now
+        if hasSetHidden then
+            pcall(sethiddenproperty, LocalPlayer, "SimulationRadius", 1000)
+        end
+        if hasSetSim then
+            pcall(setsimulationradius, 1000, 1000)
+        end
+    end
+
+    function ik.isOwned(mob)
+        if not hasNetOwner or not mob or not mob.Parent then return false end
+        local part = mob:FindFirstChild("HumanoidRootPart")
+            or mob.PrimaryPart
+            or mob:FindFirstChild("Torso")
+            or mob:FindFirstChild("UpperTorso")
+            or mob:FindFirstChild("Head")
+        if not (part and part:IsA("BasePart") and not part.Anchored) then
+            return false
+        end
+        local ok, owned = pcall(isnetworkowner, part)
+        return ok and owned == true
+    end
+
+    local function executeKillAction(mob, hrp, hum)
+        local method = tostring(S.farm.instaKillMethod or "Health (0)")
+        local voidY = (tonumber(Workspace.FallenPartsDestroyHeight) or -5000) - 150
+
+        if method == "Void (-5000)" then
+            if hrp and hrp.Parent then
+                pcall(function()
+                    hrp.AssemblyLinearVelocity = Vector3.new(0, -1000, 0)
+                    hrp.CFrame = CFrame.new(hrp.Position.X, voidY, hrp.Position.Z)
+                end)
+            end
+        elseif method == "Hybrid (Health + Void)" then
+            pcall(function()
+                hum.Health = 0
+                hum:ChangeState(Enum.HumanoidStateType.Dead)
+            end)
+            task.delay(0.25, function()
+                if not (S.live and not S.unloading and E.FourBluesLoadEpoch == loadEpoch and S.farm.instaKill) then return end
+                if mob and mob.Parent and hrp and hrp.Parent and isEntityAlive(mob) and ik.isOwned(mob) then
+                    pcall(function()
+                        hrp.AssemblyLinearVelocity = Vector3.new(0, -1000, 0)
+                        hrp.CFrame = CFrame.new(hrp.Position.X, voidY, hrp.Position.Z)
+                    end)
+                end
+            end)
+        else
+            pcall(function()
+                hum.Health = 0
+                hum:ChangeState(Enum.HumanoidStateType.Dead)
+            end)
+        end
+    end
+
+    function ik.tryKill(mob)
+        if not (S.live and not S.unloading and S.farm.instaKill) then return false end
+        if not mob or not mob.Parent then return false end
+        if not isMobEntity(mob) or not isEntityAlive(mob) then return false end
+        if S.farm.ignoreOthersPrivate and isForeignPrivateMob(mob) then return false end
+        if S._faction and S._faction.shouldSkipMob and S._faction.shouldSkipMob(mob, false) then return false end
+
+        local hum = mob:FindFirstChildOfClass("Humanoid")
+        local hrp = mob:FindFirstChild("HumanoidRootPart") or mob.PrimaryPart
+        if not (hum and hrp and hum.MaxHealth > 0 and hum.Health > 0) then return false end
+
+        local thresh = math.clamp(tonumber(S.farm.instaKillThreshold) or 80, 1, 100)
+        local hpPct = (hum.Health / hum.MaxHealth) * 100
+        if thresh < 100 then
+            if hpPct > thresh or hum.Health >= hum.MaxHealth then
+                return false
+            end
+        end
+
+        if not ik.isOwned(mob) then
+            return false
+        end
+
+        local now = os.clock()
+        if (now - (ik.lastKillAt[mob] or 0)) < 0.45 then
+            return false
+        end
+        ik.lastKillAt[mob] = now
+
+        executeKillAction(mob, hrp, hum)
+        ik.kills = ik.kills + 1
+        ik.status = "Killed " .. tostring(mob:GetAttribute("IngameName") or mob:GetAttribute("MobType") or mob.Name)
+        return true
+    end
+
+    addConn(RunService.Heartbeat:Connect(function()
+        if S.farm.instaKill then
+            claimSimulationRadius()
+        end
+    end))
+
+    spawnLoop("InstaKillLoop", function()
+        if not S.farm.instaKill then
+            ik.status = "Off"
+            ik.ownedNearby = 0
+            ik.totalNearby = 0
+            task.wait(0.4)
+            return
+        end
+
+        if not hasNetOwner then
+            ik.status = "No isnetworkowner API"
+            task.wait(1.0)
+            return
+        end
+
+        local myHrp = getHRP()
+        local ent = Workspace:FindFirstChild("Entities")
+        if not (myHrp and ent) then
+            ik.status = "Waiting character"
+            task.wait(0.3)
+            return
+        end
+
+        local range = math.max(20, tonumber(S.farm.instaKillRange) or 150)
+        local ownedCount = 0
+        local totalCount = 0
+        local killedAny = false
+
+        for _, m in ipairs(ent:GetChildren()) do
+            if isMobEntity(m) and isEntityAlive(m) then
+                local mPos = getModelPosition(m)
+                if mPos and (mPos - myHrp.Position).Magnitude <= range then
+                    totalCount = totalCount + 1
+                    if ik.isOwned(m) then
+                        ownedCount = ownedCount + 1
+                        if ik.tryKill(m) then
+                            killedAny = true
+                        end
+                    end
+                end
+            end
+        end
+
+        ik.ownedNearby = ownedCount
+        ik.totalNearby = totalCount
+        if not killedAny then
+            if ownedCount > 0 then
+                ik.status = string.format("Ready (<=%d%%)", math.floor(tonumber(S.farm.instaKillThreshold) or 80))
+            elseif totalCount > 0 then
+                ik.status = "Server-Owned (0 owned)"
+            else
+                ik.status = "Scanning..."
+            end
+        end
+        task.wait(0.12)
+    end)
+end
+
 -- Shared combat execution used by Auto Farm, Auto Boss, and Auto Main Story
 local function executeCombatRotation(char, forceSkills)
     if not char then return end
+    if S.farm.fastM1 and S._fastM1 then
+        S._fastM1.markCombat(0.45)
+    end
     local st = char:GetAttribute("ServerState")
     local canAct = (os.clock() >= (S.parry.parryingUntil or 0))
         and (st == nil or st == "Idle" or st == "Dashing" or st == "Sprinting")
@@ -2019,7 +2354,9 @@ local function executeCombatRotation(char, forceSkills)
 
     local equipped = char:GetAttribute("Equipped") == true
     if S.farm.autoM1 then
-        if equipped then
+        if S.farm.fastM1 and S._fastM1 then
+            S._fastM1.firePulse(char, 0.035)
+        elseif equipped then
             fireCharRemote("Toolbar", "Attack", true, false, false)
             task.wait(0.05)
             fireCharRemote("Toolbar", "M1", false)
@@ -2169,10 +2506,13 @@ spawnLoop("AutoFarm", function()
 
     local tPos = getModelPosition(currentFarmTarget)
     if tPos and (hrp.Position - tPos).Magnitude <= ((S.farm.distance or 8) + 8) then
+        if S.farm.instaKill and S._instaKill then
+            S._instaKill.tryKill(currentFarmTarget)
+        end
         executeCombatRotation(char, false)
     end
 
-    task.wait(0.12)
+    task.wait(S.farm.fastM1 and 0.04 or 0.12)
 end)
 
 -- ============================================================================
@@ -6786,20 +7126,25 @@ spawnLoop("AutoShipFarm", function()
                     local hpVal = tHum and math.floor(tHum.Health) or 0
                     S.ship.status = string.format("Under-Farming: %s (%d HP)", mobLabel, hpVal)
 
-                    if (os.clock() - lastAttackAt) >= 0.15 then
+                    if (os.clock() - lastAttackAt) >= (S.farm.fastM1 and 0.04 or 0.15) then
                         lastAttackAt = os.clock()
                         if isEntityDowned(target) then
                             fireCharRemote("Execute")
                         else
-                            local equipped = char:GetAttribute("Equipped") == true
-                            if equipped then
-                                fireCharRemote("Toolbar", "Attack", true, false, false)
-                                task.wait(0.035)
-                                fireCharRemote("Toolbar", "M1", false)
+                            if S.farm.fastM1 and S._fastM1 then
+                                S._fastM1.markCombat(0.45)
+                                S._fastM1.firePulse(char, 0.035)
                             else
-                                fireCharRemote("Attack", true, false, false, nil, false, nil, nil)
-                                task.wait(0.035)
-                                fireCharRemote("Attack", false)
+                                local equipped = char:GetAttribute("Equipped") == true
+                                if equipped then
+                                    fireCharRemote("Toolbar", "Attack", true, false, false)
+                                    task.wait(0.035)
+                                    fireCharRemote("Toolbar", "M1", false)
+                                else
+                                    fireCharRemote("Attack", true, false, false, nil, false, nil, nil)
+                                    task.wait(0.035)
+                                    fireCharRemote("Attack", false)
+                                end
                             end
                             if S.farm.autoCritical then
                                 fireCharRemote("Critical", true)
@@ -7201,20 +7546,25 @@ local function fightIslandBossUnder(boss, bossLabel, keepGoing)
             local hpMax = tHum and math.floor(tHum.MaxHealth) or 0
             S.islandBoss.status = string.format("Fighting %s (%d/%d HP)", bossLabel, hpCur, hpMax)
 
-            if (os.clock() - lastHitAt) >= 0.14 then
+            if (os.clock() - lastHitAt) >= (S.farm.fastM1 and 0.04 or 0.14) then
                 lastHitAt = os.clock()
                 if boss:GetAttribute("ServerState") == "Unconscious" then
                     fireCharRemote("Execute")
                 else
-                    local equipped = char:GetAttribute("Equipped") == true
-                    if equipped then
-                        fireCharRemote("Toolbar", "Attack", true, false, false)
-                        task.wait(0.035)
-                        fireCharRemote("Toolbar", "M1", false)
+                    if S.farm.fastM1 and S._fastM1 then
+                        S._fastM1.markCombat(0.45)
+                        S._fastM1.firePulse(char, 0.035)
                     else
-                        fireCharRemote("Attack", true, false, false, nil, false, nil, nil)
-                        task.wait(0.035)
-                        fireCharRemote("Attack", false)
+                        local equipped = char:GetAttribute("Equipped") == true
+                        if equipped then
+                            fireCharRemote("Toolbar", "Attack", true, false, false)
+                            task.wait(0.035)
+                            fireCharRemote("Toolbar", "M1", false)
+                        else
+                            fireCharRemote("Attack", true, false, false, nil, false, nil, nil)
+                            task.wait(0.035)
+                            fireCharRemote("Attack", false)
+                        end
                     end
                     if S.farm.autoCritical then
                         fireCharRemote("Critical", true)
@@ -7837,7 +8187,11 @@ do
         S.haki.autoEmission = false
         S.faction.autoArrestDownedPirates = false
         S.faction.autoRepeatable = false
+        S.farm.instaKill = false
         if S.library and S.library.Toggles then
+            if S.library.Toggles.FBInstaKill then
+                pcall(function() S.library.Toggles.FBInstaKill:SetValue(false) end)
+            end
             if S.library.Toggles.FBAutoEmission then
                 pcall(function() S.library.Toggles.FBAutoEmission:SetValue(false) end)
             end
@@ -11584,6 +11938,12 @@ local function buildUI()
         Default = true,
         Callback = function(v) S.farm.autoM1 = v end,
     })
+    bossBox:AddToggle("FBFastM1", {
+        Text = "Fast M1 (Zero-Gap)",
+        Default = true,
+        Tooltip = "Removes M1 client wait and chains the next swing the instant ServerState returns to Idle (speeds up Auto Farm & manual Hold-LMB).",
+        Callback = function(v) S.farm.fastM1 = v end,
+    })
     bossBox:AddToggle("FBAutoCrit", {
         Text = "Auto Critical (R)",
         Default = false,
@@ -11603,6 +11963,40 @@ local function buildUI()
         Text = "Auto Execute",
         Default = false,
         Callback = function(v) S.farm.autoExecute = v end,
+    })
+    bossBox:AddDivider("InstaKill (Network Ownership)")
+    S._factionUI.instaKillStatus = bossBox:AddLabel("InstaKill: Off | Owned: 0/0 | Kills: 0", true)
+    bossBox:AddToggle("FBInstaKill", {
+        Text = "InstaKill (Owned Mobs)",
+        Default = false,
+        Tooltip = "Instantly kills mobs whose Network Ownership is on your client once their HP% drops to or below the threshold. Skips server-owned mobs to avoid client desync.",
+        Callback = function(v) S.farm.instaKill = v end,
+    })
+    bossBox:AddSlider("FBInstaKillThreshold", {
+        Text = "InstaKill HP Threshold",
+        Default = 80,
+        Min = 10,
+        Max = 100,
+        Rounding = 0,
+        Compact = true,
+        Suffix = "%",
+        Callback = function(v) S.farm.instaKillThreshold = v end,
+    })
+    bossBox:AddDropdown("FBInstaKillMethod", {
+        Text = "InstaKill Method",
+        Values = { "Health (0)", "Void (-5000)", "Hybrid (Health + Void)" },
+        Default = "Health (0)",
+        Callback = function(v) S.farm.instaKillMethod = v end,
+    })
+    bossBox:AddSlider("FBInstaKillRange", {
+        Text = "InstaKill Scan Range",
+        Default = 150,
+        Min = 30,
+        Max = 400,
+        Rounding = 0,
+        Compact = true,
+        Suffix = " studs",
+        Callback = function(v) S.farm.instaKillRange = v end,
     })
     bossBox:AddButton({ Text = "Stop All Automation", Risky = true, Func = stopAllAutomations })
 
@@ -12630,6 +13024,9 @@ local function buildUI()
             if S._factionUI.prog then S._factionUI.prog:SetText(ft.progressLine) end
             if S._factionUI.hakiGate then S._factionUI.hakiGate:SetText(ft.hakiGateLine) end
             if S._factionUI.commStatus then S._factionUI.commStatus:SetText(string.format("Commissions: %s | Claimed: %d", tostring(S.faction.repeatableStatus), tonumber(S.faction.repeatableClaimed) or 0)) end
+            if S._factionUI.instaKillStatus and S._instaKill then
+                S._factionUI.instaKillStatus:SetText(string.format("InstaKill: %s | Owned: %d/%d | Kills: %d", tostring(S._instaKill.status), S._instaKill.ownedNearby or 0, S._instaKill.totalNearby or 0, S._instaKill.kills or 0))
+            end
             lblAutoLive:SetText("[" .. ft.mode .. "] Status: " .. statusLine)
             lblIslandBoss:SetText(string.format("Island Boss: %s | Kills: %d | Chests: %d", tostring(S.islandBoss.status), S.islandBoss.killed, S.islandBoss.chestsLooted))
             lblStoryLive:SetText(string.format("Quest: %s | %s | Done: %d", tostring(S.story.currentQuest), tostring(S.story.currentTask), S.story.completedCount or 0))
