@@ -280,6 +280,7 @@ local S = {
         parryMelee = true,
         animParry = true,
         hitboxCheck = true,
+        viewHitbox = false,
         pingComp = true,
         smartEvade = true,
         pauseM1ForParry = true,
@@ -3775,6 +3776,343 @@ do
         if S.live and not S.unloading then
             task.spawn(hookQTEModule, char)
         end
+    end))
+
+    -- ========================================================================
+    -- 3D LIVE ATTACK HITBOX VISUALIZER (GroundTelegraph + AnimID + Evade Dir)
+    -- ========================================================================
+    local vizFolder = nil
+    local partPool = {}
+    local labelPool = {}
+    local vizActiveParts = 0
+    local vizActiveLabels = 0
+    PE.vizCount = 0
+
+    local function ensureVizFolder()
+        local cam = Workspace.CurrentCamera
+        if not cam then return nil end
+        if vizFolder and vizFolder.Parent == cam then
+            return vizFolder
+        end
+        local existing = cam:FindFirstChild("BeverlyHitboxViz")
+        if existing then existing:Destroy() end
+        vizFolder = Instance.new("Folder")
+        vizFolder.Name = "BeverlyHitboxViz"
+        vizFolder.Parent = cam
+        table.clear(partPool)
+        table.clear(labelPool)
+        return vizFolder
+    end
+
+    local function clearHitboxViz()
+        PE.vizCount = 0
+        if vizFolder then
+            pcall(function() vizFolder:Destroy() end)
+            vizFolder = nil
+        end
+        table.clear(partPool)
+        table.clear(labelPool)
+    end
+    PE.clearHitboxViz = clearHitboxViz
+
+    local function allocPart(shapeEnum, cf, size, color, trans, outlineTrans)
+        local folder = ensureVizFolder()
+        if not folder then return nil end
+        vizActiveParts = vizActiveParts + 1
+        local p = partPool[vizActiveParts]
+        if not p or not p.Parent then
+            p = Instance.new("Part")
+            p.Name = "HB_" .. tostring(vizActiveParts)
+            p.Anchored = true
+            p.CanCollide = false
+            p.CanTouch = false
+            p.CanQuery = false
+            p.CastShadow = false
+            p.Material = Enum.Material.ForceField
+            p.TopSurface = Enum.SurfaceType.Smooth
+            p.BottomSurface = Enum.SurfaceType.Smooth
+            local sb = Instance.new("SelectionBox")
+            sb.Name = "Outline"
+            sb.LineThickness = 0.045
+            sb.SurfaceTransparency = 1
+            sb.Adornee = p
+            sb.Parent = p
+            p.Parent = folder
+            partPool[vizActiveParts] = p
+        end
+        if p.Shape ~= shapeEnum then
+            p.Shape = shapeEnum
+        end
+        p.Size = size
+        p.CFrame = cf
+        p.Color = color
+        p.Transparency = trans
+        local sb = p:FindFirstChild("Outline")
+        if sb then
+            sb.Color3 = color
+            sb.Transparency = outlineTrans or 0.15
+        end
+        return p
+    end
+
+    local function allocLabel(worldPos, text, color)
+        local folder = ensureVizFolder()
+        if not folder then return nil end
+        vizActiveLabels = vizActiveLabels + 1
+        local holder = labelPool[vizActiveLabels]
+        if not holder or not holder.Parent then
+            holder = Instance.new("Part")
+            holder.Name = "HBL_" .. tostring(vizActiveLabels)
+            holder.Anchored = true
+            holder.CanCollide = false
+            holder.CanTouch = false
+            holder.CanQuery = false
+            holder.Transparency = 1
+            holder.Size = Vector3.new(0.2, 0.2, 0.2)
+            local bb = Instance.new("BillboardGui")
+            bb.Name = "Tag"
+            bb.Size = UDim2.fromOffset(220, 26)
+            bb.StudsOffset = Vector3.new(0, 2.2, 0)
+            bb.AlwaysOnTop = true
+            bb.MaxDistance = 120
+            local lbl = Instance.new("TextLabel")
+            lbl.Name = "Txt"
+            lbl.BackgroundColor3 = Color3.fromRGB(12, 14, 20)
+            lbl.BackgroundTransparency = 0.35
+            lbl.Size = UDim2.fromScale(1, 1)
+            lbl.Font = Enum.Font.GothamBold
+            lbl.TextSize = 12
+            lbl.TextStrokeTransparency = 0.4
+            lbl.Parent = bb
+            local corner = Instance.new("UICorner")
+            corner.CornerRadius = UDim.new(0, 4)
+            corner.Parent = lbl
+            bb.Parent = holder
+            holder.Parent = folder
+            labelPool[vizActiveLabels] = holder
+        end
+        holder.CFrame = CFrame.new(worldPos)
+        local bb = holder:FindFirstChild("Tag")
+        local lbl = bb and bb:FindFirstChild("Txt")
+        if lbl then
+            lbl.Text = text
+            lbl.TextColor3 = color
+            bb.Enabled = true
+        end
+        return holder
+    end
+
+    local function hideUnusedViz()
+        for i = vizActiveParts + 1, #partPool do
+            local p = partPool[i]
+            if p and p.Parent then
+                p.Transparency = 1
+                p.CFrame = CFrame.new(0, -9000, 0)
+                local sb = p:FindFirstChild("Outline")
+                if sb then sb.Transparency = 1 end
+            end
+        end
+        for i = vizActiveLabels + 1, #labelPool do
+            local h = labelPool[i]
+            if h and h.Parent then
+                local bb = h:FindFirstChild("Tag")
+                if bb then bb.Enabled = false end
+            end
+        end
+    end
+
+    local function getKindColor(kindStr, actionType)
+        local k = string.lower(tostring(kindStr or ""))
+        if actionType == "Dodge" or k == "unparryable" or k == "grab" or k == "crimson" or k == "blue" or k == "red" then
+            return Color3.fromRGB(255, 50, 75)
+        elseif k == "guardbreak" or k == "unblockable" or k == "orange" then
+            return Color3.fromRGB(255, 170, 45)
+        end
+        return Color3.fromRGB(70, 235, 255)
+    end
+
+    local function drawCircleZone(centerPos, radius, color, inBox)
+        local r = math.max(1.5, radius)
+        local cf = CFrame.new(centerPos.X, centerPos.Y - 2.3, centerPos.Z) * CFrame.Angles(0, 0, math.rad(90))
+        allocPart(Enum.PartType.Cylinder, cf, Vector3.new(0.45, r * 2, r * 2), color, inBox and 0.42 or 0.72, inBox and 0.05 or 0.35)
+    end
+
+    local function drawBoxZone(centerPos, fwd, length, width, color, inBox)
+        local l = math.max(2, length)
+        local w = math.max(2, width)
+        local base = Vector3.new(centerPos.X, centerPos.Y - 2.3, centerPos.Z)
+        local cf = CFrame.lookAt(base, base + fwd)
+        allocPart(Enum.PartType.Block, cf, Vector3.new(w, 0.45, l), color, inBox and 0.42 or 0.72, inBox and 0.05 or 0.35)
+    end
+
+    local function drawConeZone(originPos, fwd, radius, arcDeg, color, inBox)
+        local slices = 5
+        local halfArc = math.rad(math.clamp(arcDeg * 0.5, 10, 170))
+        local sliceArc = (halfArc * 2) / slices
+        local sliceW = math.max(1.5, 2 * radius * math.tan(sliceArc * 0.5))
+        local baseY = originPos.Y - 2.3
+        for s = 1, slices do
+            local angle = -halfArc + sliceArc * (s - 0.5)
+            local c, sn = math.cos(angle), math.sin(angle)
+            local dir = Vector3.new(fwd.X * c - fwd.Z * sn, 0, fwd.X * sn + fwd.Z * c).Unit
+            local mid = Vector3.new(originPos.X, baseY, originPos.Z) + dir * (radius * 0.5)
+            local cf = CFrame.lookAt(mid, mid + dir)
+            allocPart(Enum.PartType.Block, cf, Vector3.new(sliceW * 0.58, 0.42, radius), color, inBox and 0.46 or 0.75, inBox and 0.12 or 0.45)
+        end
+    end
+
+    addConn(RunService.RenderStepped:Connect(function()
+        if not S.live or S.unloading or E.FourBluesLoadEpoch ~= loadEpoch then return end
+        if not S.parry.viewHitbox then
+            if vizFolder then clearHitboxViz() end
+            return
+        end
+
+        local hrp = getHRP()
+        local ents = Workspace:FindFirstChild("Entities")
+        if not hrp or not ents then
+            vizActiveParts = 0
+            vizActiveLabels = 0
+            hideUnusedViz()
+            return
+        end
+
+        vizActiveParts = 0
+        vizActiveLabels = 0
+        local drawnCount = 0
+        local now = os.clock()
+        local srvNow = Workspace:GetServerTimeNow()
+        local maxScan = math.max(S.parry.range or 28, 36) + 28
+        local myChar = getChar()
+
+        -- Index pending threats by attacker for countdown display
+        local pendingByAtt = {}
+        for _, item in ipairs(PE.pending) do
+            if not item.cancelled and item.attacker then
+                local prev = pendingByAtt[item.attacker]
+                if not prev or (item.hitAt < prev.hitAt) then
+                    pendingByAtt[item.attacker] = item
+                end
+            end
+        end
+
+        for _, model in ipairs(ents:GetChildren()) do
+            if model ~= myChar and model:IsA("Model") and isAttackerAliveAndActive(model) then
+                local aHrp = model:FindFirstChild("HumanoidRootPart")
+                local aPos = aHrp and aHrp.Position or getModelPosition(model)
+                if aPos and (aPos - hrp.Position).Magnitude <= maxScan then
+                    local shape = model:GetAttribute("GroundTelegraphShape")
+                    local activeUntil = model:GetAttribute("TelegraphActiveUntil")
+                    local gtFresh = (type(shape) == "string" and shape ~= "")
+                        and (type(activeUntil) ~= "number" or activeUntil >= (srvNow - 0.18))
+                    local pend = pendingByAtt[model]
+                    local actAnim = PE.activeAnims[model]
+                    local animPlaying = false
+                    local animRem = nil
+                    if actAnim and actAnim.track and actAnim.entry then
+                        pcall(function()
+                            if actAnim.track.IsPlaying then
+                                animPlaying = true
+                                local len = actAnim.track.Length
+                                local spd = math.abs(actAnim.track.Speed)
+                                local frac = PE.learned[actAnim.id] or actAnim.entry.hitFrac or 0.42
+                                if len > 0.08 and spd > 0.05 then
+                                    animRem = ((len * frac) - actAnim.track.TimePosition) / spd
+                                end
+                            end
+                        end)
+                    end
+
+                    local aState = model:GetAttribute("ServerState")
+                    local stateAttacking = (aState == "Attacking" or aState == "CriticalAttacking" or aState == "Skill")
+
+                    if gtFresh then
+                        local kind = tostring(model:GetAttribute("TelegraphKind") or "Parryable")
+                        local actType = classifyTelegraphKind(kind)
+                        local col = getKindColor(kind, actType)
+                        local inBox, evadeDir, _, _, exitDist = evalAttackHitbox(model, nil, true, false)
+
+                        local originAttr = model:GetAttribute("GroundTelegraphOrigin")
+                        local originPos = (typeof(originAttr) == "CFrame") and originAttr.Position or aPos
+                        local baseLook = (typeof(originAttr) == "CFrame") and originAttr.LookVector
+                            or (aHrp and aHrp.CFrame.LookVector or Vector3.new(0, 0, -1))
+                        local fwd = Vector3.new(baseLook.X, 0, baseLook.Z)
+                        if fwd.Magnitude < 0.01 then fwd = Vector3.new(0, 0, -1) else fwd = fwd.Unit end
+                        local bearing = tonumber(model:GetAttribute("GroundTelegraphBearing"))
+                        if bearing and math.abs(bearing) > 0.01 and typeof(originAttr) ~= "CFrame" then
+                            local rad = math.rad(bearing)
+                            local c, sn = math.cos(rad), math.sin(rad)
+                            fwd = Vector3.new(fwd.X * c - fwd.Z * sn, 0, fwd.X * sn + fwd.Z * c).Unit
+                        end
+                        local offsetAttr = model:GetAttribute("GroundTelegraphOffset")
+                        if typeof(offsetAttr) == "Vector3" and offsetAttr.Magnitude > 0.01 then
+                            originPos = CFrame.lookAt(originPos, originPos + fwd):PointToWorldSpace(offsetAttr)
+                        end
+
+                        local anchor = string.lower(tostring(model:GetAttribute("GroundTelegraphOriginAnchor") or "center"))
+                        local gtRange = tonumber(model:GetAttribute("GroundTelegraphRange")) or 16
+                        local gtWidth = tonumber(model:GetAttribute("GroundTelegraphWidth")) or 10
+                        local gtArc = tonumber(model:GetAttribute("GroundTelegraphArcDegrees")) or 75
+                        local lowShape = string.lower(shape)
+                        local pad = 2.6
+
+                        if lowShape == "box" or lowShape == "rectangle" or lowShape == "line" then
+                            local boxCenter = (anchor == "forward") and (originPos + fwd * (gtRange * 0.5)) or originPos
+                            drawBoxZone(boxCenter, fwd, gtRange + pad * 2, gtWidth + pad * 2, col, inBox)
+                        elseif lowShape == "cone" or lowShape == "wedge" or lowShape == "arc" then
+                            drawConeZone(originPos, fwd, gtRange + pad, gtArc, col, inBox)
+                        else
+                            local circCenter = (anchor == "forward") and (originPos + fwd * (gtRange * 0.5)) or originPos
+                            drawCircleZone(circCenter, gtRange + pad, col, inBox)
+                        end
+
+                        local remStr = (type(activeUntil) == "number") and string.format("%.2fs", math.max(0, activeUntil - srvNow)) or "-"
+                        allocLabel(originPos + Vector3.new(0, 3.2, 0), string.format("%s [%s] %s | %s", shape, kind, remStr, inBox and "IN" or "OUT"), col)
+
+                        if inBox and actType == "Dodge" and evadeDir then
+                            local evLen = math.clamp(exitDist or 10, 5, 16)
+                            local evMid = Vector3.new(hrp.Position.X, hrp.Position.Y - 2.0, hrp.Position.Z) + evadeDir * (evLen * 0.5)
+                            allocPart(Enum.PartType.Block, CFrame.lookAt(evMid, evMid + evadeDir), Vector3.new(1.1, 0.35, evLen), Color3.fromRGB(70, 255, 130), 0.25, 0.05)
+                        end
+                        drawnCount = drawnCount + 1
+
+                    elseif animPlaying or pend or stateAttacking then
+                        local entry = (actAnim and actAnim.entry) or nil
+                        local rng = (pend and pend.range) or (entry and entry.range) or (aState == "Skill" and (S.parry.range or 28) or (S.parry.meleeRange or 16))
+                        local isAoe = (pend and pend.aoe) or (entry and entry.aoe) or (aState == "Skill")
+                        local actType = (pend and pend.actionType) or (entry and entry.action) or "Block"
+                        local moveName = (pend and pend.source) or (entry and entry.name) or ("State:" .. tostring(aState))
+                        local col = getKindColor(moveName, actType)
+                        local inBox, evadeDir, _, _, exitDist = evalAttackHitbox(model, rng, isAoe, not isAoe)
+
+                        local aLook = aHrp and aHrp.CFrame.LookVector or Vector3.new(0, 0, -1)
+                        local fwd = Vector3.new(aLook.X, 0, aLook.Z)
+                        if fwd.Magnitude < 0.01 then fwd = Vector3.new(0, 0, -1) else fwd = fwd.Unit end
+
+                        if isAoe then
+                            drawCircleZone(aPos, rng + 2.0, col, inBox)
+                        else
+                            local boxLen = rng + 2.0
+                            drawBoxZone(aPos + fwd * (boxLen * 0.5), fwd, boxLen, 9.5, col, inBox)
+                        end
+
+                        local remVal = (pend and (pend.hitAt - now)) or animRem
+                        local remStr = remVal and string.format("%.2fs", math.max(0, remVal)) or "live"
+                        allocLabel(aPos + Vector3.new(0, 4.0, 0), string.format("%s | %s | %s", tostring(moveName), remStr, inBox and "IN" or "OUT"), col)
+
+                        if inBox and actType == "Dodge" and evadeDir then
+                            local evLen = math.clamp(exitDist or 10, 5, 16)
+                            local evMid = Vector3.new(hrp.Position.X, hrp.Position.Y - 2.0, hrp.Position.Z) + evadeDir * (evLen * 0.5)
+                            allocPart(Enum.PartType.Block, CFrame.lookAt(evMid, evMid + evadeDir), Vector3.new(1.1, 0.35, evLen), Color3.fromRGB(70, 255, 130), 0.25, 0.05)
+                        end
+                        drawnCount = drawnCount + 1
+                    end
+                end
+            end
+        end
+
+        PE.vizCount = drawnCount
+        hideUnusedViz()
     end))
     end
     _initParryEngine()
@@ -12294,6 +12632,11 @@ function API.Unload()
         S.hookedQTE[QTE] = nil
     end
 
+    -- Clear 3D Attack Hitbox Visualizer
+    if S._parryEngine and type(S._parryEngine.clearHitboxViz) == "function" then
+        pcall(S._parryEngine.clearHitboxViz)
+    end
+
     -- Restore CharacterEffects hooks
     if S.hookedCE and type(S.hookedCE.mod) == "table" and type(S.hookedCE.orig) == "table" then
         for name, origFn in pairs(S.hookedCE.orig) do
@@ -13409,6 +13752,17 @@ local function buildUI()
         Default = true,
         Tooltip = "Evaluates Circle/Box/Cone GroundTelegraph geometry + melee facing before parrying or dodging.",
         Callback = function(v) S.parry.hitboxCheck = v end,
+    })
+    parryLeft:AddToggle("FBViewAttackHitbox", {
+        Text = "View Attack Hitbox (3D)",
+        Default = false,
+        Tooltip = "Draws live 3D enemy attack hitboxes (Circle/Box/Cone GroundTelegraphs + AnimID melee/boss ranges + Dodge escape vector). Cyan=Parryable, Orange=Guardbreak, Red=Unparryable/Grab.",
+        Callback = function(v)
+            S.parry.viewHitbox = v
+            if not v and S._parryEngine and S._parryEngine.clearHitboxViz then
+                S._parryEngine.clearHitboxViz()
+            end
+        end,
     })
     parryLeft:AddToggle("FBParryTele", {
         Text = "Parry Telegraphs & Glints",
