@@ -413,6 +413,7 @@ local S = {
     esp = {
         mobs = false,
         players = true,
+        playersFar = true,
         advancedPlayers = true,
         playerChams = true,
         fruits = false,
@@ -12755,8 +12756,27 @@ addConn(RunService.RenderStepped:Connect(function()
                     or ch:FindFirstChild("Head")
                     or ch:FindFirstChild("UpperTorso")
                     or ch:FindFirstChild("Torso")
-                if livePart and livePart:IsA("BasePart") then
-                    local pos = livePart.Position
+                local isLive = livePart ~= nil and livePart:IsA("BasePart")
+                local pos = nil
+                if isLive then
+                    pos = livePart.Position
+                    if S._radar then
+                        S._radar.lastPos = S._radar.lastPos or {}
+                        S._radar.lastPos[plr.UserId] = pos
+                    end
+                elseif S.esp.playersFar then
+                    local okP, piv = pcall(function() return ch:GetPivot().Position end)
+                    local inMenu = okP and typeof(piv) == "Vector3"
+                        and (math.abs(piv.X) >= 45000 or math.abs(piv.Y) >= 45000 or math.abs(piv.Z) >= 45000)
+                    if not inMenu then
+                        if okP and typeof(piv) == "Vector3" and piv.Magnitude > 2 then
+                            pos = piv
+                        elseif S._radar and S._radar.lastPos and S._radar.lastPos[plr.UserId] then
+                            pos = S._radar.lastPos[plr.UserId]
+                        end
+                    end
+                end
+                if pos then
                     local hum = ch:FindFirstChildOfClass("Humanoid")
                     local hpTxt = hum and string.format("%d/%d", math.floor(hum.Health), math.floor(hum.MaxHealth)) or "?"
                     local dist = math.floor((pos - myPos).Magnitude)
@@ -12764,43 +12784,52 @@ addConn(RunService.RenderStepped:Connect(function()
                     local isKO = (hum and hum.Health <= 0) or ch:GetAttribute("ServerState") == "Unconscious"
                     local isStaff = S.safety.alertedStaff[plr.UserId] == true
                     local isPeer = lvl and myLv > 0 and lvl >= (myLv - 8)
-                    local color = isStaff and Color3.fromRGB(255, 70, 90)
-                        or (isKO and Color3.fromRGB(155, 160, 170)
-                        or (isPeer and Color3.fromRGB(255, 208, 72) or Color3.fromRGB(95, 205, 255)))
-                    local tag = isStaff and "[STAFF] " or (isKO and "[KO] " or "")
                     local lvTxt = lvl and string.format(" Lv.%d", lvl) or ""
-                    local lbl
-                    if S.esp.advancedPlayers then
-                        local w = math.floor(tonumber(ch:GetAttribute("Will")) or 0)
-                        local wm = math.floor(tonumber(ch:GetAttribute("WillMax")) or 0)
-                        local p = math.floor(tonumber(ch:GetAttribute("Posture")) or 0)
-                        local pm = math.floor(tonumber(ch:GetAttribute("PostureMax")) or 0)
-                        lbl = string.format("%s%s%s [HP %s | W %d/%d | P %d/%d] (%dm)", tag, plr.Name, lvTxt, hpTxt, w, wm, p, pm, dist)
-                    else
-                        lbl = string.format("%s%s%s [%s] (%dm)", tag, plr.Name, lvTxt, hpTxt, dist)
-                    end
-                    renderTarget(plr, pos, lbl, color, true)
-
-                    if S.esp.playerChams and chamCount < 25 then
-                        local cKey = "cham_" .. tostring(plr.UserId)
-                        activeChams[cKey] = true
-                        chamCount = chamCount + 1
-                        local hl = S.espFallbackGuis[cKey]
-                        if not hl or not hl.Parent or hl.Adornee ~= ch then
-                            if hl then pcall(function() hl:Destroy() end) end
-                            local newHl = Instance.new("Highlight")
-                            newHl.Name = "BeverlyPlayerCham"
-                            newHl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
-                            newHl.FillTransparency = 0.72
-                            newHl.OutlineTransparency = 0.12
-                            newHl.Adornee = ch
-                            newHl.Parent = ch
-                            S.espFallbackGuis[cKey] = newHl
-                            hl = newHl
+                    if isLive then
+                        local color = isStaff and Color3.fromRGB(255, 70, 90)
+                            or (isKO and Color3.fromRGB(155, 160, 170)
+                            or (isPeer and Color3.fromRGB(255, 208, 72) or Color3.fromRGB(95, 205, 255)))
+                        local tag = isStaff and "[STAFF] " or (isKO and "[KO] " or "")
+                        local lbl
+                        if S.esp.advancedPlayers then
+                            local w = math.floor(tonumber(ch:GetAttribute("Will")) or 0)
+                            local wm = math.floor(tonumber(ch:GetAttribute("WillMax")) or 0)
+                            local p = math.floor(tonumber(ch:GetAttribute("Posture")) or 0)
+                            local pm = math.floor(tonumber(ch:GetAttribute("PostureMax")) or 0)
+                            lbl = string.format("%s%s%s [HP %s | W %d/%d | P %d/%d] (%dm)", tag, plr.Name, lvTxt, hpTxt, w, wm, p, pm, dist)
+                        else
+                            lbl = string.format("%s%s%s [%s] (%dm)", tag, plr.Name, lvTxt, hpTxt, dist)
                         end
-                        hl.FillColor = color
-                        hl.OutlineColor = color
-                        hl.Enabled = true
+                        renderTarget(plr, pos, lbl, color, true)
+
+                        if S.esp.playerChams and chamCount < 25 then
+                            local cKey = "cham_" .. tostring(plr.UserId)
+                            activeChams[cKey] = true
+                            chamCount = chamCount + 1
+                            local hl = S.espFallbackGuis[cKey]
+                            if not hl or not hl.Parent or hl.Adornee ~= ch then
+                                if hl then pcall(function() hl:Destroy() end) end
+                                local newHl = Instance.new("Highlight")
+                                newHl.Name = "BeverlyPlayerCham"
+                                newHl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+                                newHl.FillTransparency = 0.72
+                                newHl.OutlineTransparency = 0.12
+                                newHl.Adornee = ch
+                                newHl.Parent = ch
+                                S.espFallbackGuis[cKey] = newHl
+                                hl = newHl
+                            end
+                            hl.FillColor = color
+                            hl.OutlineColor = color
+                            hl.Enabled = true
+                        end
+                    elseif dist <= (tonumber(S.esp.maxDistance) or 15000) then
+                        local isl = (S._radar and S._radar.getIslandName) and S._radar.getIslandName(pos) or nil
+                        local islTxt = (isl and isl ~= "" and isl ~= "Unknown Sea") and (" @ " .. isl) or ""
+                        local farColor = isStaff and Color3.fromRGB(255, 95, 110) or Color3.fromRGB(165, 178, 198)
+                        local tag = isStaff and "[STAFF][LAST] " or "[LAST] "
+                        local lbl = string.format("%s%s%s%s (~%dm)", tag, plr.Name, lvTxt, islTxt, dist)
+                        renderTarget(plr, pos, lbl, farColor, false)
                     end
                 end
             end
@@ -14259,7 +14288,7 @@ local function resolveNearestIslandName(pos)
     for _, isl in ipairs(HOP_ISLANDS) do
         local p = getRegionPosition(isl.name) or isl.pos
         if p then
-            local d = Vector3.new(p.X - pos.X, 0, p.Z - pos.Z).Magnitude
+            local d = (p - pos).Magnitude
             if d < bestDist then
                 bestDist = d
                 bestName = isl.name
@@ -14271,7 +14300,7 @@ local function resolveNearestIslandName(pos)
         for _, r in ipairs(regions:GetChildren()) do
             local p = getModelPosition(r)
             if p then
-                local d = Vector3.new(p.X - pos.X, 0, p.Z - pos.Z).Magnitude
+                local d = (p - pos).Magnitude
                 if d < bestDist then
                     bestDist = d
                     bestName = r.Name
@@ -14284,6 +14313,10 @@ local function resolveNearestIslandName(pos)
     end
     return bestName
 end
+
+S._radar = S._radar or {}
+S._radar.getIslandName = resolveNearestIslandName
+S._radar.lastPos = S._radar.lastPos or {}
 
 local function resolveFruitRarity(name, inst)
     if inst and inst.Parent then
@@ -14743,10 +14776,11 @@ end)()
 -- ============================================================================
 -- PLAYER RADAR UI (FLOATING DRAGGABLE NEAREST-PLAYER DISTANCE LIST)
 -- ============================================================================
-S._radar = {}
+S._radar = S._radar or {}
+S._radar.lastPos = S._radar.lastPos or {}
 do
 local RADAR_MAX_POOL = 10
-local RADAR_DEFAULT_POS = UDim2.new(1, -246, 0.56, -80)
+local RADAR_DEFAULT_POS = UDim2.new(1, -290, 0.56, -80)
 local radarState = {
     gui = nil,
     panel = nil,
@@ -14863,7 +14897,7 @@ local function ensureRadarUI()
 
     local panel = Instance.new("Frame")
     panel.Name = "RadarPanel"
-    panel.Size = UDim2.fromOffset(234, 58)
+    panel.Size = UDim2.fromOffset(278, 58)
     panel.Position = radarState.customPos or RADAR_DEFAULT_POS
     panel.BackgroundTransparency = 0.08
     panel.BorderSizePixel = 0
@@ -14896,7 +14930,7 @@ local function ensureRadarUI()
     dotCorner.Parent = dot
 
     local title = Instance.new("TextLabel")
-    title.Size = UDim2.new(1, -92, 1, 0)
+    title.Size = UDim2.new(1, -104, 1, 0)
     title.Position = UDim2.fromOffset(22, 0)
     title.BackgroundTransparency = 1
     title.Font = Enum.Font.GothamBold
@@ -14906,8 +14940,8 @@ local function ensureRadarUI()
     title.Parent = header
 
     local countLbl = Instance.new("TextLabel")
-    countLbl.Size = UDim2.fromOffset(66, 26)
-    countLbl.Position = UDim2.new(1, -74, 0, 0)
+    countLbl.Size = UDim2.fromOffset(76, 26)
+    countLbl.Position = UDim2.new(1, -84, 0, 0)
     countLbl.BackgroundTransparency = 1
     countLbl.Font = Enum.Font.GothamMedium
     countLbl.TextSize = 10
@@ -15054,7 +15088,24 @@ local function updateRadarUI()
                 or ch:FindFirstChild("Torso")
             local isLive = livePart ~= nil and livePart:IsA("BasePart")
             if isLive or not liveOnly then
-                local pos = isLive and livePart.Position or getModelPosition(ch)
+                local pos = nil
+                if isLive then
+                    pos = livePart.Position
+                    S._radar.lastPos[plr.UserId] = pos
+                else
+                    -- Under StreamingEnabled, far players keep plr.Character with Parent == nil;
+                    -- Character:GetPivot().Position still reflects their last known world/island coordinate.
+                    local okP, piv = pcall(function() return ch:GetPivot().Position end)
+                    local inMenu = okP and typeof(piv) == "Vector3"
+                        and (math.abs(piv.X) >= 45000 or math.abs(piv.Y) >= 45000 or math.abs(piv.Z) >= 45000)
+                    if not inMenu then
+                        if okP and typeof(piv) == "Vector3" and piv.Magnitude > 2 then
+                            pos = piv
+                        elseif S._radar.lastPos[plr.UserId] then
+                            pos = S._radar.lastPos[plr.UserId]
+                        end
+                    end
+                end
                 if pos and (isLive or pos.Magnitude > 2) then
                     local delta = pos - myPos
                     local dist = delta.Magnitude
@@ -15064,6 +15115,13 @@ local function updateRadarUI()
                         local isKO = (hum and hum.Health <= 0) or ch:GetAttribute("ServerState") == "Unconscious"
                         local isStaff = S.safety.alertedStaff[plr.UserId] == true
                         local isPeer = lvl and myLv > 0 and lvl >= (myLv - 8)
+                        local islandName = nil
+                        if not isLive and S._radar.getIslandName then
+                            local isl = S._radar.getIslandName(pos)
+                            if isl and isl ~= "" and isl ~= "Unknown Sea" then
+                                islandName = isl:gsub("^Open Sea %(near (.-)%)$", "Sea/%1")
+                            end
+                        end
                         table.insert(list, {
                             name = plr.Name,
                             lvl = lvl,
@@ -15073,6 +15131,7 @@ local function updateRadarUI()
                             isStaff = isStaff,
                             isLive = isLive,
                             isPeer = isPeer,
+                            island = islandName,
                         })
                     end
                 end
@@ -15113,9 +15172,10 @@ local function updateRadarUI()
                 tag = "[KO] "
             end
             local lvTxt = item.lvl and string.format(" (Lv.%d)", item.lvl) or ""
-            row.nameLbl.Text = tag .. item.name .. lvTxt
+            local islTxt = item.island and (" @ " .. item.island) or ""
+            row.nameLbl.Text = tag .. item.name .. lvTxt .. islTxt
             row.nameLbl.TextColor3 = item.isStaff and Color3.fromRGB(255, 110, 120)
-                or (not item.isLive and Color3.fromRGB(135, 140, 150)
+                or (not item.isLive and Color3.fromRGB(145, 156, 174)
                 or (item.isPeer and Color3.fromRGB(255, 224, 120)
                 or ((S.library and S.library.Scheme and S.library.Scheme.FontColor) or Color3.fromRGB(228, 228, 232))))
             local elev = (item.dy >= 28 and "↑") or (item.dy <= -28 and "↓") or ""
@@ -15126,8 +15186,14 @@ local function updateRadarUI()
         end
     end
 
-    radarState.panel.Size = UDim2.fromOffset(234, 31 + math.max(1, shown) * 22 + 5)
+    radarState.panel.Size = UDim2.fromOffset(278, 31 + math.max(1, shown) * 22 + 5)
 end
+
+addConn(Players.PlayerRemoving:Connect(function(plr)
+    if S._radar and S._radar.lastPos then
+        S._radar.lastPos[plr.UserId] = nil
+    end
+end))
 
 spawnLoop("PlayerRadar", function()
     if S.esp.playerRadar then
@@ -15145,6 +15211,7 @@ S._radar.refreshTheme = refreshRadarTheme
 S._radar.destroy = destroyRadarUI
 S._radar.resetPos = resetRadarPosition
 S._radar.update = updateRadarUI
+S._radar.state = radarState
 end
 
 -- ============================================================================
@@ -17368,6 +17435,7 @@ local function buildUI()
     local espLeft = espTab:AddGroupbox({ Side = "Left", Name = "ESP Overlays", IconName = "scan-eye" })
     espLeft:AddToggle("FBESPMobs", { Text = "Mob & Boss ESP", Default = false, Callback = function(v) S.esp.mobs = v end })
     espLeft:AddToggle("FBESPPlayers", { Text = "Player ESP", Default = true, Callback = function(v) S.esp.players = v end })
+    espLeft:AddToggle("FBESPPlayersFar", { Text = "Show Far / Unstreamed Players", Default = true, Callback = function(v) S.esp.playersFar = v end })
     espLeft:AddToggle("FBESPChams", { Text = "Player Chams (Through Walls)", Default = true, Callback = function(v) S.esp.playerChams = v end })
     espLeft:AddToggle("FBESPAdvPlr", { Text = "Show Player Will / Posture", Default = true, Callback = function(v) S.esp.advancedPlayers = v end })
     espLeft:AddToggle("FBESPChests", { Text = "Chest ESP (Rarity Colors)", Default = false, Callback = function(v) S.esp.chests = v end })
