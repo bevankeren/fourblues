@@ -12646,6 +12646,187 @@ end
 -- ============================================================================
 local hasDrawing = type(Drawing) == "table" or type(Drawing) == "function"
 
+S._espStyle = S._espStyle or {}
+do
+    local STYLE_ALIAS = {
+        ["Three Sword"] = "3SS",
+        ["Two Sword"] = "2SS",
+        ["Fishman Karate"] = "Fishman",
+        ["Auxerre's Blessing"] = "Boxing",
+        ["DualGun"] = "Dual Gun",
+    }
+    local SKIP_ANIM_KEYS = {
+        Sheathe = true, Unsheathe = true, Reload = true,
+        Grip = true, Grip1 = true, Grip2 = true, GripIdle = true,
+        Gripped = true, Gripped1 = true, Gripped2 = true, GrippedIdle = true,
+        ClashKnockback = true, ClashKnockbackEndlag = true, ClashLoop = true,
+    }
+    local SKIP_SKILL_CATS = {
+        Mobs = true, Mob = true, Bosses = true, Boss = true,
+        Creatures = true, Creature = true, Misc = true, Core = true, Haki = true,
+    }
+    local STYLE_ATTRS = {
+        "FightingStyle", "CombatStyle", "EquippedStyle", "Style",
+        "WeaponStyle", "WeaponName", "DevilFruit", "Fruit",
+    }
+    local WEAPON_ATTRS = { "WeaponName", "Style", "WeaponType", "ItemName", "DisplayName" }
+
+    local animToStyle = {}
+    local animCatalogBuilt = false
+    local styleCache = {}
+    local lastScanAt = {}
+
+    local function cleanStyleLabel(raw)
+        if type(raw) ~= "string" then return nil end
+        local s = raw:match("^%s*(.-)%s*$")
+        if s == "" or s == "None" or s == "Default" then return nil end
+        return STYLE_ALIAS[s] or s
+    end
+
+    local function registerStyleAnim(val, styleLabel, preferOverwrite)
+        if type(val) ~= "string" and type(val) ~= "number" then return end
+        local id = tostring(val):match("%d+")
+        if not id or #id < 6 then return end
+        if preferOverwrite or not animToStyle[id] then
+            animToStyle[id] = styleLabel
+        end
+    end
+
+    local function walkStyleAnims(tbl, styleName, depth)
+        if type(tbl) ~= "table" or depth > 4 then return end
+        for k, v in pairs(tbl) do
+            local ks = tostring(k)
+            if type(v) == "table" then
+                walkStyleAnims(v, depth == 0 and ks or styleName, depth + 1)
+            elseif not SKIP_ANIM_KEYS[ks] then
+                local lbl = cleanStyleLabel(styleName)
+                if lbl then
+                    registerStyleAnim(v, lbl, styleName == "Boxing")
+                end
+            end
+        end
+    end
+
+    local function walkSkillAnims(tbl, styleName, depth)
+        if type(tbl) ~= "table" or depth > 4 then return end
+        for k, v in pairs(tbl) do
+            local ks = tostring(k)
+            if depth == 0 and SKIP_SKILL_CATS[ks] then
+                -- skip NPC/generic animation groups
+            elseif type(v) == "table" then
+                walkSkillAnims(v, depth == 0 and ks or styleName, depth + 1)
+            else
+                local lbl = cleanStyleLabel(styleName)
+                if lbl then
+                    registerStyleAnim(v, lbl, false)
+                end
+            end
+        end
+    end
+
+    local function ensureAnimCatalog()
+        if animCatalogBuilt then return end
+        animCatalogBuilt = true
+        pcall(function()
+            local mods = ReplicatedStorage:FindFirstChild("Modules")
+            local shared = mods and mods:FindFirstChild("Shared")
+            local anims = shared and shared:FindFirstChild("Animations")
+            if not anims then return end
+            local styleMod = anims:FindFirstChild("StyleAnimations")
+            if styleMod and styleMod:IsA("ModuleScript") then
+                local ok, tbl = pcall(require, styleMod)
+                if ok and type(tbl) == "table" then
+                    walkStyleAnims(tbl, nil, 0)
+                end
+            end
+            local skillMod = anims:FindFirstChild("SkillAnimations")
+            if skillMod and skillMod:IsA("ModuleScript") then
+                local ok, tbl = pcall(require, skillMod)
+                if ok and type(tbl) == "table" then
+                    walkSkillAnims(tbl, nil, 0)
+                end
+            end
+        end)
+    end
+
+    local function resolvePlayerStyle(plr, ch, isLive)
+        if not plr then return nil end
+        local uid = plr.UserId
+        local now = os.clock()
+        if not isLive or not ch then
+            return styleCache[uid]
+        end
+        if lastScanAt[uid] and (now - lastScanAt[uid]) < 0.25 then
+            return styleCache[uid]
+        end
+        lastScanAt[uid] = now
+        ensureAnimCatalog()
+
+        local found = nil
+        -- 1. Live AnimationTrack lookup (exact match across all 20 styles + DF/style skills)
+        local hum = ch:FindFirstChildOfClass("Humanoid")
+        local animator = hum and hum:FindFirstChildOfClass("Animator")
+        if animator then
+            local okT, tracks = pcall(function() return animator:GetPlayingAnimationTracks() end)
+            if okT and type(tracks) == "table" then
+                for _, tr in ipairs(tracks) do
+                    local anim = tr and tr.Animation
+                    local id = anim and tostring(anim.AnimationId):match("%d+")
+                    if id and animToStyle[id] then
+                        found = animToStyle[id]
+                        break
+                    end
+                end
+            end
+        end
+
+        -- 2. Direct Player / Character / Weapon1 attributes
+        if not found then
+            for _, attr in ipairs(STYLE_ATTRS) do
+                local v = ch:GetAttribute(attr) or plr:GetAttribute(attr)
+                if type(v) == "string" then
+                    found = cleanStyleLabel(v)
+                    if found then break end
+                end
+            end
+        end
+        if not found then
+            local w1 = ch:FindFirstChild("Weapon1")
+            if w1 then
+                for _, attr in ipairs(WEAPON_ATTRS) do
+                    local v = w1:GetAttribute(attr)
+                    if type(v) == "string" then
+                        found = cleanStyleLabel(v)
+                        if found then break end
+                    end
+                end
+            end
+        end
+        -- 3. Multi-weapon model count fallback (when weapon is equipped/sheathed with no anim match yet)
+        if not found and not styleCache[uid] then
+            if ch:FindFirstChild("Weapon3") then
+                found = "3SS"
+            elseif ch:FindFirstChild("Weapon2") then
+                found = "2SS"
+            end
+        end
+
+        if found then
+            styleCache[uid] = found
+        end
+        return styleCache[uid]
+    end
+
+    addConn(Players.PlayerRemoving:Connect(function(plr)
+        styleCache[plr.UserId] = nil
+        lastScanAt[plr.UserId] = nil
+    end))
+
+    S._espStyle.resolve = resolvePlayerStyle
+    S._espStyle.cache = styleCache
+    S._espStyle.animToStyle = animToStyle
+end
+
 local function clearESP()
     for key, entry in pairs(S.espDrawings) do
         for _, obj in pairs(entry) do
@@ -12931,11 +13112,14 @@ addConn(RunService.RenderStepped:Connect(function()
                         local topLbl = string.format("%s%s%s · %s", tag, plr.Name, lvTxt, fmtDist(dist))
                         local subLbl
                         if S.esp.advancedPlayers then
-                            local w = math.floor(tonumber(ch:GetAttribute("Will")) or 0)
-                            local wm = math.floor(tonumber(ch:GetAttribute("WillMax")) or 0)
+                            local styleTxt = (S._espStyle and S._espStyle.resolve) and S._espStyle.resolve(plr, ch, true) or nil
                             local p = math.floor(tonumber(ch:GetAttribute("Posture")) or 0)
                             local pm = math.floor(tonumber(ch:GetAttribute("PostureMax")) or 0)
-                            subLbl = string.format("HP %s  W %d/%d  P %d/%d", hpTxt, w, wm, p, pm)
+                            if styleTxt then
+                                subLbl = string.format("HP %s · %s · P %d/%d", hpTxt, styleTxt, p, pm)
+                            else
+                                subLbl = string.format("HP %s · P %d/%d", hpTxt, p, pm)
+                            end
                         else
                             subLbl = "HP " .. hpTxt
                         end
@@ -12965,9 +13149,11 @@ addConn(RunService.RenderStepped:Connect(function()
                     elseif dist <= maxD then
                         local isl = (S._radar and S._radar.getIslandName) and S._radar.getIslandName(pos) or nil
                         local islTxt = (isl and isl ~= "" and isl ~= "Unknown Sea") and ("@ " .. isl .. " · ") or ""
+                        local cachedStyle = (S._espStyle and S._espStyle.resolve) and S._espStyle.resolve(plr, ch, false) or nil
+                        local styleTag = cachedStyle and (" · " .. cachedStyle) or ""
                         local farColor = isStaff and Color3.fromRGB(255, 95, 110) or Color3.fromRGB(178, 194, 218)
                         local tag = isStaff and "[STAFF] " or "[FAR] "
-                        local topLbl = string.format("%s%s%s", tag, plr.Name, lvTxt)
+                        local topLbl = string.format("%s%s%s%s", tag, plr.Name, lvTxt, styleTag)
                         local subLbl = string.format("%s~%s", islTxt, fmtDist(dist))
                         renderTarget(plr, pos, topLbl, farColor, false, subLbl, Color3.fromRGB(132, 148, 172), nil, false)
                     end
@@ -17496,7 +17682,7 @@ local function buildUI()
     espLeft:AddToggle("FBESPPlayers", { Text = "Player ESP", Default = true, Callback = function(v) S.esp.players = v end })
     espLeft:AddToggle("FBESPPlayersFar", { Text = "Far / Unstreamed Players", Default = true, Tooltip = "Shows distant players outside StreamingEnabled range with island name & estimated distance.", Callback = function(v) S.esp.playersFar = v end })
     espLeft:AddToggle("FBESPChams", { Text = "Player Chams", Default = true, Callback = function(v) S.esp.playerChams = v end })
-    espLeft:AddToggle("FBESPAdvPlr", { Text = "Player Will / Posture", Default = true, Callback = function(v) S.esp.advancedPlayers = v end })
+    espLeft:AddToggle("FBESPAdvPlr", { Text = "Player Style / Posture", Default = true, Callback = function(v) S.esp.advancedPlayers = v end })
     espLeft:AddToggle("FBESPMobs", { Text = "Mob & Boss ESP", Default = false, Callback = function(v) S.esp.mobs = v end })
     espLeft:AddToggle("FBESPChests", { Text = "Chest ESP (Rarity)", Default = false, Callback = function(v) S.esp.chests = v end })
     espLeft:AddToggle("FBESPChestItems", { Text = "Show Chest Items", Default = true, Callback = function(v) S.esp.chestItems = v end })
