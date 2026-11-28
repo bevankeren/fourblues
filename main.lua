@@ -3214,20 +3214,91 @@ do
         -- ====================================================================
         -- 2. EXACT GEOMETRY ENGINE (GroundTelegraph + Path + Accurate Front Melee Box)
         -- ====================================================================
-        local function facePosition(targetPos)
+        local FACE_BIND_NAME = "BeverlyParryFaceLock"
+        PE.faceLockTarget = nil
+        PE.faceLockUntil = 0
+        PE.faceLockActive = false
+
+        local function releaseFaceLock()
+            PE.faceLockTarget = nil
+            PE.faceLockUntil = 0
+            if PE.faceLockActive then
+                PE.faceLockActive = false
+                local h = getHum()
+                if h then pcall(function() h.AutoRotate = true end) end
+            end
+        end
+        PE.releaseFaceLock = releaseFaceLock
+
+        function PE.unbindFaceLock()
+            releaseFaceLock()
+            pcall(function() RunService:UnbindFromRenderStep(FACE_BIND_NAME) end)
+        end
+
+        pcall(function() RunService:UnbindFromRenderStep(FACE_BIND_NAME) end)
+        RunService:BindToRenderStep(FACE_BIND_NAME, Enum.RenderPriority.Character.Value + 5, function()
+            if not S.live or S.unloading or E.FourBluesLoadEpoch ~= loadEpoch then
+                PE.unbindFaceLock()
+                return
+            end
+            if not PE.faceLockTarget or os.clock() >= (PE.faceLockUntil or 0) or not S.parry.autoFace or not S.parry.autoParry then
+                if PE.faceLockActive then releaseFaceLock() end
+                return
+            end
+            local char = getChar()
+            local hrp = getHRP(char)
+            local hum = getHum(char)
+            if not hrp or not hum or hum.Health <= 0 then
+                releaseFaceLock()
+                return
+            end
+            local tPos = nil
+            if typeof(PE.faceLockTarget) == "Vector3" then
+                tPos = PE.faceLockTarget
+            elseif typeof(PE.faceLockTarget) == "Instance" and PE.faceLockTarget.Parent then
+                tPos = getModelPosition(PE.faceLockTarget)
+            end
+            if not tPos then
+                releaseFaceLock()
+                return
+            end
+            local flat = Vector3.new(tPos.X, hrp.Position.Y, tPos.Z)
+            if (flat - hrp.Position).Magnitude > 0.4 then
+                if not PE.faceLockActive then
+                    PE.faceLockActive = true
+                    pcall(function() hum.AutoRotate = false end)
+                end
+                hrp.CFrame = CFrame.lookAt(hrp.Position, flat)
+            end
+        end)
+
+        local function facePosition(targetPos, lockDur)
             if not S.parry.autoFace or not targetPos then return end
             local hrp = getHRP()
             if hrp then
                 local flat = Vector3.new(targetPos.X, hrp.Position.Y, targetPos.Z)
-                if (flat - hrp.Position).Magnitude > 0.5 then
+                if (flat - hrp.Position).Magnitude > 0.4 then
                     hrp.CFrame = CFrame.lookAt(hrp.Position, flat)
                 end
             end
+            PE.faceLockTarget = targetPos
+            PE.faceLockUntil = math.max(PE.faceLockUntil or 0, os.clock() + (lockDur or 0.16))
         end
 
-        local function faceAttacker(attacker)
+        local function faceAttacker(attacker, lockDur)
             if not S.parry.autoFace or not attacker then return end
-            facePosition(getModelPosition(attacker))
+            local aPos = getModelPosition(attacker)
+            if aPos then
+                local hrp = getHRP()
+                if hrp then
+                    local flat = Vector3.new(aPos.X, hrp.Position.Y, aPos.Z)
+                    if (flat - hrp.Position).Magnitude > 0.4 then
+                        hrp.CFrame = CFrame.lookAt(hrp.Position, flat)
+                    end
+                end
+            end
+            PE.faceLockTarget = attacker
+            PE.faceLockUntil = math.max(PE.faceLockUntil or 0, os.clock() + (lockDur or 0.16))
         end
 
         local function isAttackerAliveAndActive(attacker)
@@ -3481,7 +3552,7 @@ do
 
             local reach = (customRange or 9.2) * math.max(1, scale * 0.88) + lungeAdd
             local backOverlap = 1.8 * scale
-            local boxW = ((customWidth or 6.6) * math.max(1, scale * 0.88)) + 1.6
+            local boxW = ((customWidth or 6.6) * math.max(1, scale * 0.88)) + 2.8
             local halfW = boxW * 0.5
 
             if dy > (10 * scale) then
@@ -3952,11 +4023,16 @@ do
                             return inB, evDir, hbTag, exDist
                         end
 
-                        -- Pre-impact M1 yield (~0.36s ahead)
-                        if S.parry.pauseM1ForParry and rem <= 0.36 and rem > -0.05 then
+                        -- Pre-impact M1 yield (~0.36s ahead) & Early ShiftLock-proof 360° pre-face (~60ms before Block!)
+                        if rem <= 0.36 and rem > -0.05 then
                             local inBox = checkHit(math.max(0, rem))
                             if inBox then
-                                S.parry.parryingUntil = math.max(S.parry.parryingUntil or 0, item.hitAt + 0.12)
+                                if S.parry.pauseM1ForParry then
+                                    S.parry.parryingUntil = math.max(S.parry.parryingUntil or 0, item.hitAt + 0.12)
+                                end
+                                if S.parry.autoFace and item.actionType == "Block" and item.attacker and rem <= (leadSec + 0.065) then
+                                    faceAttacker(item.attacker, math.max(0.16, rem + 0.10))
+                                end
                             end
                         end
 
@@ -4070,7 +4146,7 @@ do
                         local hasGeo = forceAoE or hasFreshGroundTelegraph(model)
                         local activeUntil = model:GetAttribute("TelegraphActiveUntil")
                         local v2 = (type(activeUntil) == "number") and (activeUntil - srvNow) or nil
-                        local useAttr = (v2 ~= nil and v2 > 0 and v2 <= math.max(estDurSec, 0.35) + 0.12)
+                        local useAttr = (v2 ~= nil and v2 > 0 and v2 <= 2.6)
                         local hitAt = useAttr and serverToClock(activeUntil) or (os.clock() + estDurSec)
                         local atkId = model:GetAttribute("TelegraphAttackId")
 
@@ -4162,9 +4238,10 @@ do
                         local now = os.clock()
                         local impactClock = now - (getPingSec() * 0.5)
                         S.parry.perfectParryCount = (S.parry.perfectParryCount or 0) + 1
-                        -- Instantly release Block & zero cooldowns so multi-hit / Phase 2 / 3-bandit chains NEVER drop!
+                        -- Instantly release Block & face lock & zero cooldowns so multi-hit / Phase 2 / 3-bandit chains NEVER drop!
                         PE.blockToken = PE.blockToken + 1
                         PE.parryWindowActive = false
+                        releaseFaceLock()
                         fireCharRemote("Block", false)
                         PE.lastDefendGlobal = 0
                         table.clear(PE.lastDefendByAttacker)
@@ -4589,6 +4666,7 @@ do
             local IGNORED_PROJ = { ["Blood"] = true, ["TestProjectile"] = true, ["ReactProjectile"] = true }
             local HEAVY_DODGE_PROJ = {
                 ["Flame Emperor"] = true, ["Crocodile Sandstorm"] = true,
+                ["Mixed Bumaki"] = true, ["Sea Quake"] = true, ["Legacy Sea Quake"] = true,
                 ["Cannonball"] = true, ["DeckCannonball"] = true,
                 ["DoubleUpBomb"] = true, ["Fireflies"] = true,
             }
@@ -5176,7 +5254,7 @@ do
                                 else
                                     local reach = rng * math.max(1, scale * 0.88) + lungeAdd
                                     local backOverlap = 1.8 * scale
-                                    local boxW = wid * math.max(1, scale * 0.88) + 1.6
+                                    local boxW = wid * math.max(1, scale * 0.88) + 2.8
                                     drawBoxZone(aPos + fwd * ((reach - backOverlap) * 0.5), fwd, reach + backOverlap, boxW, col, inBox)
                                 end
                                 local remStr = remVal and string.format("%.2fs", math.max(0, remVal)) or "live"
@@ -13742,6 +13820,9 @@ function API.Unload()
         end
         if type(S._parryEngine.destroyParryHud) == "function" then
             pcall(S._parryEngine.destroyParryHud)
+        end
+        if type(S._parryEngine.unbindFaceLock) == "function" then
+            pcall(S._parryEngine.unbindFaceLock)
         end
     end
 
