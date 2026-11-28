@@ -9368,7 +9368,7 @@ end))
 -- ============================================================================
 -- PLAYER PROXIMITY AUTO-DISABLE & AUTO-RESUME GUARD (DEFAULT 300 STUDS)
 -- ============================================================================
--- Safe features (autoEmission, autoBuso, autoKen, autoStats, ESP, etc.) stay ON.
+-- Safe features (autoParry, viewHitbox, autoEmission, autoBuso, autoKen, autoStats, ESP, etc.) stay ON.
 do
     local GUARDED_FEATURES = {
         { tbl = S.farm,       key = "enabled",          toggle = "FBAutoFarm" },
@@ -9381,7 +9381,6 @@ do
         { tbl = S.world,      key = "autoHopLoot",      toggle = "FBAutoHopLoot" },
         { tbl = S.fish,       key = "enabled",          toggle = "FBAutoFish" },
         { tbl = S.quest,      key = "autoQuest",        toggle = nil },
-        { tbl = S.parry,      key = "autoParry",        toggle = "FBAutoParry" },
         { tbl = S.haki,       key = "autoObsTrial",     toggle = "FBAutoObsTrial" },
         { tbl = S.movement,   key = "flyEnabled",       toggle = "FBFly" },
         { tbl = S.movement,   key = "walkSpeedEnabled", toggle = "FBWalkSpeedOn" },
