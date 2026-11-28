@@ -2694,7 +2694,7 @@ do
         }
         S._parryEngine = PE
 
-        local CAL_PATH = "BeverlyHub/FourBlues/parry_cal_v3.json"
+        local CAL_PATH = "BeverlyHub/FourBlues/parry_cal_v4.json"
         local MAX_LOGS = 200
 
         local function extractAnimId(raw)
@@ -2911,8 +2911,12 @@ do
         end
 
         local function setLearnedFrac(idStr, newFrac, lockIt)
-            if not idStr or not PE.animDb[idStr] or type(newFrac) ~= "number" then return end
+            local entry = idStr and PE.animDb[idStr] or nil
+            if not entry or type(newFrac) ~= "number" then return end
             newFrac = math.clamp(newFrac, 0.14, 0.88)
+            if entry.precision and type(entry.hitFrac) == "number" then
+                newFrac = math.clamp(newFrac, math.max(0.14, entry.hitFrac - 0.14), math.min(0.88, entry.hitFrac + 0.14))
+            end
             if PE.learned[idStr] == nil then
                 PE.learnedCount = PE.learnedCount + 1
             end
@@ -3001,18 +3005,34 @@ do
                             local gun = isGunStyle(styleName)
                             local isCrit = lowK:find("crit", 1, true) or lowK:find("sprint", 1, true)
                                 or lowK:find("lunge", 1, true) or lowK:find("heavy", 1, true) or lowK:find("aerial", 1, true)
-                            -- Gun M1s (Flintlock/Rifle/DualGun Attack1..4) shoot tracked projectiles — don't register as melee boxes (prevents whiff spam!)
-                            if not (gun and not isCrit) then
+                            if gun and not isCrit then
+                                -- Gun M1s (Flintlock/Rifle/DualGun Attack1..5): fast bullet at close/mid range needs AnimID with strict narrow aim cone (prevents bystander whiff spam!)
+                                registerAnim(v, {
+                                    name = tostring(styleName) .. ":" .. keyStr,
+                                    kind = "M1",
+                                    hitFrac = 0.46,
+                                    fallbackSec = 0.30,
+                                    range = 26.0,
+                                    width = 4.2,
+                                    lunge = 1.0,
+                                    projVel = 200,
+                                    isGunM1 = true,
+                                    aoe = false,
+                                    action = "Block",
+                                    isSkill = false,
+                                    isDashMove = false,
+                                })
+                            else
                                 local hitFrac = heavy and 0.58 or 0.56
                                 local fallbackSec = heavy and 0.42 or 0.38
                                 local rng = heavy and 11.0 or 9.2
                                 local wid = heavy and 7.6 or 6.6
                                 local lunge = heavy and 2.0 or 1.5
                                 if isCrit then
-                                    hitFrac = heavy and 0.55 or 0.52
-                                    fallbackSec = heavy and 0.48 or 0.44
-                                    rng = heavy and 14.5 or 12.5
-                                    wid = heavy and 8.4 or 7.6
+                                    hitFrac = gun and 0.42 or (heavy and 0.55 or 0.52)
+                                    fallbackSec = gun and 0.34 or (heavy and 0.48 or 0.44)
+                                    rng = gun and 28.0 or (heavy and 14.5 or 12.5)
+                                    wid = gun and 6.0 or (heavy and 8.4 or 7.6)
                                     lunge = 4.5
                                 elseif lowK:find("attack5", 1, true) or lowK:find("finisher", 1, true) or lowK:find("attack4", 1, true) then
                                     hitFrac = heavy and 0.62 or 0.60
@@ -3029,6 +3049,7 @@ do
                                     range = rng,
                                     width = wid,
                                     lunge = lunge,
+                                    projVel = gun and 200 or nil,
                                     aoe = false,
                                     action = "Block",
                                     isSkill = false,
@@ -3065,13 +3086,15 @@ do
                     or low:find("triple", 1, true) or low:find("dempsey", 1, true) or low:find("whirl", 1, true)
                     or low:find("thousand", 1, true) or low:find("atonement", 1, true) or low:find("yasakani", 1, true)
                     or low:find("kiribachi wave", 1, true) or low:find("party table", 1, true) or low:find("storm burst", 1, true)
+                    or low:find("spectre", 1, true) or low:find("diable jambe", 1, true) or low:find("36 pound", 1, true)
 
                 local isDash = low:find("dash", 1, true) or low:find("lunge", 1, true) or low:find("charge", 1, true)
                     or low:find("pounce", 1, true) or low:find("dive", 1, true) or low:find("swoop", 1, true)
                     or low:find("rush", 1, true) or low:find("blitz", 1, true) or low:find("drill", 1, true)
                     or low:find("lion song", 1, true) or low:find("light-speed", 1, true) or low:find("bounding", 1, true)
                     or low:find("raid", 1, true) or low:find("onigiri", 1, true) or low:find("iai flash", 1, true)
-                    or low:find("jetstream", 1, true) or low:find("leap", 1, true)
+                    or low:find("jetstream", 1, true) or low:find("leap", 1, true) or low:find("collier", 1, true)
+                    or low:find("bird dance", 1, true)
 
                 local isAoE = low:find("slam", 1, true) or low:find("stomp", 1, true) or low:find("quake", 1, true)
                     or low:find("ground", 1, true) or low:find("spin", 1, true) or low:find("whirl", 1, true)
@@ -3192,29 +3215,72 @@ do
                 end
             end
 
-            -- Empirically measured 1SS/Katana M1 overrides + Precision Boss overrides
+            -- Empirically measured M1 + Precision Style/Skill/Boss overrides
             local precisionOverrides = {
-                -- Measured live on GoaFarmlandPirate (Katana len=0.583-0.633 @ spd=0.85, WhiteHighlight@0.23-0.30, hit ~+90ms later)
-                ["127854907223516"] = { name = "Katana:Attack1", kind = "M1", hitFrac = 0.565, fallbackSec = 0.39, range = 9.2, width = 6.6, lunge = 1.6, aoe = false, action = "Block", isSkill = false },
-                ["135412657447927"] = { name = "Katana:Attack2", kind = "M1", hitFrac = 0.620, fallbackSec = 0.41, range = 9.2, width = 6.6, lunge = 1.6, aoe = false, action = "Block", isSkill = false },
-                ["93503495277569"]  = { name = "Katana:Attack3", kind = "M1", hitFrac = 0.545, fallbackSec = 0.37, range = 9.2, width = 6.6, lunge = 1.6, aoe = false, action = "Block", isSkill = false },
-                ["77826698064342"]  = { name = "Katana:Attack4", kind = "M1", hitFrac = 0.635, fallbackSec = 0.44, range = 9.8, width = 7.0, lunge = 2.2, aoe = false, action = "Block", isSkill = false },
-                -- 1SS (One Sword) Precision Overrides (exact Projectile Width, Speed & SkillCharge release!)
-                ["123024904142806"] = { name = "1SS:36 Pound Phoenix", kind = "Skill", hitFrac = 0.40, fallbackSec = 0.44, range = 38, width = 10.5, lunge = 3.0, projVel = 150, aoe = false, action = "Block", isSkill = true, isProjCast = true },
-                ["112696268381822"] = { name = "1SS:Bird Dance", kind = "Skill", hitFrac = 0.40, fallbackSec = 0.38, range = 48, width = 14.5, lunge = 3.0, projVel = 160, aoe = false, action = "Block", isSkill = true, isProjCast = true },
-                ["126137788013186"] = { name = "1SS:Flying Dragon Blaze", kind = "Skill", hitFrac = 0.50, fallbackSec = 0.48, range = 28, width = 9.5, lunge = 5.0, projVel = 150, isChargeSkill = true, aoe = false, action = "Block", isSkill = true, isProjCast = true },
-                ["79608482598047"]  = { name = "1SS:Lion Song", kind = "Skill", hitFrac = 0.52, fallbackSec = 0.48, range = 44, width = 9.5, lunge = 18.0, isDashMove = true, isChargeSkill = true, aoe = false, action = "Block", isSkill = true },
-                ["115007418008557"] = { name = "1SS:Lion Song Finisher", kind = "Skill", hitFrac = 0.50, fallbackSec = 0.42, range = 44, width = 9.5, lunge = 18.0, isDashMove = true, isChargeSkill = true, aoe = false, action = "Block", isSkill = true },
+                -- Measured live on Katana/1SS M1s
+                ["127854907223516"] = { name = "Katana:Attack1", kind = "M1", hitFrac = 0.565, fallbackSec = 0.39, range = 9.2, width = 6.6, lunge = 1.6, aoe = false, action = "Block", isSkill = false, precision = true },
+                ["135412657447927"] = { name = "Katana:Attack2", kind = "M1", hitFrac = 0.620, fallbackSec = 0.41, range = 9.2, width = 6.6, lunge = 1.6, aoe = false, action = "Block", isSkill = false, precision = true },
+                ["93503495277569"]  = { name = "Katana:Attack3", kind = "M1", hitFrac = 0.545, fallbackSec = 0.37, range = 9.2, width = 6.6, lunge = 1.6, aoe = false, action = "Block", isSkill = false, precision = true },
+                ["77826698064342"]  = { name = "Katana:Attack4", kind = "M1", hitFrac = 0.635, fallbackSec = 0.44, range = 9.8, width = 7.0, lunge = 2.2, aoe = false, action = "Block", isSkill = false, precision = true },
+                -- Gun M1s (Flintlock / Rifle / DualGun) — calibrated ~0.30s + narrow aim cone (width=4.2) + bullet travel time!
+                ["100822018824793"] = { name = "Flintlock:Attack1", kind = "M1", hitFrac = 0.46, fallbackSec = 0.30, range = 26, width = 4.2, lunge = 1.0, projVel = 200, isGunM1 = true, aoe = false, action = "Block", isSkill = false, precision = true },
+                ["88259024258659"]  = { name = "Flintlock:Attack2", kind = "M1", hitFrac = 0.46, fallbackSec = 0.30, range = 26, width = 4.2, lunge = 1.0, projVel = 200, isGunM1 = true, aoe = false, action = "Block", isSkill = false, precision = true },
+                ["90775024181031"]  = { name = "Flintlock:Attack3", kind = "M1", hitFrac = 0.44, fallbackSec = 0.28, range = 26, width = 4.2, lunge = 1.0, projVel = 200, isGunM1 = true, aoe = false, action = "Block", isSkill = false, precision = true },
+                ["123591092066378"] = { name = "Flintlock:Attack4", kind = "M1", hitFrac = 0.48, fallbackSec = 0.31, range = 26, width = 4.2, lunge = 1.0, projVel = 200, isGunM1 = true, aoe = false, action = "Block", isSkill = false, precision = true },
+                ["87256071847945"]  = { name = "Flintlock:CriticalAttack", kind = "Crit", hitFrac = 0.42, fallbackSec = 0.34, range = 28, width = 6.0, lunge = 4.0, projVel = 200, isDashMove = true, aoe = false, action = "Block", isSkill = false, precision = true },
+                ["82813303740372"]  = { name = "Flintlock:SprintAttack", kind = "Crit", hitFrac = 0.42, fallbackSec = 0.34, range = 28, width = 6.0, lunge = 4.5, projVel = 200, isDashMove = true, aoe = false, action = "Block", isSkill = false, precision = true },
+                ["83016943520596"]  = { name = "Flintlock:SprintAttackA", kind = "Crit", hitFrac = 0.42, fallbackSec = 0.34, range = 28, width = 6.0, lunge = 4.5, projVel = 200, isDashMove = true, aoe = false, action = "Block", isSkill = false, precision = true },
+                ["128256176741020"] = { name = "Flintlock:SprintAttackD", kind = "Crit", hitFrac = 0.42, fallbackSec = 0.34, range = 28, width = 6.0, lunge = 4.5, projVel = 200, isDashMove = true, aoe = false, action = "Block", isSkill = false, precision = true },
+                ["118916004493705"] = { name = "Rifle:Attack1", kind = "M1", hitFrac = 0.48, fallbackSec = 0.33, range = 30, width = 4.2, lunge = 1.0, projVel = 200, isGunM1 = true, aoe = false, action = "Block", isSkill = false, precision = true },
+                ["92050643913920"]  = { name = "Rifle:Attack2", kind = "M1", hitFrac = 0.48, fallbackSec = 0.33, range = 30, width = 4.2, lunge = 1.0, projVel = 200, isGunM1 = true, aoe = false, action = "Block", isSkill = false, precision = true },
+                ["128370721219269"] = { name = "Rifle:Attack3", kind = "M1", hitFrac = 0.46, fallbackSec = 0.31, range = 30, width = 4.2, lunge = 1.0, projVel = 200, isGunM1 = true, aoe = false, action = "Block", isSkill = false, precision = true },
+                ["93004268539502"]  = { name = "Rifle:Attack4", kind = "M1", hitFrac = 0.50, fallbackSec = 0.34, range = 30, width = 4.2, lunge = 1.0, projVel = 200, isGunM1 = true, aoe = false, action = "Block", isSkill = false, precision = true },
+                ["17604777112"]     = { name = "Rifle:CriticalAttack", kind = "Crit", hitFrac = 0.40, fallbackSec = 0.35, range = 34, width = 6.0, lunge = 4.0, projVel = 200, isDashMove = true, aoe = false, action = "Block", isSkill = false, precision = true },
+                ["108537231415603"] = { name = "Rifle:SprintAttack", kind = "Crit", hitFrac = 0.38, fallbackSec = 0.34, range = 34, width = 6.0, lunge = 4.5, projVel = 200, isDashMove = true, aoe = false, action = "Block", isSkill = false, precision = true },
+                ["17595127814"]     = { name = "DualGun:Attack1", kind = "M1", hitFrac = 0.45, fallbackSec = 0.29, range = 24, width = 4.2, lunge = 1.0, projVel = 200, isGunM1 = true, aoe = false, action = "Block", isSkill = false, precision = true },
+                ["17598825972"]     = { name = "DualGun:Attack2", kind = "M1", hitFrac = 0.45, fallbackSec = 0.29, range = 24, width = 4.2, lunge = 1.0, projVel = 200, isGunM1 = true, aoe = false, action = "Block", isSkill = false, precision = true },
+                ["17595643016"]     = { name = "DualGun:Attack3", kind = "M1", hitFrac = 0.44, fallbackSec = 0.28, range = 24, width = 4.2, lunge = 1.0, projVel = 200, isGunM1 = true, aoe = false, action = "Block", isSkill = false, precision = true },
+                ["17595645337"]     = { name = "DualGun:Attack4", kind = "M1", hitFrac = 0.46, fallbackSec = 0.30, range = 24, width = 4.2, lunge = 1.0, projVel = 200, isGunM1 = true, aoe = false, action = "Block", isSkill = false, precision = true },
+                ["17595646143"]     = { name = "DualGun:Attack5", kind = "M1", hitFrac = 0.48, fallbackSec = 0.32, range = 24, width = 4.2, lunge = 1.0, projVel = 200, isGunM1 = true, aoe = false, action = "Block", isSkill = false, precision = true },
+                ["17595649872"]     = { name = "DualGun:CriticalAttack", kind = "Crit", hitFrac = 0.42, fallbackSec = 0.34, range = 26, width = 6.0, lunge = 4.5, projVel = 200, isDashMove = true, aoe = false, action = "Block", isSkill = false, precision = true },
+                ["17595650767"]     = { name = "DualGun:CriticalAttack2", kind = "Crit", hitFrac = 0.42, fallbackSec = 0.34, range = 26, width = 6.0, lunge = 4.5, projVel = 200, isDashMove = true, aoe = false, action = "Block", isSkill = false, precision = true },
+                ["17601065541"]     = { name = "DualGun:LungeAttack", kind = "Crit", hitFrac = 0.42, fallbackSec = 0.34, range = 26, width = 6.0, lunge = 5.0, projVel = 200, isDashMove = true, aoe = false, action = "Block", isSkill = false, precision = true },
+                -- Sniper Skills (measured from Double Up / Bomb Dial / Bang SkillEffects + live logs!)
+                ["81988298001917"]  = { name = "Double Up:DoubleUp1Flintlock", kind = "Skill", hitFrac = 0.72, fallbackSec = 0.56, range = 48, width = 6.0, lunge = 2.0, projVel = 200, aoe = false, action = "Block", isSkill = true, isProjCast = true, precision = true },
+                ["81746076114562"]  = { name = "Double Up:DoubleUp1Rifle", kind = "Skill", hitFrac = 0.70, fallbackSec = 0.58, range = 64, width = 6.0, lunge = 2.0, projVel = 200, aoe = false, action = "Block", isSkill = true, isProjCast = true, precision = true },
+                ["117356197450139"] = { name = "Double Up:DoubleUp2Flintlock", kind = "Skill", hitFrac = 0.72, fallbackSec = 0.59, range = 45, width = 10.0, lunge = 16.0, isDashMove = true, aoe = true, action = "Block", isSkill = true, precision = true },
+                ["139457895487319"] = { name = "Double Up:DoubleUp2FlintlockFeint", kind = "Skill", hitFrac = 0.72, fallbackSec = 0.59, range = 24, width = 12.0, lunge = 10.0, aoe = true, action = "Block", isSkill = true, precision = true },
+                ["73234495185313"]  = { name = "Double Up:DoubleUp2Rifle", kind = "Skill", hitFrac = 0.74, fallbackSec = 0.69, range = 70, width = 8.0, lunge = 2.0, aoe = true, action = "Block", isSkill = true, precision = true },
+                ["74182168906292"]  = { name = "Bang:Bang Flintlock", kind = "Skill", hitFrac = 0.62, fallbackSec = 0.52, range = 55, width = 6.5, lunge = 2.0, projVel = 200, aoe = false, action = "Block", isSkill = true, isProjCast = true, precision = true },
+                ["119596117344915"] = { name = "Bang:Bang Rifle", kind = "Skill", hitFrac = 0.62, fallbackSec = 0.54, range = 75, width = 6.5, lunge = 2.0, projVel = 200, aoe = false, action = "Block", isSkill = true, isProjCast = true, precision = true },
+                ["135366546650516"] = { name = "Bomb Dial:BombDial", kind = "Skill", hitFrac = 0.44, fallbackSec = 0.40, range = 22, width = 8.5, lunge = 12.0, isDashMove = true, aoe = false, action = "Block", isSkill = true, precision = true },
+                -- 1SS (One Sword) Precision Overrides (decompiled 3-hit 36 Pound Phoenix, Bezier Dragon, Bird Dance dash+slash, Lion Song blink+sheath!)
+                ["123024904142806"] = { name = "1SS:36 Pound Phoenix", kind = "Skill", hitFrac = 0.52, fallbackSec = 0.46, range = 40, width = 11.5, lunge = 3.0, projVel = 150, multiHits = 3, multiInterval = 0.15, aoe = false, action = "Block", isSkill = true, isProjCast = true, precision = true },
+                ["112696268381822"] = { name = "1SS:Bird Dance", kind = "Skill", hitFrac = 0.49, fallbackSec = 0.42, range = 54, width = 16.5, lunge = 14.0, projVel = 160, isDashMove = true, aoe = false, action = "Block", isSkill = true, isProjCast = true, precision = true },
+                ["126137788013186"] = { name = "1SS:Flying Dragon Blaze", kind = "Skill", hitFrac = 0.48, fallbackSec = 0.46, range = 18, width = 10.5, lunge = 6.0, projVel = 150, isChargeSkill = true, deferToProjWhenCharged = true, aoe = false, action = "Block", isSkill = true, isProjCast = true, precision = true },
+                ["79608482598047"]  = { name = "1SS:Lion Song", kind = "Skill", hitFrac = 0.24, fallbackSec = 0.28, range = 46, width = 13.0, lunge = 22.0, isDashMove = true, isChargeSkill = true, multiHits = 2, multiInterval = 0.38, aoe = false, action = "Block", isSkill = true, precision = true },
+                ["115007418008557"] = { name = "1SS:Lion Song Finisher", kind = "Skill", hitFrac = 0.28, fallbackSec = 0.30, range = 46, width = 13.0, lunge = 22.0, isDashMove = true, isChargeSkill = true, aoe = false, action = "Block", isSkill = true, precision = true },
                 -- 2SS (Two Sword) Precision Overrides
-                ["132149039350688"] = { name = "2SS:Mixed Bumaki", kind = "Skill", hitFrac = 0.46, fallbackSec = 0.52, range = 24, width = 11.0, lunge = 3.0, aoe = true, action = "Dodge", isSkill = true, isProjCast = true },
-                ["94393743749422"]  = { name = "2SS:Paradise Totsuka", kind = "Skill", hitFrac = 0.56, fallbackSec = 0.48, range = 24, width = 9.5, lunge = 10.0, isDashMove = true, aoe = false, action = "Block", isSkill = true },
+                ["132149039350688"] = { name = "2SS:Mixed Bumaki", kind = "Skill", hitFrac = 0.46, fallbackSec = 0.52, range = 24, width = 11.0, lunge = 3.0, aoe = true, action = "Dodge", isSkill = true, isProjCast = true, precision = true },
+                ["94393743749422"]  = { name = "2SS:Paradise Totsuka", kind = "Skill", hitFrac = 0.56, fallbackSec = 0.48, range = 24, width = 9.5, lunge = 10.0, isDashMove = true, aoe = false, action = "Block", isSkill = true, precision = true },
+                -- Black Leg Precision Overrides (Party Table 9-hit AoE, Collier fast lunge, Diable Jambe 5-hit AoE, Spectre 7-hit air barrage, Crits!)
+                ["88869435737457"]  = { name = "Black Leg:Party Table", kind = "Skill", hitFrac = 0.165, fallbackSec = 0.18, range = 14.5, width = 12.0, lunge = 3.5, aoe = true, action = "Block", isSkill = true, multiHits = 9, multiInterval = 0.23, precision = true },
+                ["135810366723066"] = { name = "Black Leg:Party Table Air", kind = "Skill", hitFrac = 0.165, fallbackSec = 0.18, range = 14.5, width = 12.0, lunge = 3.5, aoe = true, action = "Block", isSkill = true, multiHits = 9, multiInterval = 0.23, precision = true },
+                ["94642790430025"]  = { name = "Black Leg:Collier", kind = "Skill", hitFrac = 0.165, fallbackSec = 0.20, range = 18.0, width = 8.5, lunge = 10.0, isDashMove = true, aoe = false, action = "Block", isSkill = true, precision = true },
+                ["100585030076586"] = { name = "Black Leg:Collier Air", kind = "Skill", hitFrac = 0.22, fallbackSec = 0.24, range = 18.0, width = 10.0, lunge = 10.0, isDashMove = true, aoe = true, action = "Block", isSkill = true, precision = true },
+                ["85843662534443"]  = { name = "Black Leg:Diable Jambe", kind = "Skill", hitFrac = 0.18, fallbackSec = 0.20, range = 14.0, width = 10.0, lunge = 4.0, aoe = true, action = "Block", isSkill = true, multiHits = 5, multiInterval = 0.16, precision = true },
+                ["115345059888940"] = { name = "Black Leg:Spectre", kind = "Skill", hitFrac = 0.16, fallbackSec = 0.18, range = 15.0, width = 9.5, lunge = 5.0, isDashMove = true, aoe = false, action = "Block", isSkill = true, multiHits = 7, multiInterval = 0.15, precision = true },
+                ["17464974947"]     = { name = "Black Leg:CriticalAttack", kind = "Crit", hitFrac = 0.36, fallbackSec = 0.34, range = 14.0, width = 8.2, lunge = 6.0, isDashMove = true, aoe = false, action = "Block", isSkill = false, precision = true },
+                ["103862437765188"] = { name = "Black Leg:SprintAttack", kind = "Crit", hitFrac = 0.38, fallbackSec = 0.34, range = 15.0, width = 8.2, lunge = 7.5, isDashMove = true, aoe = false, action = "Block", isSkill = false, precision = true },
+                ["117759319045682"] = { name = "Black Leg:SprintAttackAir", kind = "Crit", hitFrac = 0.38, fallbackSec = 0.34, range = 15.0, width = 8.5, lunge = 7.5, isDashMove = true, aoe = false, action = "Block", isSkill = false, precision = true },
+                ["97899876637184"]  = { name = "Black Leg:Attack4Air", kind = "M1", hitFrac = 0.44, fallbackSec = 0.35, range = 12.0, width = 7.8, lunge = 3.5, aoe = false, action = "Block", isSkill = false, precision = true },
                 -- Axe-Hand Morgan (6/6 skills verified from SkillAnimations + MobEffects)
-                ["96929215236849"]  = { name = "Axe Hand:Spin", kind = "Skill", hitFrac = 0.24, fallbackSec = 0.35, range = 16.5, lunge = 3.0, aoe = true, action = "Block", isSkill = true, multiHits = 4, multiInterval = 0.25 },
-                ["78582808605187"]  = { name = "Axe Hand:Air Ripple", kind = "Skill", hitFrac = 0.45, fallbackSec = 0.48, range = 27, lunge = 2.5, aoe = true, action = "Block", isSkill = true, multiHits = 1, multiInterval = 0 },
-                ["113059838238937"] = { name = "Axe Hand:Dash Attack", kind = "Skill", hitFrac = 0.36, fallbackSec = 0.40, range = 25, width = 9.0, lunge = 12.0, aoe = false, action = "Block", isSkill = true, isDashMove = true, multiHits = 1, multiInterval = 0 },
-                ["73810513774663"]  = { name = "Axe Hand:Three Hit Slash", kind = "Skill", hitFrac = 0.26, fallbackSec = 0.33, range = 15.5, width = 9.0, lunge = 4.5, aoe = false, action = "Block", isSkill = true, isDashMove = true, multiHits = 3, multiInterval = 0.31 },
-                ["83400515255561"]  = { name = "Axe Hand:Downslam", kind = "Skill", hitFrac = 0.47, fallbackSec = 0.52, range = 12, lunge = 2.5, aoe = true, action = "Block", isSkill = true, multiHits = 1, multiInterval = 0 },
-                ["128204717028919"] = { name = "Axe Hand:Ranged Slash", kind = "Skill", hitFrac = 0.42, fallbackSec = 0.46, range = 12.5, width = 8.2, lunge = 2.5, aoe = false, action = "Block", isSkill = true, isProjCast = true, multiHits = 1, multiInterval = 0 },
+                ["96929215236849"]  = { name = "Axe Hand:Spin", kind = "Skill", hitFrac = 0.24, fallbackSec = 0.35, range = 16.5, lunge = 3.0, aoe = true, action = "Block", isSkill = true, multiHits = 4, multiInterval = 0.25, precision = true },
+                ["78582808605187"]  = { name = "Axe Hand:Air Ripple", kind = "Skill", hitFrac = 0.45, fallbackSec = 0.48, range = 27, lunge = 2.5, aoe = true, action = "Block", isSkill = true, multiHits = 1, multiInterval = 0, precision = true },
+                ["113059838238937"] = { name = "Axe Hand:Dash Attack", kind = "Skill", hitFrac = 0.36, fallbackSec = 0.40, range = 25, width = 9.0, lunge = 12.0, aoe = false, action = "Block", isSkill = true, isDashMove = true, multiHits = 1, multiInterval = 0, precision = true },
+                ["73810513774663"]  = { name = "Axe Hand:Three Hit Slash", kind = "Skill", hitFrac = 0.26, fallbackSec = 0.33, range = 15.5, width = 9.0, lunge = 4.5, aoe = false, action = "Block", isSkill = true, isDashMove = true, multiHits = 3, multiInterval = 0.31, precision = true },
+                ["83400515255561"]  = { name = "Axe Hand:Downslam", kind = "Skill", hitFrac = 0.47, fallbackSec = 0.52, range = 12, lunge = 2.5, aoe = true, action = "Block", isSkill = true, multiHits = 1, multiInterval = 0, precision = true },
+                ["128204717028919"] = { name = "Axe Hand:Ranged Slash", kind = "Skill", hitFrac = 0.42, fallbackSec = 0.46, range = 12.5, width = 8.2, lunge = 2.5, aoe = false, action = "Block", isSkill = true, isProjCast = true, multiHits = 1, multiInterval = 0, precision = true },
             }
             for idStr, info in pairs(precisionOverrides) do
                 registerAnim(idStr, info)
@@ -3563,8 +3629,9 @@ do
             end
 
             local reach = (customRange or 9.2) * math.max(1, scale * 0.88) + lungeAdd
-            local backOverlap = 1.8 * scale
-            local boxW = ((customWidth or 6.6) * math.max(1, scale * 0.88)) + 2.8
+            local backOverlap = (customWidth and customWidth <= 4.5) and 1.0 or (1.8 * scale)
+            local sidePad = (customWidth and customWidth <= 4.5) and 1.4 or 2.8
+            local boxW = ((customWidth or 6.6) * math.max(1, scale * 0.88)) + sidePad
             local halfW = boxW * 0.5
 
             if dy > (10 * scale) then
@@ -3723,8 +3790,10 @@ do
             local holdSec = math.clamp((opts and opts.holdSec) or ((S.parry.holdMs or 130) / 1000), 0.08, 0.34)
 
             -- Multi-attacker protection: if a FRESH parry window is ALREADY open (< 0.14s old), DO NOT drop Block!
-            -- Just extend the release timer to cover the second overlapping bandit cleanly!
-            if actionType == "Block" and PE.parryWindowActive and (now - PE.parryWindowStartedAt) < 0.14 then
+            -- For multi-hit follow-ups (>= 0.085s old), fall through to ReTap so each kick/slash opens a fresh Perfect Parry window!
+            local isMultiHit = (opts and opts.multiHit == true)
+            local extCutoff = isMultiHit and 0.085 or 0.14
+            if actionType == "Block" and PE.parryWindowActive and (now - PE.parryWindowStartedAt) < extCutoff then
                 if opts and opts.facePos then facePosition(opts.facePos) else faceAttacker(attacker) end
                 PE.blockToken = PE.blockToken + 1
                 local extToken = PE.blockToken
@@ -3740,11 +3809,11 @@ do
                 return true
             end
 
-            local minGlobalGap = (opts and opts.multiHit) and 0.09 or 0.11
+            local minGlobalGap = isMultiHit and 0.075 or 0.11
             if (now - PE.lastDefendGlobal) < minGlobalGap then return false end
             if attacker then
                 local prev = PE.lastDefendByAttacker[attacker]
-                local minAttGap = (opts and opts.multiHit) and 0.11 or 0.14
+                local minAttGap = isMultiHit and 0.085 or 0.14
                 if prev and (now - prev) < minAttGap then return false end
                 PE.lastDefendByAttacker[attacker] = now
             end
@@ -3822,8 +3891,9 @@ do
             end
 
             local retapNote = nil
-            if st == "Blocking" and (now - PE.parryWindowStartedAt) >= 0.14 then
-                -- Stale guard -> re-tap 1 frame to open fresh Perfect Parry window!
+            local retapAge = isMultiHit and 0.085 or 0.14
+            if (st == "Blocking" or PE.parryWindowActive) and (now - PE.parryWindowStartedAt) >= retapAge then
+                -- Stale guard / multi-hit next tick -> re-tap 1 frame to open fresh Perfect Parry window!
                 retapNote = "ReTap"
                 PE.parryWindowActive = false
                 fireCharRemote("Block", false)
@@ -3913,6 +3983,7 @@ do
                 lunge = spec.lunge or 1.6,
                 isDashMove = spec.isDashMove == true,
                 isChargeSkill = spec.isChargeSkill == true,
+                deferToProjWhenCharged = spec.deferToProjWhenCharged == true,
                 projVel = spec.projVel,
                 wasCharging = false,
                 aoe = spec.aoe == true,
@@ -3928,12 +3999,25 @@ do
         end
         PE.enqueueThreat = enqueueThreat
 
-        -- Exact 1-Shot Empirical Impact Calibrator (NEVER guesses direction — measures true impact instant!)
+        -- Exact 1-Shot Empirical Impact Calibrator (Anti-Burn/DoT/Multi-Hit Poisoning!)
         local function calibrateFromEmpiricalImpact(attacker, impactClock, evKind)
             local act = attacker and PE.activeAnims[attacker] or nil
             if not act or not act.id or not act.entry then return nil, nil end
+            if act.entry.isChargeSkill and evKind ~= "PARRY" then return act.id, nil end
+            if act.calibrated and evKind ~= "PARRY" then return act.id, nil end
+            if evKind == "HIT" then
+                local myChar = getChar()
+                local mySt = myChar and myChar:GetAttribute("ServerState") or nil
+                if mySt == "Unconscious" or mySt == "Carried" or mySt == "KnockedDown" or mySt == "Dying" then
+                    return act.id, nil
+                end
+                local attSt = attacker:GetAttribute("ServerState")
+                if attSt ~= "Attacking" and attSt ~= "CriticalAttacking" and attSt ~= "Skill" then
+                    return act.id, nil
+                end
+            end
             local elapsed = impactClock - (act.startedAt or 0)
-            if elapsed < 0.08 or elapsed > 2.8 then return act.id, nil end
+            if elapsed < 0.08 or elapsed > 2.4 then return act.id, nil end
             local len, spd = 0, 1
             pcall(function()
                 if act.track then
@@ -3942,11 +4026,12 @@ do
                 end
             end)
             if len and len > 0.10 and spd > 0.05 then
-                local trueFrac = math.clamp((elapsed * spd) / len, 0.18, 0.88)
+                local trueFrac = math.clamp((elapsed * spd) / len, 0.15, 0.86)
                 local prev = PE.learned[act.id]
-                local weight = (evKind == "PARRY") and 0.65 or ((evKind == "TELEGRAPH") and 0.70 or 0.50)
+                local weight = (evKind == "PARRY") and 0.65 or ((evKind == "TELEGRAPH") and 0.60 or 0.45)
                 local blended = prev and (prev * (1 - weight) + trueFrac * weight) or trueFrac
                 setLearnedFrac(act.id, blended, evKind == "PARRY")
+                act.calibrated = true
                 return act.id, trueFrac
             end
             return act.id, nil
@@ -4005,52 +4090,56 @@ do
                     remove = true
                 elseif item.attacker and not isAttackerAliveAndActive(item.attacker) then
                     remove = true
-                elseif item.track then
-                    local playing, tPos, tLen, tSpd = false, 0, 0, 1
-                    pcall(function()
-                        playing = item.track.IsPlaying
-                        tPos = item.track.TimePosition
-                        tLen = item.track.Length
-                        tSpd = math.abs(item.track.Speed)
-                    end)
-                    if not playing then
-                        remove = true
-                    else
-                        curSpd = math.max(0.4, tSpd)
-                        -- Global SkillCharge hold-until-release (fixes Lion Song, Flying Dragon Blaze & all charged skills!)
-                        local isChargingNow = (item.attacker and item.attacker:GetAttribute("SkillCharge") == true) or false
-                        if isChargingNow then
-                            item.wasCharging = true
-                            item.hitAt = now + 0.22
-                        elseif item.wasCharging then
-                            -- Released! Compute instant arrival (plus projectile travel time if applicable)
-                            item.wasCharging = false
-                            local travel = 0
-                            if item.projVel and item.attacker and hrp then
-                                local aPos = getModelPosition(item.attacker)
-                                if aPos then
-                                    travel = math.clamp((aPos - hrp.Position).Magnitude / math.max(20, item.projVel), 0, 0.45)
-                                end
-                            end
+                else
+                    -- Global SkillCharge hold-until-release applies to ALL pending threats (Anim, Fallback:Skill, Highlight, Glint!)
+                    local isChargingNow = (item.attacker and item.attacker:GetAttribute("SkillCharge") == true) or false
+                    if isChargingNow then
+                        item.wasCharging = true
+                        item.hitAt = now + 0.24
+                    elseif item.wasCharging then
+                        item.wasCharging = false
+                        local aPos = item.attacker and getModelPosition(item.attacker) or nil
+                        local distNow = (aPos and hrp) and (aPos - hrp.Position).Magnitude or 0
+                        if item.deferToProjWhenCharged and distNow > 16 then
+                            -- Charged Flying Dragon Blaze uses a Bezier homing dragon: let Proj tracker handle exact arrival!
+                            remove = true
+                        else
+                            local travel = (item.projVel and distNow > 0) and math.clamp(distNow / math.max(20, item.projVel), 0, 0.45) or 0
                             item.hitAt = now + 0.045 + travel
                             item.priority = math.max(item.priority, 3)
-                        elseif item.priority < 3 and item.hitFrac and tLen > 0.10 and tSpd > 0.05 and not item.isMultiFollowup then
-                            local frac = PE.learned[item.animId] or item.hitFrac
-                            local travel = 0
-                            if item.projVel and item.attacker and hrp then
-                                local aPos = getModelPosition(item.attacker)
-                                if aPos then
-                                    travel = math.clamp((aPos - hrp.Position).Magnitude / math.max(20, item.projVel), 0, 0.45)
+                        end
+                    end
+
+                    if not remove and item.track then
+                        local playing, tPos, tLen, tSpd = false, 0, 0, 1
+                        pcall(function()
+                            playing = item.track.IsPlaying
+                            tPos = item.track.TimePosition
+                            tLen = item.track.Length
+                            tSpd = math.abs(item.track.Speed)
+                        end)
+                        if not playing and not item.isMultiFollowup then
+                            remove = true
+                        elseif playing then
+                            curSpd = math.max(0.4, tSpd)
+                            if not isChargingNow and item.priority < 3 and item.hitFrac and tLen > 0.10 and tSpd > 0.05 and not item.isMultiFollowup then
+                                local frac = PE.learned[item.animId] or item.hitFrac
+                                local travel = 0
+                                if item.projVel and item.attacker and hrp then
+                                    local aPos = getModelPosition(item.attacker)
+                                    if aPos then
+                                        travel = math.clamp((aPos - hrp.Position).Magnitude / math.max(20, item.projVel), 0, 0.45)
+                                    end
                                 end
+                                item.hitAt = now + (((tLen * frac) - tPos) / tSpd) + travel
                             end
-                            item.hitAt = now + (((tLen * frac) - tPos) / tSpd) + travel
                         end
                     end
                 end
 
                 if not remove then
                     local rem = item.hitAt - now
-                    if rem < -0.14 or (now - item.createdAt) > 3.8 then
+                    if rem < -0.14 or (now - item.createdAt) > 6.5 then
                         remove = true
                     else
                         local function checkHit(predRem)
@@ -4064,7 +4153,7 @@ do
                             return inB, evDir, hbTag, exDist
                         end
 
-                        -- Pre-impact M1 yield (~0.36s ahead) & Early ShiftLock-proof 360° pre-face (~60ms before Block!)
+                        -- Pre-impact M1 yield (~0.36s ahead) & Early ShiftLock-proof 360° pre-face (~65ms before Block!)
                         if rem <= 0.36 and rem > -0.05 then
                             local inBox = checkHit(math.max(0, rem))
                             if inBox then
@@ -4086,20 +4175,26 @@ do
                                     if act == "Block" and item.source and string.find(item.source, "Guardbreak", 1, true) and isPostureCritical(char) then
                                         act = "Dodge"
                                     end
+                                    local isMultiChain = item.isMultiFollowup or (item.multiHitsLeft > 1)
+                                    local scaledInt = (item.multiInterval > 0.08) and math.clamp(item.multiInterval / curSpd, 0.11, 0.65) or 0
+                                    local defHold = item.holdSec
+                                    if isMultiChain and scaledInt > 0 then
+                                        defHold = math.min((S.parry.holdMs or 130) / 1000, math.max(0.08, scaledInt - 0.045))
+                                    end
                                     executeDefense(act, item.attacker, item.source, {
-                                        holdSec = item.holdSec,
+                                        holdSec = defHold,
                                         evadeDir = evadeDir,
                                         exitDist = exitDist,
                                         animId = item.animId,
                                         hb = hbTag,
-                                        multiHit = item.isMultiFollowup or (item.multiHitsLeft > 1),
+                                        multiHit = isMultiChain,
                                     })
-                                    if item.multiHitsLeft > 1 and item.multiInterval > 0.10 then
-                                        local scaledInt = math.clamp(item.multiInterval / curSpd, 0.12, 0.65)
+                                    if item.multiHitsLeft > 1 and scaledInt > 0 then
                                         item.multiHitsLeft = item.multiHitsLeft - 1
                                         item.isMultiFollowup = true
-                                        item.hitAt = now + scaledInt
-                                        item.holdSec = math.min((S.parry.holdMs or 130) / 1000, math.max(0.08, scaledInt - 0.06))
+                                        -- Anchor next hit to previous impact time (NOT now + scaledInt, which drifted earlier by leadSec per hit!)
+                                        item.hitAt = math.max(now + 0.04, item.hitAt + scaledInt)
+                                        item.holdSec = math.min((S.parry.holdMs or 130) / 1000, math.max(0.08, scaledInt - 0.045))
                                     else
                                         remove = true
                                     end
@@ -4133,12 +4228,21 @@ do
                     local ltd = char:GetAttribute("LastTimeDamaged")
                     if type(ltd) ~= "number" then return end
                     local impactClock = serverToClock(ltd) or os.clock()
+                    local mySt = tostring(char:GetAttribute("ServerState") or "-")
+                    local recentDef = PE.lastDefendCtx and (os.clock() - PE.lastDefendCtx.at) <= 0.85
                     local att = (PE.lastDefendCtx and (os.clock() - PE.lastDefendCtx.at) <= 0.6 and PE.lastDefendCtx.attacker)
                         or findNearestActiveAttacker(26)
+                    local attSt = att and att:GetAttribute("ServerState") or nil
+                    local isDowned = (mySt == "Unconscious" or mySt == "Carried" or mySt == "Dying")
+                    local isAttIdle = (att ~= nil and attSt ~= "Attacking" and attSt ~= "CriticalAttacking" and attSt ~= "Skill")
+                    if isDowned or (isAttIdle and not recentDef) then
+                        -- Burn / AzureBurn / Bleed DoT tick or downed damage — never calibrate or pollute HIT stats!
+                        return
+                    end
                     local animId, trueFrac = calibrateFromEmpiricalImpact(att, impactClock, "HIT")
                     local deltaMs = nil
                     local note = "Unblocked"
-                    if PE.lastDefendCtx and (os.clock() - PE.lastDefendCtx.at) <= 0.85 then
+                    if recentDef then
                         deltaMs = (impactClock - PE.lastDefendCtx.at) * 1000
                         note = (deltaMs > 160) and "TooEarly" or ((deltaMs < -15) and "TooLate" or "Pierced")
                     end
@@ -4150,7 +4254,7 @@ do
                         frac = trueFrac and (math.floor(trueFrac * 1000) / 1000) or nil,
                         deltaMs = deltaMs,
                         dist = d, fwd = f, side = s,
-                        mySt = tostring(char:GetAttribute("ServerState")),
+                        mySt = mySt,
                         note = note,
                     })
                 end))
@@ -4289,6 +4393,21 @@ do
 
                         local ctx = PE.lastDefendCtx
                         local att = (ctx and (now - ctx.at) <= 0.6 and ctx.attacker) or findNearestActiveAttacker(24)
+                        -- Phase-lock any pending multi-hit chain from this attacker to exact observed parry impact!
+                        if att then
+                            for _, pend in ipairs(PE.pending) do
+                                if not pend.cancelled and pend.attacker == att and pend.isMultiFollowup and pend.multiInterval and pend.multiInterval > 0.08 then
+                                    local pSpd = 1
+                                    if pend.track then
+                                        pcall(function()
+                                            if pend.track.IsPlaying then pSpd = math.max(0.4, math.abs(pend.track.Speed)) end
+                                        end)
+                                    end
+                                    local sInt = math.clamp(pend.multiInterval / pSpd, 0.11, 0.65)
+                                    pend.hitAt = math.max(now + 0.03, impactClock + sInt)
+                                end
+                            end
+                        end
                         local animId, trueFrac = calibrateFromEmpiricalImpact(att, impactClock, "PARRY")
                         local deltaMs = (ctx and (now - ctx.at) <= 0.6) and ((impactClock - ctx.at) * 1000) or nil
                         local d, f, s = getRelCoords(att)
@@ -4371,18 +4490,24 @@ do
                         tLen = track.Length
                         tSpd = math.abs(track.Speed)
                     end)
-                    -- Universal M1 rule: unlearned M1s across all clip lengths (0.47s..0.90s) impact around ~0.39s-0.42s!
+                    -- Universal M1 rule: unlearned melee M1s impact around ~0.39s-0.42s; precision & Gun M1s keep exact frac!
                     local frac = PE.learned[idStr]
                     if not frac then
-                        if (not entry.isSkill) and entry.kind == "M1" and tLen > 0.25 then
+                        if entry.precision then
+                            frac = entry.hitFrac or 0.50
+                        elseif (not entry.isSkill) and entry.kind == "M1" and tLen > 0.25 then
                             frac = math.clamp((entry.fallbackSec or 0.40) / tLen, 0.36, 0.72)
                         else
                             frac = entry.hitFrac or 0.56
                         end
                     end
-                    local estSec = (tLen > 0.10 and tSpd > 0.05)
+                    local travel = 0
+                    if entry.projVel and hrp and aPos then
+                        travel = math.clamp((aPos - hrp.Position).Magnitude / math.max(20, entry.projVel), 0, 0.45)
+                    end
+                    local estSec = ((tLen > 0.10 and tSpd > 0.05)
                         and ((tLen * frac) / tSpd)
-                        or (entry.fallbackSec or 0.39)
+                        or (entry.fallbackSec or 0.39)) + travel
 
                     PE.lastAnimSeen = entry.name or idStr
                     enqueueThreat({
@@ -4403,6 +4528,7 @@ do
                         lunge = entry.lunge or 1.6,
                         isDashMove = entry.isDashMove == true,
                         isChargeSkill = entry.isChargeSkill == true,
+                        deferToProjWhenCharged = entry.deferToProjWhenCharged == true,
                         projVel = entry.projVel,
                         aoe = entry.aoe == true,
                         requireFacing = not entry.aoe,
@@ -4515,12 +4641,18 @@ do
                     handleEntityGroundPath(model)
                 end))
 
-                -- Layer 3 Fallback: Generic ServerState swing (low priority=1, only fires if unknown AnimID & no Highlight!)
+                -- Layer 3 Fallback: Generic ServerState swing (low priority=1, only fires if unknown AnimID & not charging!)
                 addConn(model:GetAttributeChangedSignal("ServerState"):Connect(function()
                     if not S.live or S.unloading or not S.parry.autoParry or not S.parry.parryMelee then return end
                     local state = model:GetAttribute("ServerState")
                     if state ~= "Attacking" and state ~= "CriticalAttacking" and state ~= "Skill" then return end
                     if not isAttackerAliveAndActive(model) then return end
+                    if state == "Skill" and model:GetAttribute("SkillCharge") == true then return end
+                    local actNow = PE.activeAnims[model]
+                    if actNow and actNow.entry and (os.clock() - (actNow.startedAt or 0)) <= 0.65 then
+                        if state == "Skill" and actNow.entry.isSkill then return end
+                        if state == "Attacking" and not actNow.entry.isSkill then return end
+                    end
 
                     local mRange = (state == "Skill") and (S.parry.range or 18) or 9.6
                     local hrp = getHRP()
@@ -4545,6 +4677,47 @@ do
                     })
                 end))
             end
+
+            -- Layer 3b: Sniper Lock-On SkillEffects Hooks (Double Up Windup2F=0.60s / Windup2R=0.70s / Bomb Dial Windup=0.50s)
+            pcall(function()
+                if S.hookedSkillFx then return end
+                local skFxRoot = ReplicatedStorage:FindFirstChild("Modules")
+                    and ReplicatedStorage.Modules:FindFirstChild("SkillEffects")
+                local sniperFx = skFxRoot and skFxRoot:FindFirstChild("Sniper")
+                if not sniperFx then return end
+                local hooked = {}
+                local function hookLockFn(modInst, fnName, exactSec, label)
+                    if not modInst or not modInst:IsA("ModuleScript") then return end
+                    local okM, tbl = pcall(require, modInst)
+                    if not okM or type(tbl) ~= "table" or type(tbl[fnName]) ~= "function" then return end
+                    local origFn = tbl[fnName]
+                    table.insert(hooked, { mod = tbl, fnName = fnName, orig = origFn })
+                    tbl[fnName] = function(caster, target, ...)
+                        if S.live and not S.unloading and S.parry.autoParry and target and target == getChar() and caster ~= target then
+                            pcall(function()
+                                enqueueThreat({
+                                    attacker = caster,
+                                    hitAt = os.clock() + exactSec,
+                                    actionType = "Block",
+                                    source = label,
+                                    priority = 4,
+                                    hasGroundGeo = true,
+                                    range = 120,
+                                    aoe = true,
+                                    requireFacing = false,
+                                })
+                            end)
+                        end
+                        return origFn(caster, target, ...)
+                    end
+                end
+                local duMod = sniperFx:FindFirstChild("Double Up")
+                hookLockFn(duMod, "Windup2F", 0.59, "Sniper:DoubleUp2F")
+                hookLockFn(duMod, "Windup2R", 0.69, "Sniper:DoubleUp2R")
+                local bdMod = sniperFx:FindFirstChild("Bomb Dial")
+                hookLockFn(bdMod, "Windup", 0.49, "Sniper:BombDialLock")
+                if #hooked > 0 then S.hookedSkillFx = hooked end
+            end)
 
             local entFolder = Workspace:FindFirstChild("Entities")
             if entFolder then
@@ -4640,11 +4813,78 @@ do
         installHooks()
 
         -- ====================================================================
-        -- 6. LIVE PROJECTILE TRACKER (All 43 Combat Projectiles: Steered, Gravity, Mines)
+        -- 6. LIVE PROJECTILE TRACKER (Exact Sim.Simulate a8 ID, Bezier, Homing, DelayStep, Multi-Hit!)
         -- ====================================================================
         local function predictProjIntercept(proj, pPos, myPos, now)
             local remLife = math.max(0.02, proj.expiresAt - now)
+            local elapsed = math.max(0, now - proj.startedAt)
             local hitR = proj.radius + 2.5
+
+            -- DelayStep: projectile hovers at 0.1 velocity until delayStep expires!
+            local delayWait = 0
+            if proj.delayStep and proj.delayStep > 0 and elapsed < proj.delayStep then
+                delayWait = proj.delayStep - elapsed
+            end
+
+            -- 1. Exact Bezier Curve Path (e.g. Charged 1SS:Flying Dragon Blaze!)
+            if proj.bezier and type(proj.bezier.CalculatePositionRelativeToLength) == "function" then
+                local life = math.max(0.08, proj.totalLife or 0.6)
+                local steps = 16
+                local dt = remLife / steps
+                local prev = pPos
+                local bestEta, bestDir, bestExit = nil, nil, 0
+                for s = 1, steps do
+                    local tFuture = elapsed + s * dt
+                    local alpha = math.clamp(tFuture / life, 0, 1)
+                    local okB, nxt = pcall(proj.bezier.CalculatePositionRelativeToLength, proj.bezier, alpha)
+                    if okB and typeof(nxt) == "Vector3" then
+                        local seg = nxt - prev
+                        local segLen = seg.Magnitude
+                        local effR = (s == steps) and (hitR + 6.0) or hitR
+                        if segLen > 0.01 then
+                            local segDir = seg / segLen
+                            local projT = math.clamp((myPos - prev):Dot(segDir), 0, segLen)
+                            local closest = prev + segDir * projT
+                            if (myPos - closest).Magnitude <= effR then
+                                bestEta = math.max(0, (s - 1) * dt + (projT / segLen) * dt)
+                                local flatDir = Vector3.new(segDir.X, 0, segDir.Z)
+                                flatDir = (flatDir.Magnitude > 0.05) and flatDir.Unit or Vector3.new(0, 0, 1)
+                                local right = Vector3.new(-flatDir.Z, 0, flatDir.X)
+                                local sideSign = ((myPos - closest):Dot(right) >= 0) and 1 or -1
+                                bestDir = (right * sideSign).Unit
+                                bestExit = effR + 5.0
+                                break
+                            end
+                        elseif (myPos - nxt).Magnitude <= effR then
+                            bestEta = math.max(0, s * dt)
+                            local away = Vector3.new(myPos.X - nxt.X, 0, myPos.Z - nxt.Z)
+                            bestDir = (away.Magnitude > 0.05) and away.Unit or Vector3.new(0, 0, 1)
+                            bestExit = effR + 5.0
+                            break
+                        end
+                        prev = nxt
+                    end
+                end
+                if bestEta then
+                    return true, bestEta + delayWait, bestDir, bestExit
+                end
+                return false, nil, nil, 0
+            end
+
+            -- 2. AutoTrackedTarget Homing Projectile (aimed straight at LocalPlayer!)
+            if proj.homingUs then
+                local toMe = myPos - pPos
+                local d = toMe.Magnitude
+                local spd = math.max(15, proj.liveSpd or proj.vel)
+                if d <= (spd * remLife + hitR + 4.0) then
+                    local eta = math.max(0, (d - proj.radius) / spd) + delayWait
+                    local flatDir = Vector3.new(toMe.X, 0, toMe.Z)
+                    flatDir = (flatDir.Magnitude > 0.05) and flatDir.Unit or Vector3.new(0, 0, 1)
+                    local right = Vector3.new(-flatDir.Z, 0, flatDir.X)
+                    return true, eta, right, hitR + 5.0
+                end
+                return false, nil, nil, 0
+            end
 
             if proj.vel < 3.0 then
                 local d = (myPos - pPos).Magnitude
@@ -4672,7 +4912,7 @@ do
                         local projT = math.clamp((myPos - prev):Dot(segDir), 0, segLen)
                         local closest = prev + segDir * projT
                         if (myPos - closest).Magnitude <= hitR then
-                            local eta = math.max(0, (s - 1) * dt + (projT / segLen) * dt)
+                            local eta = math.max(0, (s - 1) * dt + (projT / segLen) * dt) + delayWait
                             local flatDir = Vector3.new(segDir.X, 0, segDir.Z)
                             if flatDir.Magnitude < 0.05 then flatDir = Vector3.new(0, 0, 1) else flatDir = flatDir.Unit end
                             local right = Vector3.new(-flatDir.Z, 0, flatDir.X)
@@ -4695,7 +4935,7 @@ do
             local closest = pPos + dir * math.max(0, along)
             local perp = (myPos - closest).Magnitude
             if perp <= hitR then
-                local eta = math.max(0, (along - proj.radius) / math.max(10, spd))
+                local eta = math.max(0, (along - proj.radius) / math.max(10, spd)) + delayWait
                 local flatDir = Vector3.new(dir.X, 0, dir.Z)
                 if flatDir.Magnitude < 0.05 then flatDir = Vector3.new(0, 0, 1) else flatDir = flatDir.Unit end
                 local right = Vector3.new(-flatDir.Z, 0, flatDir.X)
@@ -4713,9 +4953,23 @@ do
                 ["Cannonball"] = true, ["DeckCannonball"] = true,
                 ["DoubleUpBomb"] = true, ["Fireflies"] = true,
             }
+            -- Projectiles whose OnSpatialIntersection loops multiple ApplyDamage ticks (verified from decompile!)
+            local MULTI_HIT_PROJ = {
+                ["36 Pound Phoenix"] = { hits = 3, interval = 0.15 },
+                ["Water Spit"] = { hits = 3, interval = 0.16 },
+            }
 
             local mods = ReplicatedStorage:FindFirstChild("Modules")
             local shared = mods and mods:FindFirstChild("Shared")
+            local bezierMod = shared and shared:FindFirstChild("Bezier")
+            local BezierLib = nil
+            if bezierMod and bezierMod:IsA("ModuleScript") then
+                local okB, bLib = pcall(require, bezierMod)
+                if okB and type(bLib) == "table" and type(bLib.new) == "function" then
+                    BezierLib = bLib
+                end
+            end
+
             local projRoot = shared and shared:FindFirstChild("Projectiles")
             local defsFolder = projRoot and projRoot:FindFirstChild("Definitions")
             if defsFolder then
@@ -4724,18 +4978,21 @@ do
                         local okD, def = pcall(require, desc)
                         if okD and type(def) == "table" then
                             local props = type(def.Properties) == "table" and def.Properties or {}
+                            local isRay = (def.EntityDetectionType == "Raycast")
                             local rad = tonumber(props.Radius) or tonumber(def.Radius)
                             if not rad then
                                 local pw = tonumber(props.Width) or 0
                                 local pr = tonumber(props.Range) or 0
-                                rad = math.max(pw * 0.5, pr * 0.5, 4.0)
+                                rad = isRay and math.max(pw * 0.5, 2.5) or math.max(pw * 0.5, pr * 0.5, 4.0)
                             end
                             local isMulti = (tonumber(def.MultiHitRate) ~= nil and tonumber(def.MultiHitRate) > 0)
                             PE.projDefs[desc.Name] = {
                                 vel = tonumber(def.Velocity) or 100,
                                 lifetime = tonumber(def.Lifetime) or 1.2,
                                 gravity = tonumber(def.Gravity) or 0,
+                                delayStep = tonumber(def.DelayStep) or 0,
                                 radius = rad,
+                                isRaycast = isRay,
                                 multiHit = isMulti,
                                 heavy = HEAVY_DODGE_PROJ[desc.Name] == true or isMulti or rad >= 12,
                             }
@@ -4754,9 +5011,11 @@ do
 
             local origSim = Sim.Simulate
             local origSteer = type(Sim.Steer) == "function" and Sim.Steer or nil
-            S.hookedProjSim = { mod = Sim, orig = origSim, origSteer = origSteer }
+            local origApplySteer = type(Sim.ApplySteer) == "function" and Sim.ApplySteer or nil
+            S.hookedProjSim = { mod = Sim, orig = origSim, origSteer = origSteer, origApplySteer = origApplySteer }
 
-            Sim.Simulate = function(caster, projType, origin, dir, overrides, projId, serverStart, a8, ...)
+            -- EXACT Simulation.Simulate signature: (caster, projType, origin, dir, overrides, attackData, serverStart, projId)
+            Sim.Simulate = function(caster, projType, origin, dir, overrides, attackData, serverStart, projId, ...)
                 if S.live and not S.unloading and E.FourBluesLoadEpoch == loadEpoch then
                     pcall(function()
                         local pName = tostring(projType or "")
@@ -4764,33 +5023,62 @@ do
                         if caster and caster == getChar() then return end
                         if typeof(origin) ~= "Vector3" or typeof(dir) ~= "Vector3" or dir.Magnitude < 0.01 then return end
                         local def = PE.projDefs[pName] or {}
-                        local vel = (type(overrides) == "table" and tonumber(overrides.Velocity)) or def.vel or 100
-                        local life = (type(overrides) == "table" and tonumber(overrides.Lifetime)) or def.lifetime or 1.2
-                        local grav = (type(overrides) == "table" and tonumber(overrides.Gravity)) or def.gravity or 0
-                        local ovProps = (type(overrides) == "table" and type(overrides.Properties) == "table") and overrides.Properties or nil
+                        local ov = (type(overrides) == "table") and overrides or nil
+                        local vel = (ov and tonumber(ov.Velocity)) or def.vel or 100
+                        local life = (ov and tonumber(ov.Lifetime)) or def.lifetime or 1.2
+                        local grav = (ov and tonumber(ov.Gravity)) or def.gravity or 0
+                        local delayStep = (ov and tonumber(ov.DelayStep)) or def.delayStep or 0
+                        local ovProps = (ov and type(ov.Properties) == "table") and ov.Properties or nil
                         local rad = (ovProps and (tonumber(ovProps.Radius) or (tonumber(ovProps.Width) and tonumber(ovProps.Width) * 0.5)))
                             or def.radius or 4.5
+                        local bezierObj = nil
+                        if BezierLib and ov and type(ov.BezierPoints) == "table" and #ov.BezierPoints >= 2 then
+                            local okB, bObj = pcall(BezierLib.new, table.unpack(ov.BezierPoints))
+                            if okB and bObj then bezierObj = bObj end
+                        end
+                        local homingUs = false
+                        local autoT = ov and ov.AutoTrackedTarget or nil
+                        local myC = getChar()
+                        if myC and typeof(autoT) == "Instance" and (autoT == myC or autoT:IsDescendantOf(myC)) then
+                            homingUs = true
+                        end
                         local now = os.clock()
                         local elapsed = (type(serverStart) == "number") and math.clamp(Workspace:GetServerTimeNow() - serverStart, 0, life) or 0
                         local remLife = math.max(0.05, life - elapsed)
-                        -- Calibrate caster's active projectile-cast AnimID to exact release moment!
-                        if caster then
-                            calibrateFromEmpiricalImpact(caster, now - elapsed, "TELEGRAPH")
+                        -- When a Bezier homing projectile spawns (e.g. Charged Flying Dragon Blaze), cancel stale Anim threat so Bezier tracker has exclusive timing!
+                        if bezierObj and caster then
+                            for _, pend in ipairs(PE.pending) do
+                                if not pend.cancelled and pend.attacker == caster and pend.deferToProjWhenCharged then
+                                    pend.cancelled = true
+                                end
+                            end
                         end
-                        local key = projId or (pName .. "_" .. tostring(now))
+                        -- Only calibrate non-charged, non-Bezier projectile cast AnimIDs!
+                        if caster and not bezierObj and not (ov and ov.DelayStep) then
+                            local act = PE.activeAnims[caster]
+                            if act and act.entry and not act.entry.isChargeSkill and not act.entry.isGunM1 then
+                                calibrateFromEmpiricalImpact(caster, now - elapsed, "TELEGRAPH")
+                            end
+                        end
+                        local realId = projId
+                        local key = realId or (pName .. "_" .. tostring(now))
                         PE.activeProjectiles[key] = {
-                            id = projId, caster = caster, name = pName,
+                            id = realId, caster = caster, name = pName,
                             origin = origin, dir = dir.Unit,
                             vel = math.max(0.01, vel), liveSpd = math.max(0.01, vel),
                             liveVelVec = dir.Unit * math.max(0.01, vel),
-                            gravity = grav, radius = math.clamp(rad, 1.5, 25),
+                            gravity = grav, delayStep = delayStep,
+                            bezier = bezierObj, homingUs = homingUs,
+                            totalLife = life,
+                            radius = math.clamp(rad, 1.5, 25),
                             heavy = def.heavy == true or rad >= 12,
+                            multiSpec = MULTI_HIT_PROJ[pName],
                             startedAt = now - elapsed, expiresAt = now + remLife,
                             prevPos = origin, prevAt = now, parried = false, nilFrames = 0,
                         }
                     end)
                 end
-                return origSim(caster, projType, origin, dir, overrides, projId, serverStart, a8, ...)
+                return origSim(caster, projType, origin, dir, overrides, attackData, serverStart, projId, ...)
             end
 
             if origSteer then
@@ -4805,6 +5093,25 @@ do
                         end)
                     end
                     return origSteer(projId, newDir, a3, a4, ...)
+                end
+            end
+
+            if origApplySteer then
+                Sim.ApplySteer = function(projId, newOrigin, newDir, ts, ...)
+                    if S.live and not S.unloading and projId and PE.activeProjectiles[projId] then
+                        pcall(function()
+                            local pr = PE.activeProjectiles[projId]
+                            if typeof(newOrigin) == "Vector3" then
+                                pr.origin = newOrigin
+                                pr.prevPos = newOrigin
+                            end
+                            if typeof(newDir) == "Vector3" and newDir.Magnitude > 0.01 then
+                                pr.dir = newDir.Unit
+                                pr.liveVelVec = pr.dir * pr.liveSpd
+                            end
+                        end)
+                    end
+                    return origApplySteer(projId, newOrigin, newDir, ts, ...)
                 end
             end
 
@@ -4830,7 +5137,7 @@ do
                                 if dv.Magnitude > 0.15 then
                                     local vVec = dv / dt
                                     proj.liveVelVec = vVec
-                                    proj.liveSpd = math.clamp(vVec.Magnitude, 5, 500)
+                                    proj.liveSpd = math.clamp(vVec.Magnitude, 5, 1200)
                                     proj.dir = vVec.Unit
                                 end
                                 proj.prevPos = pPos
@@ -4838,7 +5145,7 @@ do
                             end
                         else
                             proj.nilFrames = (proj.nilFrames or 0) + 1
-                            if proj.nilFrames >= 3 then dead = true end
+                            if proj.nilFrames >= 4 then dead = true end
                         end
                     end
 
@@ -4854,11 +5161,35 @@ do
                             local action = (proj.heavy and S.parry.dodgeHeavyProj) and "Dodge" or "Block"
                             local triggerWin = (action == "Dodge") and math.max(leadSec + 0.08, 0.18) or leadSec
                             if eta <= triggerWin then
+                                local ms = proj.multiSpec
+                                local holdT = ms and math.min((S.parry.holdMs or 130) / 1000, math.max(0.085, ms.interval - 0.045))
+                                    or math.clamp((S.parry.holdMs or 130) / 1000, 0.10, 0.28)
                                 local fired = executeDefense(action, proj.caster, "Proj:" .. proj.name, {
-                                    holdSec = math.clamp((S.parry.holdMs or 130) / 1000, 0.10, 0.28),
+                                    holdSec = holdT,
                                     facePos = pPos, evadeDir = evadeDir, exitDist = exitDist, hb = "Proj",
+                                    multiHit = ms ~= nil,
                                 })
-                                if fired then proj.parried = true end
+                                if fired then
+                                    proj.parried = true
+                                    -- Multi-hit projectiles (e.g. 36 Pound Phoenix 3x every 0.15s): queue remaining ticks!
+                                    if action == "Block" and ms and ms.hits > 1 then
+                                        enqueueThreat({
+                                            attacker = proj.caster,
+                                            hitAt = now + eta + ms.interval,
+                                            actionType = "Block",
+                                            source = "Proj:" .. proj.name .. "(Multi)",
+                                            priority = 4,
+                                            hasGroundGeo = true,
+                                            range = 85,
+                                            aoe = true,
+                                            requireFacing = false,
+                                            holdSec = holdT,
+                                            multiHits = ms.hits - 1,
+                                            multiInterval = ms.interval,
+                                            isMultiFollowup = true,
+                                        })
+                                    end
+                                end
                             end
                         end
                     end
@@ -13882,7 +14213,7 @@ function API.Unload()
         end
     end
 
-    -- Restore Projectiles.Simulation hooks (Simulate + Steer)
+    -- Restore Projectiles.Simulation hooks (Simulate + Steer + ApplySteer)
     if S.hookedProjSim and type(S.hookedProjSim.mod) == "table" then
         if type(S.hookedProjSim.orig) == "function" then
             pcall(function() S.hookedProjSim.mod.Simulate = S.hookedProjSim.orig end)
@@ -13890,7 +14221,20 @@ function API.Unload()
         if type(S.hookedProjSim.origSteer) == "function" then
             pcall(function() S.hookedProjSim.mod.Steer = S.hookedProjSim.origSteer end)
         end
+        if type(S.hookedProjSim.origApplySteer) == "function" then
+            pcall(function() S.hookedProjSim.mod.ApplySteer = S.hookedProjSim.origApplySteer end)
+        end
         S.hookedProjSim = nil
+    end
+
+    -- Restore Sniper SkillEffects lock-on hooks
+    if type(S.hookedSkillFx) == "table" then
+        for _, rec in ipairs(S.hookedSkillFx) do
+            if type(rec.mod) == "table" and rec.fnName and type(rec.orig) == "function" then
+                pcall(function() rec.mod[rec.fnName] = rec.orig end)
+            end
+        end
+        S.hookedSkillFx = nil
     end
 
     -- Restore CharacterEffects hooks
