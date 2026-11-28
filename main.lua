@@ -921,6 +921,12 @@ do
         if model:GetAttribute("QuestPrivateOwnerId") == LocalPlayer.UserId then
             return false
         end
+        -- Never skip world/story bosses (e.g. Axe-Hand Morgan, Smoker) even in Marine mode
+        if model:GetAttribute("BossFatigueMax") ~= nil
+            or model:GetAttribute("BossBarOpen") == true
+            or model:GetAttribute("BossShares") ~= nil then
+            return false
+        end
         if isMarineMode() and S.faction.skipFriendlyMarineMobs then
             local mFac = model:GetAttribute("Faction")
             if mFac == "Marine" then
