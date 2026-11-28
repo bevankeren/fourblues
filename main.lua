@@ -11642,18 +11642,32 @@ local function buildUI()
             end
         end
 
-        -- Build full island grid from Corners (always replicated even with StreamingEnabled!) + HOP_ISLANDS fallback
+        -- Build deduplicated zero-gap grid: known docks/shores FIRST, then full 680-stud Corners grid per island
         local grid = {}
+        local function addGridPoint(rName, pt)
+            for _, ex in ipairs(grid) do
+                if (ex.pos - pt).Magnitude < 420 then return end
+            end
+            table.insert(grid, { name = rName, pos = pt })
+        end
+
         local regions = Workspace:FindFirstChild("Map") and Workspace.Map:FindFirstChild("Regions")
         local order = { "Goa Kingdom", "Shells Town", "Loguetown", "Arlong Park", "Alabasta", "Marrow Island", "Marine Outpost", "Armament Island", "Observation Island", "Thriller Bark", "Skypiea", "Goa Forest" }
         local regMap = {}
         if regions then
             for _, r in ipairs(regions:GetChildren()) do regMap[r.Name] = r end
         end
-        -- Check Dorran's default Goa Kingdom spot + high yards first
-        table.insert(grid, { name = "Goa Kingdom", pos = Vector3.new(-1905, 45, 160) })
-        table.insert(grid, { name = "Armament Island", pos = Vector3.new(-4838, 435, 11294) })
-        table.insert(grid, { name = "Observation Island", pos = Vector3.new(1186, 600, 8983) })
+
+        -- Pass 1: high-probability spots (Dorran default Goa spot + main island docks/towns/yards)
+        addGridPoint("Goa Kingdom", Vector3.new(-1905, 45, 160))
+        addGridPoint("Armament Island", Vector3.new(-4838, 435, 11294))
+        addGridPoint("Observation Island", Vector3.new(1186, 600, 8983))
+        for _, hi in ipairs(HOP_ISLANDS) do
+            local rn = hi.name:gsub("%s*%b()", "")
+            addGridPoint(rn, hi.pos + Vector3.new(0, 30, 0))
+        end
+
+        -- Pass 2: full Corners bounding box per island (680-stud step matches 512-stud StreamingTargetRadius with zero gaps)
         for _, rName in ipairs(order) do
             local r = regMap[rName]
             local corners = r and r:FindFirstChild("Corners")
@@ -11672,41 +11686,61 @@ local function buildUI()
                 local scanY = (rName == "Skypiea") and 4710 or 45
                 local spanX = maxX - minX
                 local spanZ = maxZ - minZ
-                -- StreamingTargetRadius is 512 studs -> 680-stud grid guarantees zero blind spots (diag/2 = 480 < 512)
-                local step = (rName == "Observation Island") and 1000 or 680
+                local step = (rName == "Observation Island") and 900 or 680
                 local nx = math.max(1, math.min(7, math.ceil(spanX / step)))
                 local nz = math.max(1, math.min(7, math.ceil(spanZ / step)))
                 for ix = 1, nx do
                     local x = minX + spanX * ((ix - 0.5) / nx)
                     for iz = 1, nz do
                         local z = minZ + spanZ * ((iz - 0.5) / nz)
-                        table.insert(grid, { name = rName, pos = Vector3.new(x, scanY, z) })
-                    end
-                end
-            else
-                -- Fallback to known island anchor from HOP_ISLANDS (e.g. Goa Forest)
-                for _, hi in ipairs(HOP_ISLANDS) do
-                    if hi.name == rName then
-                        table.insert(grid, { name = rName, pos = hi.pos + Vector3.new(0, 30, 0) })
-                        break
+                        addGridPoint(rName, Vector3.new(x, scanY, z))
                     end
                 end
             end
         end
 
-        library:Notify(string.format("Scanning %d zero-gap points across 12 islands for Dorran Pith (click again to cancel)...", #grid), 3.5)
+        library:Notify(string.format("Scanning %d points across 12 islands (proper streaming dwell; click again to stop)...", #grid), 4)
 
-        for _, cell in ipairs(grid) do
+        local lastRegionName = nil
+        local rayParams = RaycastParams.new()
+        rayParams.FilterType = Enum.RaycastFilterType.Exclude
+        local myChar = getChar()
+        rayParams.FilterDescendantsInstances = myChar and { myChar } or {}
+
+        for idx, cell in ipairs(grid) do
             if not S.live or S.unloading or not S.world.dealerScanning then break end
+            local isNewIsland = (cell.name ~= lastRegionName)
+            lastRegionName = cell.name
+            -- Non-blocking streaming hint (never freezes even over empty sea/sky)
+            task.spawn(function()
+                pcall(LocalPlayer.RequestStreamAroundAsync, LocalPlayer, cell.pos)
+            end)
             setUnderHold(CFrame.new(cell.pos))
+
+            -- Proper streaming dwell: 1.25s on new island jump, 0.70s on same-island land, 0.40s if pure empty ocean
+            local maxDwell = isNewIsland and 1.25 or 0.70
             local t0 = os.clock()
-            while os.clock() - t0 < 0.25 do
+            local landChecked = false
+            while os.clock() - t0 < maxDwell do
                 if not S.live or S.unloading or not S.world.dealerScanning then break end
                 pos, regionName, mdl = findStreamedFruitDealer()
                 if pos then break end
-                task.wait(0.08)
+                if (not isNewIsland) and (not landChecked) and (os.clock() - t0 >= 0.35) then
+                    landChecked = true
+                    local hit = Workspace:Raycast(cell.pos + Vector3.new(0, 120, 0), Vector3.new(0, -260, 0), rayParams)
+                    if not hit or (hit.Instance and hit.Instance.Name == "Water") then
+                        maxDwell = 0.42
+                    end
+                end
+                task.wait(0.10)
             end
             if pos then break end
+            if isNewIsland then
+                local rFolder = regMap[cell.name]
+                local ppFolder = rFolder and rFolder:FindFirstChild("ProximityPrompts")
+                local streamedCount = ppFolder and #ppFolder:GetDescendants() or 0
+                S.world.dealerStatus = string.format("Scan %s (%d/%d | %d loaded)", cell.name, idx, #grid, streamedCount)
+            end
         end
 
         S.world.dealerScanning = false
