@@ -2787,6 +2787,7 @@ do
             }
             local function isNonAttackKey(key)
                 local low = string.lower(tostring(key or ""))
+                if low:find("deathrollcatch", 1, true) then return false end
                 if NON_ATTACK_EXACT[low] then return true end
                 for _, tok in ipairs(NON_ATTACK_SUB) do
                     if low:find(tok, 1, true) then return true end
