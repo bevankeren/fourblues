@@ -193,6 +193,7 @@ local S = {
         instaKillThreshold = 80,
         instaKillMethod = "Health (0)",
         instaKillRange = 150,
+        viewNetOwner = false,
         autoCritical = false,
         autoSkills = false,
         autoExecute = false,
@@ -2171,8 +2172,86 @@ do
         status = "Off",
         lastSimPulseAt = 0,
         lastKillAt = setmetatable({}, { __mode = "k" }),
+        highlights = {},
     }
     S._instaKill = ik
+
+    local OWNED_FILL = Color3.fromRGB(0, 255, 110)
+    local OWNED_OUTLINE = Color3.fromRGB(0, 255, 110)
+    local UNOWNED_FILL = Color3.fromRGB(255, 40, 40)
+    local UNOWNED_OUTLINE = Color3.fromRGB(255, 20, 20)
+
+    function ik.clearHighlights()
+        for mob, hl in pairs(ik.highlights) do
+            pcall(function()
+                if hl and hl.Parent then hl:Destroy() end
+            end)
+            ik.highlights[mob] = nil
+        end
+    end
+
+    local function syncHighlights(entries)
+        if not S.farm.viewNetOwner then
+            if next(ik.highlights) ~= nil then
+                ik.clearHighlights()
+            end
+            return
+        end
+
+        -- Prioritize owned mobs first, then nearest mobs, capped at 24 to stay safely under Roblox's 31 Highlight limit
+        table.sort(entries, function(a, b)
+            if a.owned ~= b.owned then return a.owned end
+            return a.dist < b.dist
+        end)
+
+        local active = {}
+        local limit = math.min(#entries, 24)
+        for i = 1, limit do
+            local e = entries[i]
+            local mob = e.mob
+            active[mob] = true
+            local hl = ik.highlights[mob]
+            if not hl or not hl.Parent or hl.Adornee ~= mob then
+                if hl then pcall(function() hl:Destroy() end) end
+                local okNew, newHl = pcall(function()
+                    local h = Instance.new("Highlight")
+                    h.Name = "BeverlyNetOwnerHL"
+                    h.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+                    h.OutlineTransparency = 0
+                    h.Adornee = mob
+                    h.Parent = mob
+                    return h
+                end)
+                if okNew and newHl then
+                    ik.highlights[mob] = newHl
+                    hl = newHl
+                else
+                    hl = nil
+                end
+            end
+            if hl then
+                if e.owned then
+                    hl.FillColor = OWNED_FILL
+                    hl.OutlineColor = OWNED_OUTLINE
+                    hl.FillTransparency = 0.65
+                else
+                    hl.FillColor = UNOWNED_FILL
+                    hl.OutlineColor = UNOWNED_OUTLINE
+                    hl.FillTransparency = 0.80
+                end
+                hl.Enabled = true
+            end
+        end
+
+        for mob, hl in pairs(ik.highlights) do
+            if not active[mob] or not mob.Parent then
+                pcall(function()
+                    if hl and hl.Parent then hl:Destroy() end
+                end)
+                ik.highlights[mob] = nil
+            end
+        end
+    end
 
     local hasNetOwner = type(isnetworkowner) == "function"
     local hasSetHidden = type(sethiddenproperty) == "function"
@@ -2280,7 +2359,10 @@ do
     end))
 
     spawnLoop("InstaKillLoop", function()
-        if not S.farm.instaKill then
+        if not S.farm.instaKill and not S.farm.viewNetOwner then
+            if next(ik.highlights) ~= nil then
+                ik.clearHighlights()
+            end
             ik.status = "Off"
             ik.ownedNearby = 0
             ik.totalNearby = 0
@@ -2289,6 +2371,7 @@ do
         end
 
         if not hasNetOwner then
+            ik.clearHighlights()
             ik.status = "No isnetworkowner API"
             task.wait(1.0)
             return
@@ -2297,6 +2380,7 @@ do
         local myHrp = getHRP()
         local ent = Workspace:FindFirstChild("Entities")
         if not (myHrp and ent) then
+            ik.clearHighlights()
             ik.status = "Waiting character"
             task.wait(0.3)
             return
@@ -2306,26 +2390,42 @@ do
         local ownedCount = 0
         local totalCount = 0
         local killedAny = false
+        local viewEntries = S.farm.viewNetOwner and {} or nil
 
         for _, m in ipairs(ent:GetChildren()) do
             if isMobEntity(m) and isEntityAlive(m) then
                 local mPos = getModelPosition(m)
-                if mPos and (mPos - myHrp.Position).Magnitude <= range then
-                    totalCount = totalCount + 1
-                    if ik.isOwned(m) then
-                        ownedCount = ownedCount + 1
-                        if ik.tryKill(m) then
-                            killedAny = true
+                if mPos then
+                    local dist = (mPos - myHrp.Position).Magnitude
+                    if dist <= range then
+                        totalCount = totalCount + 1
+                        local owned = ik.isOwned(m)
+                        if owned then
+                            ownedCount = ownedCount + 1
+                            if S.farm.instaKill and ik.tryKill(m) then
+                                killedAny = true
+                            end
+                        end
+                        if viewEntries then
+                            table.insert(viewEntries, { mob = m, dist = dist, owned = owned })
                         end
                     end
                 end
             end
         end
 
+        if viewEntries then
+            syncHighlights(viewEntries)
+        elseif next(ik.highlights) ~= nil then
+            ik.clearHighlights()
+        end
+
         ik.ownedNearby = ownedCount
         ik.totalNearby = totalCount
         if not killedAny then
-            if ownedCount > 0 then
+            if not S.farm.instaKill then
+                ik.status = ownedCount > 0 and "Viewing (Owned!)" or "Viewing"
+            elseif ownedCount > 0 then
                 ik.status = string.format("Ready (<=%d%%)", math.floor(tonumber(S.farm.instaKillThreshold) or 80))
             elseif totalCount > 0 then
                 ik.status = "Server-Owned (0 owned)"
@@ -11273,6 +11373,9 @@ function API.Unload()
     S.live = false
     S.farm.enabled = false
     S.farm.autoBoss = false
+    S.farm.instaKill = false
+    S.farm.viewNetOwner = false
+    if S._instaKill and S._instaKill.clearHighlights then pcall(S._instaKill.clearHighlights) end
     S.story.enabled = false
     if S._story and S._story.reset then S._story.reset(false) end
     S.mission.enabled = false
@@ -11971,6 +12074,17 @@ local function buildUI()
         Default = false,
         Tooltip = "Instantly kills mobs whose Network Ownership is on your client once their HP% drops to or below the threshold. Skips server-owned mobs to avoid client desync.",
         Callback = function(v) S.farm.instaKill = v end,
+    })
+    bossBox:AddToggle("FBViewNetOwner", {
+        Text = "View Network Ownership",
+        Default = false,
+        Tooltip = "Highlights nearby mobs by Network Ownership: GREEN = Owned by you (InstaKill works), RED = Server/Other owned.",
+        Callback = function(v)
+            S.farm.viewNetOwner = v
+            if not v and S._instaKill and S._instaKill.clearHighlights then
+                S._instaKill.clearHighlights()
+            end
+        end,
     })
     bossBox:AddSlider("FBInstaKillThreshold", {
         Text = "InstaKill HP Threshold",
