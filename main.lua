@@ -416,6 +416,7 @@ local S = {
         playersFar = true,
         advancedPlayers = true,
         playerChams = true,
+        healthBar = true,
         fruits = false,
         chests = false,
         chestItems = true,
@@ -427,8 +428,8 @@ local S = {
         fovValue = 70,
         nameSpoof = false,
         playerRadar = true,
-        radarLiveOnly = false,
-        radarMaxRows = 7,
+        radarLiveOnly = true,
+        radarMaxRows = 5,
         radarMaxRange = 15000,
         maxDistance = 15000,
     },
@@ -12663,29 +12664,78 @@ local function getOrCreateDrawEntry(key)
     if entry then return entry end
 
     local txt = Drawing.new("Text")
-    txt.Size = 14
+    txt.Size = 13
     txt.Center = true
     txt.Outline = true
     txt.Font = 2
     txt.Visible = false
 
+    local sub = Drawing.new("Text")
+    sub.Size = 11
+    sub.Center = true
+    sub.Outline = true
+    sub.Font = 2
+    sub.Visible = false
+
+    local boxOutline = Drawing.new("Square")
+    boxOutline.Thickness = 3
+    boxOutline.Filled = false
+    boxOutline.Color = Color3.fromRGB(0, 0, 0)
+    boxOutline.Transparency = 0.72
+    boxOutline.Visible = false
+
     local box = Drawing.new("Square")
-    box.Thickness = 1.5
+    box.Thickness = 1.4
     box.Filled = false
     box.Visible = false
 
+    local hpBg = Drawing.new("Square")
+    hpBg.Filled = true
+    hpBg.Thickness = 0
+    hpBg.Color = Color3.fromRGB(12, 12, 16)
+    hpBg.Transparency = 0.78
+    hpBg.Visible = false
+
+    local hpFill = Drawing.new("Square")
+    hpFill.Filled = true
+    hpFill.Thickness = 0
+    hpFill.Visible = false
+
     local line = Drawing.new("Line")
     line.Thickness = 1.2
+    line.Transparency = 0.65
     line.Visible = false
 
-    entry = { text = txt, box = box, line = line }
+    pcall(function()
+        boxOutline.ZIndex = 1
+        hpBg.ZIndex = 1
+        line.ZIndex = 1
+        box.ZIndex = 2
+        hpFill.ZIndex = 2
+        txt.ZIndex = 3
+        sub.ZIndex = 3
+    end)
+
+    entry = {
+        text = txt,
+        subText = sub,
+        boxOutline = boxOutline,
+        box = box,
+        hpBg = hpBg,
+        hpFill = hpFill,
+        line = line,
+    }
     S.espDrawings[key] = entry
     return entry
 end
 
 local function hideDrawEntry(entry)
     entry.text.Visible = false
+    entry.subText.Visible = false
+    entry.boxOutline.Visible = false
     entry.box.Visible = false
+    entry.hpBg.Visible = false
+    entry.hpFill.Visible = false
     entry.line.Visible = false
 end
 
@@ -12704,44 +12754,131 @@ addConn(RunService.RenderStepped:Connect(function()
     if not cam then return end
     local vp = cam.ViewportSize
     local myPos = getModelPosition(getChar()) or cam.CFrame.Position
-    local maxD = S.esp.maxDistance or 15000
+    local maxD = tonumber(S.esp.maxDistance) or 15000
 
     local activeKeys = {}
 
-    local function renderTarget(key, pos, labelText, color, showBox)
+    local function fmtDist(d)
+        if d >= 1000 then
+            return string.format("%.1fkm", d / 1000)
+        end
+        return string.format("%dm", math.floor(d + 0.5))
+    end
+
+    local function hpColor(frac)
+        frac = math.clamp(frac, 0, 1)
+        if frac > 0.5 then
+            local t = (frac - 0.5) * 2
+            return Color3.fromRGB(math.floor(255 * (1 - t) + 80 * t), math.floor(215 * (1 - t) + 235 * t), math.floor(70 * (1 - t) + 120 * t))
+        end
+        local t = frac * 2
+        return Color3.fromRGB(255, math.floor(72 * (1 - t) + 215 * t), math.floor(78 * (1 - t) + 70 * t))
+    end
+
+    local function renderTarget(key, pos, labelText, color, showBox, subLabel, subColor, hpFrac, allowTracer)
         local dist = (pos - myPos).Magnitude
         if dist > maxD then return end
         activeKeys[key] = true
         local entry = getOrCreateDrawEntry(key)
-        local screenPos, onScreen = cam:WorldToViewportPoint(pos + Vector3.new(0, 2.5, 0))
-        if not onScreen or screenPos.Z <= 0 then
-            hideDrawEntry(entry)
-            return
-        end
 
-        entry.text.Position = Vector2.new(screenPos.X, screenPos.Y - 18)
-        entry.text.Text = labelText
-        entry.text.Color = color
-        entry.text.Visible = true
+        if showBox then
+            local midV, midOn = cam:WorldToViewportPoint(pos)
+            if not midOn or midV.Z <= 0 then
+                hideDrawEntry(entry)
+                return
+            end
+            local topV = cam:WorldToViewportPoint(pos + Vector3.new(0, 3.0, 0))
+            local botV = cam:WorldToViewportPoint(pos - Vector3.new(0, 3.1, 0))
+            local h = math.clamp(math.abs(botV.Y - topV.Y), 14, 240)
+            local w = math.clamp(h * 0.56, 10, 140)
+            local bx = midV.X - w * 0.5
+            local by = math.min(topV.Y, botV.Y)
 
-        if showBox and S.esp.boxes then
-            local scale = math.clamp(1200 / math.max(screenPos.Z, 1), 10, 90)
-            local w, h = scale * 0.65, scale
-            entry.box.Size = Vector2.new(w, h)
-            entry.box.Position = Vector2.new(screenPos.X - w * 0.5, screenPos.Y - h * 0.35)
-            entry.box.Color = color
-            entry.box.Visible = true
+            entry.text.Position = Vector2.new(midV.X, by - 16)
+            entry.text.Text = labelText
+            entry.text.Color = color
+            entry.text.Visible = true
+
+            if S.esp.boxes then
+                entry.boxOutline.Size = Vector2.new(w, h)
+                entry.boxOutline.Position = Vector2.new(bx, by)
+                entry.boxOutline.Visible = true
+                entry.box.Size = Vector2.new(w, h)
+                entry.box.Position = Vector2.new(bx, by)
+                entry.box.Color = color
+                entry.box.Visible = true
+            else
+                entry.boxOutline.Visible = false
+                entry.box.Visible = false
+            end
+
+            if S.esp.healthBar and type(hpFrac) == "number" and h >= 16 then
+                local f = math.clamp(hpFrac, 0, 1)
+                local barX = bx - 5
+                local fillH = math.max(1, h * f)
+                entry.hpBg.Size = Vector2.new(3, h + 2)
+                entry.hpBg.Position = Vector2.new(barX - 1, by - 1)
+                entry.hpBg.Visible = true
+                entry.hpFill.Size = Vector2.new(1.5, fillH)
+                entry.hpFill.Position = Vector2.new(barX, by + (h - fillH))
+                entry.hpFill.Color = hpColor(f)
+                entry.hpFill.Visible = true
+            else
+                entry.hpBg.Visible = false
+                entry.hpFill.Visible = false
+            end
+
+            if subLabel and subLabel ~= "" then
+                entry.subText.Position = Vector2.new(midV.X, by + h + 2)
+                entry.subText.Text = subLabel
+                entry.subText.Color = subColor or Color3.fromRGB(205, 212, 224)
+                entry.subText.Visible = true
+            else
+                entry.subText.Visible = false
+            end
+
+            if S.esp.tracers and allowTracer ~= false then
+                entry.line.From = Vector2.new(vp.X * 0.5, vp.Y)
+                entry.line.To = Vector2.new(midV.X, by + h)
+                entry.line.Color = color
+                entry.line.Visible = true
+            else
+                entry.line.Visible = false
+            end
         else
+            local screenPos, onScreen = cam:WorldToViewportPoint(pos + Vector3.new(0, 2.2, 0))
+            if not onScreen or screenPos.Z <= 0 then
+                hideDrawEntry(entry)
+                return
+            end
+
+            entry.text.Position = Vector2.new(screenPos.X, screenPos.Y - 14)
+            entry.text.Text = labelText
+            entry.text.Color = color
+            entry.text.Visible = true
+
+            if subLabel and subLabel ~= "" then
+                entry.subText.Position = Vector2.new(screenPos.X, screenPos.Y)
+                entry.subText.Text = subLabel
+                entry.subText.Color = subColor or Color3.fromRGB(165, 178, 198)
+                entry.subText.Visible = true
+            else
+                entry.subText.Visible = false
+            end
+
+            entry.boxOutline.Visible = false
             entry.box.Visible = false
-        end
+            entry.hpBg.Visible = false
+            entry.hpFill.Visible = false
 
-        if S.esp.tracers then
-            entry.line.From = Vector2.new(vp.X * 0.5, vp.Y)
-            entry.line.To = Vector2.new(screenPos.X, screenPos.Y)
-            entry.line.Color = color
-            entry.line.Visible = true
-        else
-            entry.line.Visible = false
+            if S.esp.tracers and allowTracer ~= false then
+                entry.line.From = Vector2.new(vp.X * 0.5, vp.Y)
+                entry.line.To = Vector2.new(screenPos.X, screenPos.Y)
+                entry.line.Color = color
+                entry.line.Visible = true
+            else
+                entry.line.Visible = false
+            end
         end
     end
 
@@ -12778,29 +12915,31 @@ addConn(RunService.RenderStepped:Connect(function()
                 end
                 if pos then
                     local hum = ch:FindFirstChildOfClass("Humanoid")
+                    local hpFrac = (hum and hum.MaxHealth > 0) and (hum.Health / hum.MaxHealth) or nil
                     local hpTxt = hum and string.format("%d/%d", math.floor(hum.Health), math.floor(hum.MaxHealth)) or "?"
-                    local dist = math.floor((pos - myPos).Magnitude)
+                    local dist = (pos - myPos).Magnitude
                     local lvl = tonumber(plr:GetAttribute("Level") or ch:GetAttribute("Level"))
                     local isKO = (hum and hum.Health <= 0) or ch:GetAttribute("ServerState") == "Unconscious"
                     local isStaff = S.safety.alertedStaff[plr.UserId] == true
                     local isPeer = lvl and myLv > 0 and lvl >= (myLv - 8)
-                    local lvTxt = lvl and string.format(" Lv.%d", lvl) or ""
+                    local lvTxt = lvl and string.format(" · Lv.%d", lvl) or ""
                     if isLive then
                         local color = isStaff and Color3.fromRGB(255, 70, 90)
                             or (isKO and Color3.fromRGB(155, 160, 170)
                             or (isPeer and Color3.fromRGB(255, 208, 72) or Color3.fromRGB(95, 205, 255)))
                         local tag = isStaff and "[STAFF] " or (isKO and "[KO] " or "")
-                        local lbl
+                        local topLbl = string.format("%s%s%s · %s", tag, plr.Name, lvTxt, fmtDist(dist))
+                        local subLbl
                         if S.esp.advancedPlayers then
                             local w = math.floor(tonumber(ch:GetAttribute("Will")) or 0)
                             local wm = math.floor(tonumber(ch:GetAttribute("WillMax")) or 0)
                             local p = math.floor(tonumber(ch:GetAttribute("Posture")) or 0)
                             local pm = math.floor(tonumber(ch:GetAttribute("PostureMax")) or 0)
-                            lbl = string.format("%s%s%s [HP %s | W %d/%d | P %d/%d] (%dm)", tag, plr.Name, lvTxt, hpTxt, w, wm, p, pm, dist)
+                            subLbl = string.format("HP %s  W %d/%d  P %d/%d", hpTxt, w, wm, p, pm)
                         else
-                            lbl = string.format("%s%s%s [%s] (%dm)", tag, plr.Name, lvTxt, hpTxt, dist)
+                            subLbl = "HP " .. hpTxt
                         end
-                        renderTarget(plr, pos, lbl, color, true)
+                        renderTarget(plr, pos, topLbl, color, true, subLbl, Color3.fromRGB(210, 218, 230), hpFrac, true)
 
                         if S.esp.playerChams and chamCount < 25 then
                             local cKey = "cham_" .. tostring(plr.UserId)
@@ -12823,13 +12962,14 @@ addConn(RunService.RenderStepped:Connect(function()
                             hl.OutlineColor = color
                             hl.Enabled = true
                         end
-                    elseif dist <= (tonumber(S.esp.maxDistance) or 15000) then
+                    elseif dist <= maxD then
                         local isl = (S._radar and S._radar.getIslandName) and S._radar.getIslandName(pos) or nil
-                        local islTxt = (isl and isl ~= "" and isl ~= "Unknown Sea") and (" @ " .. isl) or ""
-                        local farColor = isStaff and Color3.fromRGB(255, 95, 110) or Color3.fromRGB(165, 178, 198)
-                        local tag = isStaff and "[STAFF][LAST] " or "[LAST] "
-                        local lbl = string.format("%s%s%s%s (~%dm)", tag, plr.Name, lvTxt, islTxt, dist)
-                        renderTarget(plr, pos, lbl, farColor, false)
+                        local islTxt = (isl and isl ~= "" and isl ~= "Unknown Sea") and ("@ " .. isl .. " · ") or ""
+                        local farColor = isStaff and Color3.fromRGB(255, 95, 110) or Color3.fromRGB(178, 194, 218)
+                        local tag = isStaff and "[STAFF] " or "[FAR] "
+                        local topLbl = string.format("%s%s%s", tag, plr.Name, lvTxt)
+                        local subLbl = string.format("%s~%s", islTxt, fmtDist(dist))
+                        renderTarget(plr, pos, topLbl, farColor, false, subLbl, Color3.fromRGB(132, 148, 172), nil, false)
                     end
                 end
             end
@@ -12857,16 +12997,18 @@ addConn(RunService.RenderStepped:Connect(function()
                     local pos = getModelPosition(m)
                     if pos then
                         local hum = m:FindFirstChildOfClass("Humanoid")
+                        local hpFrac = (hum and hum.MaxHealth > 0) and (hum.Health / hum.MaxHealth) or nil
                         local hpTxt = hum and string.format("%d/%d", math.floor(hum.Health), math.floor(hum.MaxHealth)) or "?"
                         local lvl = m:GetAttribute("MobLevel")
                         local isPriv = m:GetAttribute("QuestPrivateOwnerId") == LocalPlayer.UserId
                         local isBoss = m:GetAttribute("BossFatigueMax") ~= nil
                         local color = isPriv and Color3.fromRGB(255, 220, 85)
                             or (isBoss and Color3.fromRGB(255, 130, 50) or Color3.fromRGB(255, 95, 95))
-                        local dist = math.floor((pos - myPos).Magnitude)
+                        local dist = (pos - myPos).Magnitude
                         local displayName = m:GetAttribute("IngameName") or m:GetAttribute("MobType") or m.Name
-                        local lbl = string.format("%s%s [%s] (%dm)", tostring(displayName), lvl and (" Lv." .. tostring(lvl)) or "", hpTxt, dist)
-                        renderTarget(m, pos, lbl, color, true)
+                        local tag = isBoss and "[BOSS] " or ""
+                        local topLbl = string.format("%s%s%s · %s", tag, tostring(displayName), lvl and (" · Lv." .. tostring(lvl)) or "", fmtDist(dist))
+                        renderTarget(m, pos, topLbl, color, true, "HP " .. hpTxt, Color3.fromRGB(215, 210, 210), hpFrac, true)
                     end
                 end
             end
@@ -12883,19 +13025,19 @@ addConn(RunService.RenderStepped:Connect(function()
                     local pos = getModelPosition(f)
                     if pos then
                         seenFruitESP[f] = true
-                        local dist = math.floor((pos - myPos).Magnitude)
+                        local dist = (pos - myPos).Magnitude
                         local fname = tostring(f:GetAttribute("FruitName") or f.Name)
-                        renderTarget(f, pos, string.format("[DEVIL FRUIT] %s (%dm)", fname, dist), Color3.fromRGB(165, 110, 255), false)
+                        renderTarget(f, pos, "[DEVIL FRUIT] " .. fname, Color3.fromRGB(180, 125, 255), false, fmtDist(dist), Color3.fromRGB(215, 190, 255), nil, true)
                     end
                 end
             end
         end
         for key, rec in pairs(S.fruitNotifier.activeFruits) do
             if type(rec) == "table" and typeof(rec.pos) == "Vector3" and (not rec.inst or not seenFruitESP[rec.inst]) then
-                local dist = math.floor((rec.pos - myPos).Magnitude)
+                local dist = (rec.pos - myPos).Magnitude
                 local tag = rec.name or "Devil Fruit"
-                local isl = rec.island and (" @ " .. rec.island) or ""
-                renderTarget(rec.inst or key, rec.pos, string.format("[DEVIL FRUIT] %s%s (%dm)", tag, isl, dist), Color3.fromRGB(185, 120, 255), false)
+                local isl = rec.island and ("@ " .. rec.island .. " · ") or ""
+                renderTarget(rec.inst or key, rec.pos, "[DEVIL FRUIT] " .. tag, Color3.fromRGB(190, 130, 255), false, isl .. fmtDist(dist), Color3.fromRGB(215, 190, 255), nil, false)
             end
         end
     end
@@ -12904,10 +13046,10 @@ addConn(RunService.RenderStepped:Connect(function()
         for _, c in ipairs(getManagedChests()) do
             local pos = getModelPosition(c)
             if pos then
-                local dist = math.floor((pos - myPos).Magnitude)
+                local dist = (pos - myPos).Magnitude
                 local rarity = tostring(c:GetAttribute("ChestRarity") or "Common")
                 local col = CHEST_RARITY_COLORS[rarity] or Color3.fromRGB(255, 200, 65)
-                local itemTag = ""
+                local subLbl = nil
                 if S.esp.chestItems then
                     local names = {}
                     for _, it in ipairs(getChestLootItems(c)) do
@@ -12916,10 +13058,10 @@ addConn(RunService.RenderStepped:Connect(function()
                         if #names >= 2 then break end
                     end
                     if #names > 0 then
-                        itemTag = " [" .. table.concat(names, ", ") .. "]"
+                        subLbl = table.concat(names, ", ")
                     end
                 end
-                renderTarget(c, pos, string.format("[%s]%s (%dm)", rarity, itemTag, dist), col, false)
+                renderTarget(c, pos, string.format("[%s] · %s", rarity, fmtDist(dist)), col, false, subLbl, Color3.fromRGB(215, 215, 220), nil, false)
             end
         end
     end
@@ -12934,8 +13076,8 @@ addConn(RunService.RenderStepped:Connect(function()
                     for _, npc in ipairs(qn:GetChildren()) do
                         local pos = getModelPosition(npc)
                         if pos and (pos - myPos).Magnitude <= 1200 then
-                            local dist = math.floor((pos - myPos).Magnitude)
-                            renderTarget(npc, pos, string.format("[NPC] %s (%dm)", npc.Name, dist), Color3.fromRGB(185, 175, 255), false)
+                            local dist = (pos - myPos).Magnitude
+                            renderTarget(npc, pos, string.format("[NPC] %s · %s", npc.Name, fmtDist(dist)), Color3.fromRGB(185, 175, 255), false, nil, nil, nil, false)
                         end
                     end
                 end
@@ -14780,7 +14922,7 @@ S._radar = S._radar or {}
 S._radar.lastPos = S._radar.lastPos or {}
 do
 local RADAR_MAX_POOL = 10
-local RADAR_DEFAULT_POS = UDim2.new(1, -290, 0.56, -80)
+local RADAR_DEFAULT_POS = UDim2.new(1, -246, 0.56, -80)
 local radarState = {
     gui = nil,
     panel = nil,
@@ -14897,9 +15039,9 @@ local function ensureRadarUI()
 
     local panel = Instance.new("Frame")
     panel.Name = "RadarPanel"
-    panel.Size = UDim2.fromOffset(278, 58)
+    panel.Size = UDim2.fromOffset(234, 58)
     panel.Position = radarState.customPos or RADAR_DEFAULT_POS
-    panel.BackgroundTransparency = 0.08
+    panel.BackgroundTransparency = 0.14
     panel.BorderSizePixel = 0
     panel.ClipsDescendants = true
     panel.Parent = sg
@@ -14930,7 +15072,7 @@ local function ensureRadarUI()
     dotCorner.Parent = dot
 
     local title = Instance.new("TextLabel")
-    title.Size = UDim2.new(1, -104, 1, 0)
+    title.Size = UDim2.new(1, -92, 1, 0)
     title.Position = UDim2.fromOffset(22, 0)
     title.BackgroundTransparency = 1
     title.Font = Enum.Font.GothamBold
@@ -14940,8 +15082,8 @@ local function ensureRadarUI()
     title.Parent = header
 
     local countLbl = Instance.new("TextLabel")
-    countLbl.Size = UDim2.fromOffset(76, 26)
-    countLbl.Position = UDim2.new(1, -84, 0, 0)
+    countLbl.Size = UDim2.fromOffset(66, 26)
+    countLbl.Position = UDim2.new(1, -74, 0, 0)
     countLbl.BackgroundTransparency = 1
     countLbl.Font = Enum.Font.GothamMedium
     countLbl.TextSize = 10
@@ -15074,7 +15216,7 @@ local function updateRadarUI()
     if not myPos then return end
 
     local maxRange = tonumber(S.esp.radarMaxRange) or 15000
-    local maxRows = math.clamp(math.floor(tonumber(S.esp.radarMaxRows) or 7), 1, RADAR_MAX_POOL)
+    local maxRows = math.clamp(math.floor(tonumber(S.esp.radarMaxRows) or 5), 1, RADAR_MAX_POOL)
     local liveOnly = S.esp.radarLiveOnly == true
     local myLv = tonumber(LocalPlayer:GetAttribute("Level")) or 0
     local list = {}
@@ -15172,10 +15314,9 @@ local function updateRadarUI()
                 tag = "[KO] "
             end
             local lvTxt = item.lvl and string.format(" (Lv.%d)", item.lvl) or ""
-            local islTxt = item.island and (" @ " .. item.island) or ""
-            row.nameLbl.Text = tag .. item.name .. lvTxt .. islTxt
+            row.nameLbl.Text = tag .. item.name .. lvTxt
             row.nameLbl.TextColor3 = item.isStaff and Color3.fromRGB(255, 110, 120)
-                or (not item.isLive and Color3.fromRGB(145, 156, 174)
+                or (not item.isLive and Color3.fromRGB(135, 140, 150)
                 or (item.isPeer and Color3.fromRGB(255, 224, 120)
                 or ((S.library and S.library.Scheme and S.library.Scheme.FontColor) or Color3.fromRGB(228, 228, 232))))
             local elev = (item.dy >= 28 and "↑") or (item.dy <= -28 and "↓") or ""
@@ -15186,7 +15327,7 @@ local function updateRadarUI()
         end
     end
 
-    radarState.panel.Size = UDim2.fromOffset(278, 31 + math.max(1, shown) * 22 + 5)
+    radarState.panel.Size = UDim2.fromOffset(234, 31 + math.max(1, shown) * 22 + 5)
 end
 
 addConn(Players.PlayerRemoving:Connect(function(plr)
@@ -16375,7 +16516,7 @@ local function buildUI()
             syncWindowStatus()
         end,
     }):AddKeyPicker("FBAutoFarmKey", {
-        Default = "P",
+        Default = "None",
         Mode = "Toggle",
         SyncToggleState = true,
         Text = "Auto Farm Mob",
@@ -16918,69 +17059,25 @@ local function buildUI()
     -- ========================================================================
     -- 4. PARRY & DEFENSE
     -- ========================================================================
-    local parryLeft = parryTab:AddGroupbox({ Side = "Left", Name = "Auto Parry & Dodge", IconName = "shield" })
+    local parryLeft = parryTab:AddGroupbox({ Side = "Left", Name = "Auto Parry & Defense", IconName = "shield" })
     S._factionUI.parryStatus = parryLeft:AddLabel("Parry: Idle | P:0 (Perf:0) D:0 | DB:0 Proj:0", true)
     parryLeft:AddToggle("FBAutoParry", {
         Text = "Auto Parry",
         Default = false,
+        Tooltip = "All-in-one Auto Parry (AnimID timing, projectiles, hitboxes, velocity prediction, ping compensation & smart evade active automatically).",
         Callback = function(v) S.parry.autoParry = v end,
-    })
-    parryLeft:AddToggle("FBParryAnim", {
-        Text = "AnimID Dynamic Timing (All)",
-        Default = true,
-        Tooltip = "Covers all Styles, Skills, Bosses (15), Devil Fruits (10), Races & Creatures. Frame-synced with AnimationTrack Speed + closed-loop self-calibration.",
-        Callback = function(v) S.parry.animParry = v end,
-    })
-    parryLeft:AddToggle("FBParryProj", {
-        Text = "Live Projectile Tracker",
-        Default = true,
-        Tooltip = "Tracks all 46+ live Mob/Boss/DF/Style/Gun projectiles (steered & gravity arcs) via Projectiles.Simulation for exact arrival parry/dodge.",
-        Callback = function(v) S.parry.parryProjectiles = v end,
-    })
-    parryLeft:AddToggle("FBParryHitbox", {
-        Text = "Exact Hitbox Check",
-        Default = true,
-        Tooltip = "Exact Circle/Box/Cone/Path GroundTelegraph geometry + oriented front melee box (excludes back) with model scale.",
-        Callback = function(v) S.parry.hitboxCheck = v end,
-    })
-    parryLeft:AddToggle("FBParryPred", {
-        Text = "Velocity & Lunge Prediction",
-        Default = true,
-        Tooltip = "Extrapolates enemy velocity & dash/lunge reach at impact time so mid-range gap-closers never miss.",
-        Callback = function(v) S.parry.predictVelocity = v end,
-    })
-    parryLeft:AddToggle("FBViewAttackHitbox", {
-        Text = "View Attack Hitbox (3D)",
-        Default = false,
-        Tooltip = "Draws live 3D GroundTelegraphs (Circle/Box/Cone/Path), melee/boss ranges, flying projectile spheres + trajectory beams, and green Dodge escape arrows.",
-        Callback = function(v)
-            S.parry.viewHitbox = v
-            if not v and S._parryEngine and S._parryEngine.clearHitboxViz then
-                S._parryEngine.clearHitboxViz()
-            end
-        end,
-    })
-    parryLeft:AddToggle("FBParryTele", {
-        Text = "Parry Telegraphs & Glints",
-        Default = true,
-        Callback = function(v) S.parry.parryTelegraph = v end,
-    })
-    parryLeft:AddToggle("FBParryMelee", {
-        Text = "Fallback Melee Watcher",
-        Default = true,
-        Callback = function(v) S.parry.parryMelee = v end,
     })
     parryLeft:AddToggle("FBDodgeUnparry", {
         Text = "Auto Dodge Unparryables",
         Default = true,
-        Tooltip = "Uses Spot Dodge if unlocked, otherwise directional Dash + Smart Hitbox Evade.",
+        Tooltip = "Spot Dodge / directional Smart Evade against unparryable, grab & massive AoE attacks.",
         Callback = function(v) S.parry.autoDodgeUnparryable = v end,
     })
-    parryLeft:AddToggle("FBParrySmartEvade", {
-        Text = "Smart Hitbox Evade",
+    parryLeft:AddToggle("FBParryOrange", {
+        Text = "Parry Guardbreaks (Orange)",
         Default = true,
-        Tooltip = "Steps cleanly outside Circle/Box/Cone/Path Unparryable/Grab hitboxes with wall & floor checks.",
-        Callback = function(v) S.parry.smartEvade = v end,
+        Tooltip = "ON = parry orange guardbreaks (auto-dodges when posture >= 72%); OFF = always dodge.",
+        Callback = function(v) S.parry.parryOrange = v end,
     })
     parryLeft:AddToggle("FBParryFace", {
         Text = "Auto Face Attacker",
@@ -16993,37 +17090,7 @@ local function buildUI()
         Callback = function(v) S.parry.autoQTE = v end,
     })
 
-    local parryRight = parryTab:AddGroupbox({ Side = "Right", Name = "Timing, Safety & Calibration", IconName = "gauge" })
-    parryRight:AddToggle("FBParryPingComp", {
-        Text = "Dynamic Ping Compensation",
-        Default = true,
-        Tooltip = "Automatically adds half RTT latency to parry lead window.",
-        Callback = function(v) S.parry.pingComp = v end,
-    })
-    parryRight:AddToggle("FBParryOrange", {
-        Text = "Parry Guardbreak (Orange)",
-        Default = true,
-        Tooltip = "ON = parry orange Guardbreak/Unblockable telegraphs; OFF = dodge/evade them instead.",
-        Callback = function(v) S.parry.parryOrange = v end,
-    })
-    parryRight:AddToggle("FBParryPostureSafe", {
-        Text = "Posture-Safe Auto Dodge",
-        Default = true,
-        Tooltip = "Automatically switches Orange Guardbreak parries to Dodge when your Posture >= 72% so you never get posture-broken.",
-        Callback = function(v) S.parry.postureSafeDodge = v end,
-    })
-    parryRight:AddToggle("FBParryDodgeHeavyProj", {
-        Text = "Dodge Massive DF/Boss Proj",
-        Default = true,
-        Tooltip = "Dodges massive AoE projectiles (Flame Emperor, Crocodile Sandstorm, Cannonballs) instead of trying to block them.",
-        Callback = function(v) S.parry.dodgeHeavyProj = v end,
-    })
-    parryRight:AddToggle("FBParryPersistCal", {
-        Text = "Save Learned Calibrations",
-        Default = true,
-        Tooltip = "Persists auto-calibrated per-AnimID timings to disk so parry precision improves permanently.",
-        Callback = function(v) S.parry.persistCalibration = v end,
-    })
+    local parryRight = parryTab:AddGroupbox({ Side = "Right", Name = "Timing & Visuals", IconName = "gauge" })
     parryRight:AddSlider("FBParryRange", {
         Text = "Parry Range",
         Default = 28,
@@ -17054,29 +17121,22 @@ local function buildUI()
         Suffix = " ms",
         Callback = function(v) S.parry.holdMs = v end,
     })
-    parryRight:AddSlider("FBM1Windup", {
-        Text = "Fallback M1 Windup",
-        Default = 360,
-        Min = 120,
-        Max = 650,
-        Rounding = 0,
-        Compact = true,
-        Suffix = " ms",
-        Callback = function(v) S.parry.m1WindupMs = v end,
+    parryRight:AddDivider("Visuals & Telemetry")
+    parryRight:AddToggle("FBViewAttackHitbox", {
+        Text = "View Attack Hitbox (3D)",
+        Default = false,
+        Tooltip = "Shows live 3D attack telegraphs, melee/boss ranges, projectile trajectories & dodge arrows.",
+        Callback = function(v)
+            S.parry.viewHitbox = v
+            if not v and S._parryEngine and S._parryEngine.clearHitboxViz then
+                S._parryEngine.clearHitboxViz()
+            end
+        end,
     })
-    parryRight:AddButton("Reset Calibrations", function()
-        if S._parryEngine and S._parryEngine.resetCalibrations then
-            S._parryEngine.resetCalibrations()
-            library:Notify("Parry AnimID calibrations reset", 2)
-        end
-    end)
-    parryRight:AddDivider("Parry Log & Telemetry Data")
-    S._factionUI.parryLogSummary = parryRight:AddLabel("Perf:0 (0%) | Blk:0 | Hit:0 | Ev:0 | AvgΔ:+0ms | Logs:0", true)
-    S._factionUI.parryLogText = parryRight:AddLabel("No combat events logged yet.", true)
     parryRight:AddToggle("FBParryLogHud", {
         Text = "Floating Parry Log HUD",
         Default = false,
-        Tooltip = "Shows a draggable real-time combat timing log overlay on screen (PARRY / BLOCK / HIT / DODGE + exact delta ms + AnimTrack position + hitbox distance).",
+        Tooltip = "Draggable real-time combat timing log overlay (PARRY / BLOCK / HIT / DODGE + delta ms).",
         Callback = function(v)
             S.parry.logHud = v
             if S._parryEngine and S._parryEngine.setParryHudVisible then
@@ -17084,33 +17144,33 @@ local function buildUI()
             end
         end,
     })
-    parryRight:AddToggle("FBParryLogSkips", {
-        Text = "Log Skipped / Out-of-Hitbox",
-        Default = false,
-        Tooltip = "Also records SKIP entries (OutBox / Behind / Stunned) for deep hitbox & timing audits.",
-        Callback = function(v) S.parry.logSkips = v end,
-    })
-    parryRight:AddButton("Copy Log Data (JSON)", function()
+    S._factionUI.parryLogSummary = parryRight:AddLabel("Perf:0 (0%) | Blk:0 | Hit:0 | Ev:0 | AvgΔ:+0ms | Logs:0", true)
+    S._factionUI.parryLogText = parryRight:AddLabel("No combat events logged yet.", true)
+    parryRight:AddButton("Copy Log JSON", function()
         if S._parryEngine and S._parryEngine.exportLogsJSON then
             local json = S._parryEngine.exportLogsJSON()
             if type(setclipboard) == "function" then
                 pcall(setclipboard, json)
-                library:Notify("Copied " .. tostring(#S._parryEngine.logs) .. " parry log entries (JSON) to clipboard", 2.5)
+                library:Notify("Copied " .. tostring(#S._parryEngine.logs) .. " parry log entries", 2.5)
             else
-                library:Notify("Clipboard unavailable — use Save Log Data (File)", 2.5)
+                library:Notify("Clipboard unavailable — use Save File", 2.5)
             end
         end
-    end)
-    parryRight:AddButton("Save Log Data (File)", function()
+    end):AddButton("Save File", function()
         if S._parryEngine and S._parryEngine.saveLogsToFile then
             local ok, info = S._parryEngine.saveLogsToFile()
             library:Notify(ok and ("Saved: " .. tostring(info)) or ("Save failed: " .. tostring(info)), 2.8)
         end
     end)
-    parryRight:AddButton("Clear Parry Log", function()
+    parryRight:AddButton("Clear Log", function()
         if S._parryEngine and S._parryEngine.clearLogs then
             S._parryEngine.clearLogs()
             library:Notify("Parry log cleared", 1.8)
+        end
+    end):AddButton("Reset Calibrations", function()
+        if S._parryEngine and S._parryEngine.resetCalibrations then
+            S._parryEngine.resetCalibrations()
+            library:Notify("Parry calibrations reset", 2)
         end
     end)
 
@@ -17433,17 +17493,29 @@ local function buildUI()
     -- 8. ESP & CAMERA
     -- ========================================================================
     local espLeft = espTab:AddGroupbox({ Side = "Left", Name = "ESP Overlays", IconName = "scan-eye" })
-    espLeft:AddToggle("FBESPMobs", { Text = "Mob & Boss ESP", Default = false, Callback = function(v) S.esp.mobs = v end })
     espLeft:AddToggle("FBESPPlayers", { Text = "Player ESP", Default = true, Callback = function(v) S.esp.players = v end })
-    espLeft:AddToggle("FBESPPlayersFar", { Text = "Show Far / Unstreamed Players", Default = true, Callback = function(v) S.esp.playersFar = v end })
-    espLeft:AddToggle("FBESPChams", { Text = "Player Chams (Through Walls)", Default = true, Callback = function(v) S.esp.playerChams = v end })
-    espLeft:AddToggle("FBESPAdvPlr", { Text = "Show Player Will / Posture", Default = true, Callback = function(v) S.esp.advancedPlayers = v end })
-    espLeft:AddToggle("FBESPChests", { Text = "Chest ESP (Rarity Colors)", Default = false, Callback = function(v) S.esp.chests = v end })
+    espLeft:AddToggle("FBESPPlayersFar", { Text = "Far / Unstreamed Players", Default = true, Tooltip = "Shows distant players outside StreamingEnabled range with island name & estimated distance.", Callback = function(v) S.esp.playersFar = v end })
+    espLeft:AddToggle("FBESPChams", { Text = "Player Chams", Default = true, Callback = function(v) S.esp.playerChams = v end })
+    espLeft:AddToggle("FBESPAdvPlr", { Text = "Player Will / Posture", Default = true, Callback = function(v) S.esp.advancedPlayers = v end })
+    espLeft:AddToggle("FBESPMobs", { Text = "Mob & Boss ESP", Default = false, Callback = function(v) S.esp.mobs = v end })
+    espLeft:AddToggle("FBESPChests", { Text = "Chest ESP (Rarity)", Default = false, Callback = function(v) S.esp.chests = v end })
     espLeft:AddToggle("FBESPChestItems", { Text = "Show Chest Items", Default = true, Callback = function(v) S.esp.chestItems = v end })
     espLeft:AddToggle("FBESPFruits", { Text = "Fruit ESP", Default = false, Callback = function(v) S.esp.fruits = v end })
     espLeft:AddToggle("FBESPNPCs", { Text = "NPC ESP", Default = false, Callback = function(v) S.esp.npcs = v end })
-    espLeft:AddToggle("FBESPBoxes", { Text = "2D Boxes", Default = true, Callback = function(v) S.esp.boxes = v end })
+    espLeft:AddDivider("ESP Style")
+    espLeft:AddToggle("FBESPBoxes", { Text = "2D Boxes (Outlined)", Default = true, Callback = function(v) S.esp.boxes = v end })
+    espLeft:AddToggle("FBESPHealthBar", { Text = "Health Bars", Default = true, Callback = function(v) S.esp.healthBar = v end })
     espLeft:AddToggle("FBESPTracers", { Text = "Tracers", Default = false, Callback = function(v) S.esp.tracers = v end })
+    espLeft:AddSlider("FBESPMaxDist", {
+        Text = "Max ESP Distance",
+        Default = 15000,
+        Min = 500,
+        Max = 15000,
+        Rounding = 0,
+        Compact = true,
+        Suffix = "m",
+        Callback = function(v) S.esp.maxDistance = v end,
+    })
 
     local visRight = espTab:AddGroupbox({ Side = "Right", Name = "Camera & Lighting", IconName = "sun" })
     visRight:AddToggle("FBFullBright", {
@@ -17500,7 +17572,7 @@ local function buildUI()
     end)
     radarBox:AddToggle("FBRadarLiveOnly", {
         Text = "Only Live (Streamed) Players",
-        Default = false,
+        Default = true,
         Callback = function(v)
             S.esp.radarLiveOnly = v
             S._radar.update()
@@ -17508,7 +17580,7 @@ local function buildUI()
     })
     radarBox:AddSlider("FBRadarRows", {
         Text = "Max Listed Players",
-        Default = 7,
+        Default = 5,
         Min = 3,
         Max = 10,
         Rounding = 0,
@@ -17553,7 +17625,7 @@ local function buildUI()
     end })
     moveLeft:AddSlider("FBJumpHeight", { Text = "Jump Height", Default = 14, Min = 7, Max = 60, Rounding = 0, Compact = true, Callback = function(v) S.movement.jumpHeight = v end })
     moveLeft:AddToggle("FBFly", { Text = "Fly", Default = false, Callback = function(v) S.movement.flyEnabled = v end }):AddKeyPicker("FBFlyKey", {
-        Default = "O", Mode = "Toggle", SyncToggleState = true, Text = "Fly",
+        Default = "None", Mode = "Toggle", SyncToggleState = true, Text = "Fly",
     })
     moveLeft:AddSlider("FBFlySpeed", { Text = "Fly Speed", Default = 200, Min = 20, Max = 250, Rounding = 0, Compact = true, Callback = function(v) S.movement.flySpeed = v end })
     moveLeft:AddToggle("FBNoclip", {
