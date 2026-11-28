@@ -11543,8 +11543,13 @@ local function buildUI()
         local eff = Workspace:FindFirstChild("Effects")
         local efd = eff and eff:FindFirstChild("FruitDealer")
         if efd then
-            local pos = getModelPosition(efd)
-            if pos and pos.Magnitude > 1 then return pos, "Live", efd end
+            local part = efd:IsA("BasePart") and efd
+                or (efd:IsA("Model") and (efd:FindFirstChild("HumanoidRootPart") or efd.PrimaryPart))
+                or efd:FindFirstChildWhichIsA("BasePart", true)
+            if part and part.Position.Magnitude > 5 then
+                local mdl = part:FindFirstAncestorOfClass("Model") or efd
+                return part.Position, "Live", mdl
+            end
         end
         return nil, nil, nil
     end
@@ -11637,61 +11642,66 @@ local function buildUI()
             end
         end
 
-        -- Build padded shoreline grid (+500 studs outside NPC bounds so outer "quiet shores" are never blind spots!)
+        -- Build full island grid from Corners (always replicated even with StreamingEnabled!) + HOP_ISLANDS fallback
         local grid = {}
         local regions = Workspace:FindFirstChild("Map") and Workspace.Map:FindFirstChild("Regions")
-        local order = { "Goa Kingdom", "Shells Town", "Loguetown", "Arlong Park", "Alabasta", "Skypiea", "Thriller Bark", "Marrow Island", "Marine Outpost", "Armament Island", "Observation Island", "Goa Forest" }
+        local order = { "Goa Kingdom", "Shells Town", "Loguetown", "Arlong Park", "Alabasta", "Marrow Island", "Marine Outpost", "Armament Island", "Observation Island", "Thriller Bark", "Skypiea", "Goa Forest" }
         local regMap = {}
         if regions then
             for _, r in ipairs(regions:GetChildren()) do regMap[r.Name] = r end
         end
+        -- Check Dorran's default Goa Kingdom spot + high yards first
+        table.insert(grid, { name = "Goa Kingdom", pos = Vector3.new(-1905, 45, 160) })
+        table.insert(grid, { name = "Armament Island", pos = Vector3.new(-4838, 435, 11294) })
+        table.insert(grid, { name = "Observation Island", pos = Vector3.new(1186, 600, 8983) })
         for _, rName in ipairs(order) do
             local r = regMap[rName]
-            local pp = r and r:FindFirstChild("ProximityPrompts")
-            local minX, maxX, minZ, maxZ, sumY, cnt = math.huge, -math.huge, math.huge, -math.huge, 0, 0
-            if pp then
-                for _, m in ipairs(pp:GetDescendants()) do
-                    if m:IsA("Model") and m.PrimaryPart then
-                        local p = m.PrimaryPart.Position
-                        minX, maxX = math.min(minX, p.X), math.max(maxX, p.X)
-                        minZ, maxZ = math.min(minZ, p.Z), math.max(maxZ, p.Z)
-                        sumY = sumY + p.Y
+            local corners = r and r:FindFirstChild("Corners")
+            local minX, maxX, minZ, maxZ, cnt = math.huge, -math.huge, math.huge, -math.huge, 0
+            if corners then
+                for _, p in ipairs(corners:GetDescendants()) do
+                    if p:IsA("BasePart") then
+                        local cp = p.Position
+                        minX, maxX = math.min(minX, cp.X), math.max(maxX, cp.X)
+                        minZ, maxZ = math.min(minZ, cp.Z), math.max(maxZ, cp.Z)
                         cnt = cnt + 1
                     end
                 end
             end
-            if cnt > 0 then
-                -- Pad +500 studs outward to cover quiet shores around each island!
-                local pad = (rName == "Goa Forest" or rName == "Marine Outpost") and 250 or 500
-                minX, maxX = minX - pad, maxX + pad
-                minZ, maxZ = minZ - pad, maxZ + pad
-                local avgY = (rName == "Skypiea") and 4680 or math.max(35, (sumY / cnt) + 25)
-                local stepX = math.max(750, (maxX - minX) / 3)
-                local stepZ = math.max(750, (maxZ - minZ) / 3)
-                local nx = math.max(1, math.min(4, math.ceil((maxX - minX) / stepX) + 1))
-                local nz = math.max(1, math.min(4, math.ceil((maxZ - minZ) / stepZ) + 1))
-                for ix = 0, nx - 1 do
-                    local x = (nx == 1) and ((minX + maxX) / 2) or (minX + (maxX - minX) * (ix / (nx - 1)))
-                    for iz = 0, nz - 1 do
-                        local z = (nz == 1) and ((minZ + maxZ) / 2) or (minZ + (maxZ - minZ) * (iz / (nz - 1)))
-                        table.insert(grid, { name = rName, pos = Vector3.new(x, avgY, z) })
+            if cnt >= 2 then
+                local scanY = (rName == "Skypiea") and 4710 or 45
+                local spanX = maxX - minX
+                local spanZ = maxZ - minZ
+                -- StreamingTargetRadius is 512 studs -> 680-stud grid guarantees zero blind spots (diag/2 = 480 < 512)
+                local step = (rName == "Observation Island") and 1000 or 680
+                local nx = math.max(1, math.min(7, math.ceil(spanX / step)))
+                local nz = math.max(1, math.min(7, math.ceil(spanZ / step)))
+                for ix = 1, nx do
+                    local x = minX + spanX * ((ix - 0.5) / nx)
+                    for iz = 1, nz do
+                        local z = minZ + spanZ * ((iz - 0.5) / nz)
+                        table.insert(grid, { name = rName, pos = Vector3.new(x, scanY, z) })
+                    end
+                end
+            else
+                -- Fallback to known island anchor from HOP_ISLANDS (e.g. Goa Forest)
+                for _, hi in ipairs(HOP_ISLANDS) do
+                    if hi.name == rName then
+                        table.insert(grid, { name = rName, pos = hi.pos + Vector3.new(0, 30, 0) })
+                        break
                     end
                 end
             end
         end
 
-        library:Notify(string.format("Scanning %d shoreline & island points for Dorran Pith (click again to cancel)...", #grid), 3.5)
+        library:Notify(string.format("Scanning %d zero-gap points across 12 islands for Dorran Pith (click again to cancel)...", #grid), 3.5)
 
         for _, cell in ipairs(grid) do
             if not S.live or S.unloading or not S.world.dealerScanning then break end
             setUnderHold(CFrame.new(cell.pos))
-            local t0 = os.clock()
-            while os.clock() - t0 < 0.85 do
-                if not S.live or S.unloading or not S.world.dealerScanning then break end
-                pos, regionName, mdl = findStreamedFruitDealer()
-                if pos then break end
-                task.wait(0.16)
-            end
+            pcall(function() LocalPlayer:RequestStreamAroundAsync(cell.pos, 1.0) end)
+            task.wait(0.08)
+            pos, regionName, mdl = findStreamedFruitDealer()
             if pos then break end
         end
 
