@@ -11699,9 +11699,13 @@ local function buildUI()
         for _, cell in ipairs(grid) do
             if not S.live or S.unloading or not S.world.dealerScanning then break end
             setUnderHold(CFrame.new(cell.pos))
-            pcall(function() LocalPlayer:RequestStreamAroundAsync(cell.pos, 1.0) end)
-            task.wait(0.08)
-            pos, regionName, mdl = findStreamedFruitDealer()
+            local t0 = os.clock()
+            while os.clock() - t0 < 0.25 do
+                if not S.live or S.unloading or not S.world.dealerScanning then break end
+                pos, regionName, mdl = findStreamedFruitDealer()
+                if pos then break end
+                task.wait(0.08)
+            end
             if pos then break end
         end
 
