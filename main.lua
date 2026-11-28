@@ -11983,7 +11983,7 @@ local function buildUI()
             syncWindowStatus()
         end,
     }):AddKeyPicker("FBAutoFarmKey", {
-        Default = "Y",
+        Default = "P",
         Mode = "Toggle",
         SyncToggleState = true,
         Text = "Auto Farm Mob",
@@ -13028,7 +13028,7 @@ local function buildUI()
     end })
     moveLeft:AddSlider("FBJumpHeight", { Text = "Jump Height", Default = 14, Min = 7, Max = 60, Rounding = 0, Compact = true, Callback = function(v) S.movement.jumpHeight = v end })
     moveLeft:AddToggle("FBFly", { Text = "Fly", Default = false, Callback = function(v) S.movement.flyEnabled = v end }):AddKeyPicker("FBFlyKey", {
-        Default = "T", Mode = "Toggle", SyncToggleState = true, Text = "Fly",
+        Default = "O", Mode = "Toggle", SyncToggleState = true, Text = "Fly",
     })
     moveLeft:AddSlider("FBFlySpeed", { Text = "Fly Speed", Default = 200, Min = 20, Max = 250, Rounding = 0, Compact = true, Callback = function(v) S.movement.flySpeed = v end })
     moveLeft:AddToggle("FBNoclip", {
