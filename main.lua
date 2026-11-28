@@ -278,6 +278,11 @@ local S = {
         parryEffects = true,
         parryTelegraph = true,
         parryMelee = true,
+        animParry = true,
+        hitboxCheck = true,
+        pingComp = true,
+        smartEvade = true,
+        pauseM1ForParry = true,
         autoDodgeUnparryable = true,
         parryOrange = true,
         autoFace = true,
@@ -290,6 +295,7 @@ local S = {
         holdMs = 130,
         autoQTE = false,
         parryCount = 0,
+        perfectParryCount = 0,
         dodgeCount = 0,
         qteCount = 0,
         parryingUntil = 0,
@@ -2622,304 +2628,1157 @@ spawnLoop("AutoFarm", function()
 end)
 
 -- ============================================================================
--- MULTI-LAYER PRO AUTO PARRY, AUTO DODGE & QTE ENGINE (5 LAYERS)
+-- DYNAMIC ANIM-ID + EXACT HITBOX + TELEGRAPH AUTO PARRY & SMART DODGE ENGINE
 -- ============================================================================
-local lastDefendGlobal = 0
-local lastDefendByAttacker = setmetatable({}, { __mode = "k" })
+do
+    local function _initParryEngine()
+    local PE = {
+        animDb = {},
+        animCount = 0,
+        learned = {},
+        learnedCount = 0,
+        pending = {},
+        activeAnims = setmetatable({}, { __mode = "k" }),
+        watchedEntities = setmetatable({}, { __mode = "k" }),
+        watchedAnimators = setmetatable({}, { __mode = "k" }),
+        lastDefendGlobal = 0,
+        lastDefendByAttacker = setmetatable({}, { __mode = "k" }),
+        lastAttackIdByAttacker = setmetatable({}, { __mode = "k" }),
+        blockToken = 0,
+        lastEvadeStepAt = 0,
+        nextPendingId = 0,
+        lastAnimSeen = "-",
+        lastHitboxInfo = "-",
+        lastPingMs = 0,
+    }
+    S._parryEngine = PE
 
-local function faceAttacker(attacker)
-    if not S.parry.autoFace or not attacker then return end
-    local hrp = getHRP()
-    local aPos = getModelPosition(attacker)
-    if hrp and aPos then
-        local flat = Vector3.new(aPos.X, hrp.Position.Y, aPos.Z)
-        if (flat - hrp.Position).Magnitude > 0.5 then
-            hrp.CFrame = CFrame.lookAt(hrp.Position, flat)
+    local StatsService = game:GetService("Stats")
+
+    local function extractAnimId(raw)
+        if not raw then return nil end
+        return string.match(tostring(raw), "%d+")
+    end
+
+    local function getPingSec()
+        local pingMs = 0
+        pcall(function()
+            local net = StatsService and StatsService:FindFirstChild("Network")
+            local items = net and net:FindFirstChild("ServerStatsItem")
+            local dp = items and items:FindFirstChild("Data Ping")
+            if dp then
+                pingMs = tonumber(dp:GetValue()) or 0
+            end
+        end)
+        pingMs = math.clamp(pingMs, 0, 350)
+        PE.lastPingMs = math.floor(pingMs + 0.5)
+        return pingMs / 1000
+    end
+
+    local function serverToClock(serverTs)
+        if type(serverTs) ~= "number" or serverTs <= 0 then return nil end
+        return os.clock() + (serverTs - Workspace:GetServerTimeNow())
+    end
+
+    local function isHeavyStyle(styleName)
+        local low = string.lower(tostring(styleName or ""))
+        return low:find("club", 1, true)
+            or low:find("spear", 1, true)
+            or low:find("bisento", 1, true)
+            or low:find("nodachi", 1, true)
+            or low:find("great", 1, true)
+            or low:find("three sword", 1, true)
+            or low:find("axe", 1, true)
+            or low:find("hammer", 1, true)
+            or low:find("polearm", 1, true)
+            or low:find("heavy", 1, true)
+    end
+
+    local function isNonAttackKey(key)
+        local low = string.lower(tostring(key or ""))
+        return low:find("idle", 1, true)
+            or low:find("walk", 1, true)
+            or low:find("run", 1, true)
+            or low:find("jump", 1, true)
+            or low:find("fall", 1, true)
+            or low:find("equip", 1, true)
+            or low:find("block", 1, true)
+            or low:find("dash", 1, true)
+            or low:find("dodge", 1, true)
+            or low:find("stun", 1, true)
+            or low:find("parry", 1, true)
+            or low:find("death", 1, true)
+            or low:find("feint", 1, true)
+            or low:find("grip", 1, true)
+            or low:find("carry", 1, true)
+            or low:find("climb", 1, true)
+            or low:find("swim", 1, true)
+    end
+
+    local function registerAnim(idRaw, info)
+        local idStr = extractAnimId(idRaw)
+        if not idStr then return end
+        local isNew = (PE.animDb[idStr] == nil)
+        PE.animDb[idStr] = info
+        if isNew then
+            PE.animCount = PE.animCount + 1
         end
     end
-end
 
-local function isAttackerInRange(attacker, maxRange)
-    if not attacker or attacker == getChar() then return false end
-    local hrp = getHRP()
-    local aPos = getModelPosition(attacker)
-    if not hrp or not aPos then return false end
-    return (aPos - hrp.Position).Magnitude <= (maxRange or S.parry.range or 28)
-end
+    local function buildAnimCatalog()
+        local mods = ReplicatedStorage:FindFirstChild("Modules")
+        local shared = mods and mods:FindFirstChild("Shared")
+        local ah = shared and shared:FindFirstChild("AnimationHandler")
+        local animsFolder = ah and ah:FindFirstChild("Animations")
 
-local function isAttackerFacingMe(attacker, closeBypass)
-    if not attacker then return true end
-    local hrp = getHRP()
-    local aHrp = attacker:IsA("Model") and attacker:FindFirstChild("HumanoidRootPart") or nil
-    if not hrp or not aHrp then return true end
-    local delta = hrp.Position - aHrp.Position
-    if delta.Magnitude <= (closeBypass or 9.5) then return true end
-    local horiz = Vector3.new(delta.X, 0, delta.Z)
-    local look = Vector3.new(aHrp.CFrame.LookVector.X, 0, aHrp.CFrame.LookVector.Z)
-    if horiz.Magnitude < 0.01 or look.Magnitude < 0.01 then return true end
-    return horiz.Unit:Dot(look.Unit) >= 0.3
-end
+        local function walkStyleTable(tbl, styleName, depth)
+            if type(tbl) ~= "table" or depth > 5 then return end
+            for k, v in pairs(tbl) do
+                local keyStr = tostring(k)
+                if type(v) == "string" or type(v) == "number" then
+                    if not isNonAttackKey(keyStr) then
+                        local lowK = string.lower(keyStr)
+                        local heavy = isHeavyStyle(styleName)
+                        local hitFrac = heavy and 0.42 or 0.34
+                        local fallbackSec = heavy and 0.24 or 0.16
+                        local rng = heavy and 16.5 or 13.5
+                        local isCrit = lowK:find("crit", 1, true) or lowK:find("sprint", 1, true) or lowK:find("lunge", 1, true) or lowK:find("heavy", 1, true)
+                        if isCrit then
+                            hitFrac = heavy and 0.52 or 0.46
+                            fallbackSec = heavy and 0.34 or 0.26
+                            rng = heavy and 20 or 18
+                        elseif lowK:find("attack5", 1, true) or lowK:find("finisher", 1, true) then
+                            hitFrac = heavy and 0.48 or 0.40
+                            fallbackSec = heavy and 0.28 or 0.20
+                            rng = heavy and 17.5 or 15
+                        end
+                        registerAnim(v, {
+                            name = tostring(styleName) .. ":" .. keyStr,
+                            kind = isCrit and "Crit" or "M1",
+                            hitFrac = hitFrac,
+                            fallbackSec = fallbackSec,
+                            range = rng,
+                            aoe = false,
+                            action = "Block",
+                            isSkill = false,
+                        })
+                    end
+                elseif type(v) == "table" then
+                    local nextStyle = (depth == 0) and keyStr or styleName
+                    walkStyleTable(v, nextStyle, depth + 1)
+                end
+            end
+        end
 
-local function executeDefense(actionType, attacker, sourceLabel)
-    if not S.live or S.unloading or not S.parry.autoParry then return false end
-    local char = getChar()
-    local hum = getHum(char)
-    if not char or not hum or hum.Health <= 0 then return false end
-    local st = char:GetAttribute("ServerState")
-    if st == "Stunned" or st == "PostureBroken" or st == "KnockedDown" or st == "Unconscious" or st == "Dying" then
-        return false
+        local function walkSkillTable(tbl, styleName, movePath, depth)
+            if type(tbl) ~= "table" or depth > 5 then return end
+            for k, v in pairs(tbl) do
+                local keyStr = tostring(k)
+                if type(v) == "string" or type(v) == "number" then
+                    if not isNonAttackKey(keyStr) then
+                        local fullMove = movePath ~= "" and (movePath .. "." .. keyStr) or keyStr
+                        local lowM = string.lower(fullMove)
+                        local isRanged = lowM:find("ranged", 1, true) or lowM:find("slash", 1, true) or lowM:find("wave", 1, true) or lowM:find("beam", 1, true) or lowM:find("shot", 1, true) or lowM:find("ripple", 1, true)
+                        local isDash = lowM:find("dash", 1, true) or lowM:find("lunge", 1, true) or lowM:find("rush", 1, true) or lowM:find("charge", 1, true)
+                        local isSpin = lowM:find("spin", 1, true) or lowM:find("whirl", 1, true) or lowM:find("barrage", 1, true)
+                        local isSlam = lowM:find("slam", 1, true) or lowM:find("stomp", 1, true) or lowM:find("quake", 1, true) or lowM:find("ground", 1, true)
+                        local isGrab = lowM:find("grab", 1, true) or lowM:find("choke", 1, true) or lowM:find("bite", 1, true)
+                        registerAnim(v, {
+                            name = tostring(styleName) .. ":" .. fullMove,
+                            kind = "Skill",
+                            hitFrac = isSpin and 0.25 or (isSlam and 0.48 or 0.44),
+                            fallbackSec = isSpin and 0.34 or (isSlam and 0.50 or 0.42),
+                            range = isRanged and 42 or (isDash and 30 or (isSlam and 18 or 24)),
+                            aoe = isSpin or isSlam or isRanged,
+                            action = isGrab and "Dodge" or "Block",
+                            isSkill = true,
+                            multiHits = isSpin and 3 or 1,
+                            multiInterval = isSpin and 0.25 or 0,
+                        })
+                    end
+                elseif type(v) == "table" then
+                    local nextStyle = (depth == 0) and keyStr or styleName
+                    local nextMove = (depth == 0) and "" or (movePath ~= "" and (movePath .. "." .. keyStr) or keyStr)
+                    walkSkillTable(v, nextStyle, nextMove, depth + 1)
+                end
+            end
+        end
+
+        if animsFolder then
+            local styleMod = animsFolder:FindFirstChild("StyleAnimations")
+            if styleMod and styleMod:IsA("ModuleScript") then
+                local okS, sTbl = pcall(require, styleMod)
+                if okS and type(sTbl) == "table" then
+                    walkStyleTable(sTbl, "Style", 0)
+                end
+            end
+            local skillMod = animsFolder:FindFirstChild("SkillAnimations")
+            if skillMod and skillMod:IsA("ModuleScript") then
+                local okSk, skTbl = pcall(require, skillMod)
+                if okSk and type(skTbl) == "table" then
+                    walkSkillTable(skTbl, "Skill", "", 0)
+                end
+            end
+        end
+
+        -- Precision tuned overrides for Axe-Hand Morgan (verified from SkillAnimations["Axe Hand"] + MobEffects["Axe Hand"])
+        local bossOverrides = {
+            ["96929215236849"] = {
+                name = "Axe Hand:Spin",
+                kind = "Skill",
+                hitFrac = 0.24,
+                fallbackSec = 0.36,
+                range = 17,
+                aoe = true,
+                action = "Block",
+                isSkill = true,
+                multiHits = 4,
+                multiInterval = 0.25,
+            },
+            ["78582808605187"] = {
+                name = "Axe Hand:Air Ripple",
+                kind = "Skill",
+                hitFrac = 0.46,
+                fallbackSec = 0.50,
+                range = 30,
+                aoe = true,
+                action = "Block",
+                isSkill = true,
+                multiHits = 1,
+                multiInterval = 0,
+            },
+            ["113059838238937"] = {
+                name = "Axe Hand:Dash Attack",
+                kind = "Skill",
+                hitFrac = 0.38,
+                fallbackSec = 0.42,
+                range = 34,
+                aoe = false,
+                action = "Block",
+                isSkill = true,
+                multiHits = 1,
+                multiInterval = 0,
+            },
+            ["73810513774663"] = {
+                name = "Axe Hand:Three Hit Slash",
+                kind = "Skill",
+                hitFrac = 0.26,
+                fallbackSec = 0.34,
+                range = 19,
+                aoe = false,
+                action = "Block",
+                isSkill = true,
+                multiHits = 3,
+                multiInterval = 0.32,
+            },
+            ["83400515255561"] = {
+                name = "Axe Hand:Downslam",
+                kind = "Skill",
+                hitFrac = 0.48,
+                fallbackSec = 0.55,
+                range = 15,
+                aoe = true,
+                action = "Block",
+                isSkill = true,
+                multiHits = 1,
+                multiInterval = 0,
+            },
+            ["128204717028919"] = {
+                name = "Axe Hand:Ranged Slash",
+                kind = "Skill",
+                hitFrac = 0.42,
+                fallbackSec = 0.48,
+                range = 48,
+                aoe = false,
+                action = "Block",
+                isSkill = true,
+                multiHits = 1,
+                multiInterval = 0,
+            },
+        }
+        for idStr, info in pairs(bossOverrides) do
+            registerAnim(idStr, info)
+        end
+    end
+    buildAnimCatalog()
+
+    local function faceAttacker(attacker)
+        if not S.parry.autoFace or not attacker then return end
+        local hrp = getHRP()
+        local aPos = getModelPosition(attacker)
+        if hrp and aPos then
+            local flat = Vector3.new(aPos.X, hrp.Position.Y, aPos.Z)
+            if (flat - hrp.Position).Magnitude > 0.5 then
+                hrp.CFrame = CFrame.lookAt(hrp.Position, flat)
+            end
+        end
     end
 
-    local now = os.clock()
-    if now - lastDefendGlobal < 0.22 then return false end
-    if attacker then
-        local prev = lastDefendByAttacker[attacker]
-        if prev and (now - prev) < 0.32 then return false end
-        lastDefendByAttacker[attacker] = now
+    local function isAttackerFacingMe(attacker, closeBypass)
+        if not attacker then return true end
+        local hrp = getHRP()
+        local aHrp = attacker:IsA("Model") and attacker:FindFirstChild("HumanoidRootPart") or nil
+        if not hrp or not aHrp then return true end
+        local delta = hrp.Position - aHrp.Position
+        if delta.Magnitude <= (closeBypass or 8.5) then return true end
+        local horiz = Vector3.new(delta.X, 0, delta.Z)
+        local look = Vector3.new(aHrp.CFrame.LookVector.X, 0, aHrp.CFrame.LookVector.Z)
+        if horiz.Magnitude < 0.01 or look.Magnitude < 0.01 then return true end
+        return horiz.Unit:Dot(look.Unit) >= 0.25
     end
-    lastDefendGlobal = now
 
-    local holdSec = math.clamp((S.parry.holdMs or 130) / 1000, 0.06, 0.35)
-    S.parry.parryingUntil = now + holdSec + 0.12
-    S.parry.lastSource = tostring(sourceLabel or actionType)
-
-    if actionType == "Dodge" then
-        if not S.parry.autoDodgeUnparryable then return false end
-        S.parry.dodgeCount = S.parry.dodgeCount + 1
-        if not fireCharRemote("Dodge") then
-            fireCharRemote("Dash", false)
+    local function isAttackerAliveAndActive(attacker)
+        if not attacker then return true end
+        if not attacker.Parent then return false end
+        local aHum = attacker:FindFirstChildOfClass("Humanoid")
+        if aHum and aHum.Health <= 0 then return false end
+        local aSt = attacker:GetAttribute("ServerState")
+        if aSt == "Stunned" or aSt == "PostureBroken" or aSt == "KnockedDown" or aSt == "Unconscious" or aSt == "Dying" or aSt == "Deflected" then
+            return false
         end
         return true
     end
 
-    faceAttacker(attacker)
-    S.parry.parryCount = S.parry.parryCount + 1
-    fireCharRemote("Block", true)
-    task.delay(holdSec, function()
-        if S.live and not S.unloading then
-            fireCharRemote("Block", false)
+    -- Exact geometric hitbox check using live GroundTelegraph attributes (Circle / Box / Cone) + melee fallback
+    local function evalAttackHitbox(attacker, customRange, isAoe, requireFacing)
+        if not attacker then
+            return true, nil, "Global", 0, 0
         end
-    end)
-    return true
-end
-
-local function scheduleDefense(delaySec, actionType, attacker, sourceLabel, maxRange)
-    task.spawn(function()
-        if delaySec and delaySec > 0 then
-            task.wait(delaySec)
+        if attacker == getChar() then
+            return false, nil, "Self", 999, 0
         end
-        if not S.live or S.unloading or not S.parry.autoParry then return end
-        if attacker and maxRange and not isAttackerInRange(attacker, maxRange) then return end
-        executeDefense(actionType, attacker, sourceLabel)
-    end)
-end
+        local hrp = getHRP()
+        local aHrp = attacker:IsA("Model") and attacker:FindFirstChild("HumanoidRootPart") or nil
+        local aPos = aHrp and aHrp.Position or getModelPosition(attacker)
+        if not hrp or not aPos then
+            return false, nil, "NoPos", 999, 0
+        end
 
--- Layer 1: Direct CharacterEffects Hook (WhiteHighlight, TelegraphGlint, Orange/Crimson/Blue/Red)
-local function installCharacterEffectsHook()
-    local mod = ReplicatedStorage:FindFirstChild("Modules")
-        and ReplicatedStorage.Modules:FindFirstChild("Effects")
-        and ReplicatedStorage.Modules.Effects:FindFirstChild("CharacterEffects")
-    if not mod then return end
-    local ok, CE = pcall(require, mod)
-    if not ok or type(CE) ~= "table" then return end
-    if S.hookedCE then return end
+        local rawDelta = hrp.Position - aPos
+        local rawDist = rawDelta.Magnitude
+        local dy = math.abs(rawDelta.Y)
+        local flatRaw = Vector3.new(rawDelta.X, 0, rawDelta.Z)
+        local awayFlat = (flatRaw.Magnitude > 0.05) and flatRaw.Unit or Vector3.new(0, 0, 1)
 
-    local orig = {}
-    S.hookedCE = { mod = CE, orig = orig }
+        -- Check live GroundTelegraph geometry first when enabled
+        local shape = S.parry.hitboxCheck and attacker:GetAttribute("GroundTelegraphShape") or nil
+        local activeUntil = attacker:GetAttribute("TelegraphActiveUntil")
+        local srvNow = Workspace:GetServerTimeNow()
+        local gtFresh = (type(shape) == "string" and shape ~= "")
+            and (type(activeUntil) ~= "number" or activeUntil >= (srvNow - 0.18))
 
-    local function wrap(name, handler)
-        if type(CE[name]) ~= "function" then return end
-        orig[name] = CE[name]
-        CE[name] = function(model, a2, a3, a4, ...)
-            if S.live and not S.unloading and S.parry.autoParry and S.parry.parryEffects then
-                pcall(handler, model, a2, a3, a4)
+        if gtFresh then
+            local lowShape = string.lower(shape)
+            local originAttr = attacker:GetAttribute("GroundTelegraphOrigin")
+            local originPos = (typeof(originAttr) == "CFrame") and originAttr.Position or aPos
+            local baseLook = (typeof(originAttr) == "CFrame") and originAttr.LookVector
+                or (aHrp and aHrp.CFrame.LookVector or Vector3.new(0, 0, -1))
+
+            local fwd = Vector3.new(baseLook.X, 0, baseLook.Z)
+            if fwd.Magnitude < 0.01 then fwd = Vector3.new(0, 0, -1) else fwd = fwd.Unit end
+
+            local bearing = tonumber(attacker:GetAttribute("GroundTelegraphBearing"))
+            if bearing and math.abs(bearing) > 0.01 and typeof(originAttr) ~= "CFrame" then
+                local rad = math.rad(bearing)
+                local c, s = math.cos(rad), math.sin(rad)
+                fwd = Vector3.new(fwd.X * c - fwd.Z * s, 0, fwd.X * s + fwd.Z * c).Unit
             end
-            return orig[name](model, a2, a3, a4, ...)
+
+            local right = Vector3.new(-fwd.Z, 0, fwd.X)
+            local offsetAttr = attacker:GetAttribute("GroundTelegraphOffset")
+            if typeof(offsetAttr) == "Vector3" and offsetAttr.Magnitude > 0.01 then
+                local basis = CFrame.lookAt(originPos, originPos + fwd)
+                originPos = basis:PointToWorldSpace(offsetAttr)
+            end
+
+            local anchor = string.lower(tostring(attacker:GetAttribute("GroundTelegraphOriginAnchor") or "center"))
+            local gtRange = tonumber(attacker:GetAttribute("GroundTelegraphRange")) or customRange or S.parry.range or 22
+            local gtWidth = tonumber(attacker:GetAttribute("GroundTelegraphWidth")) or 10
+            local gtArc = tonumber(attacker:GetAttribute("GroundTelegraphArcDegrees")) or 75
+            local pad = 2.6
+
+            if dy > 16 then
+                return false, awayFlat, shape .. ":HighY", rawDist, 0
+            end
+
+            local rel = hrp.Position - originPos
+            local relFlat = Vector3.new(rel.X, 0, rel.Z)
+            local fwdDist = relFlat:Dot(fwd)
+            local sideDist = relFlat:Dot(right)
+
+            if lowShape == "box" or lowShape == "rectangle" or lowShape == "line" then
+                local halfW = (gtWidth * 0.5) + pad
+                local inFwd
+                if anchor == "forward" then
+                    inFwd = (fwdDist >= -pad) and (fwdDist <= gtRange + pad)
+                else
+                    inFwd = math.abs(fwdDist) <= (gtRange * 0.5 + pad)
+                end
+                local inBox = inFwd and (math.abs(sideDist) <= halfW)
+                local sideSign = (sideDist >= 0) and 1 or -1
+                local evadeDir = (right * sideSign + (-fwd * 0.2)).Unit
+                local exitDist = math.max(5, (halfW - math.abs(sideDist)) + 4.0)
+                PE.lastHitboxInfo = string.format("Box(%.0fx%.0f)%s", gtRange, gtWidth, inBox and " IN" or " OUT")
+                return inBox, evadeDir, "Box", rawDist, exitDist
+
+            elseif lowShape == "cone" or lowShape == "wedge" or lowShape == "arc" then
+                local r = gtRange + pad
+                local d = relFlat.Magnitude
+                local halfRad = math.rad(math.clamp(gtArc * 0.5 + 8, 12, 175))
+                local dot = (d > 0.05) and (relFlat.Unit:Dot(fwd)) or 1
+                local inCone = (d <= r) and (d <= 4.0 or dot >= math.cos(halfRad))
+                local sideSign = (sideDist >= 0) and 1 or -1
+                local evadeDir = (right * sideSign + (-fwd * 0.35)).Unit
+                local exitDist = math.clamp((r - d) * 0.6 + 6.5, 6, 16)
+                PE.lastHitboxInfo = string.format("Cone(%.0f/%d)%s", gtRange, math.floor(gtArc), inCone and " IN" or " OUT")
+                return inCone, evadeDir, "Cone", rawDist, exitDist
+
+            else -- Circle / Ring / default radial
+                local center = (anchor == "forward") and (originPos + fwd * (gtRange * 0.5)) or originPos
+                local cRel = hrp.Position - center
+                local cFlat = Vector3.new(cRel.X, 0, cRel.Z)
+                local d = cFlat.Magnitude
+                local r = gtRange + pad
+                local inCircle = (d <= r)
+                local evadeDir = (d > 0.05) and cFlat.Unit or (-fwd)
+                local exitDist = math.clamp((r - d) + 4.0, 6, 18)
+                PE.lastHitboxInfo = string.format("Circle(r%.0f)%s", gtRange, inCircle and " IN" or " OUT")
+                return inCircle, evadeDir, "Circle", d, exitDist
+            end
+        end
+
+        -- Non-GroundTelegraph fallback: per-AnimID / melee range + facing check
+        local effRange = (customRange or S.parry.range or 28) + 2.0
+        if rawDist > effRange or dy > 14 then
+            return false, awayFlat, "OutRange", rawDist, 0
+        end
+        if S.parry.hitboxCheck and requireFacing and not isAoe then
+            if not isAttackerFacingMe(attacker, 8.5) then
+                return false, awayFlat, "NotFacing", rawDist, 0
+            end
+        end
+        local evadeDir = awayFlat
+        if aHrp then
+            local aLook = Vector3.new(aHrp.CFrame.LookVector.X, 0, aHrp.CFrame.LookVector.Z)
+            if aLook.Magnitude > 0.05 then
+                local aRight = Vector3.new(-aLook.Unit.Z, 0, aLook.Unit.X)
+                local sideSign = (flatRaw:Dot(aRight) >= 0) and 1 or -1
+                evadeDir = (aRight * sideSign + awayFlat * 0.65).Unit
+            end
+        end
+        local exitDist = math.clamp((effRange - rawDist) + 4.0, 6, 14)
+        return true, evadeDir, isAoe and "AoE" or "Melee", rawDist, exitDist
+    end
+    PE.evalAttackHitbox = evalAttackHitbox
+
+    local function worldDirToKey(worldDir)
+        if not worldDir or worldDir.Magnitude < 0.05 then return "S" end
+        local cam = Workspace.CurrentCamera
+        local hrp = getHRP()
+        local basis = cam and cam.CFrame or (hrp and hrp.CFrame)
+        if not basis then return "S" end
+        local fwd = Vector3.new(basis.LookVector.X, 0, basis.LookVector.Z)
+        local right = Vector3.new(basis.RightVector.X, 0, basis.RightVector.Z)
+        if fwd.Magnitude < 0.01 or right.Magnitude < 0.01 then return "S" end
+        fwd = fwd.Unit
+        right = right.Unit
+        local d = Vector3.new(worldDir.X, 0, worldDir.Z).Unit
+        local fDot = d:Dot(fwd)
+        local rDot = d:Dot(right)
+        if math.abs(rDot) >= math.abs(fDot) then
+            return (rDot >= 0) and "D" or "A"
+        else
+            return (fDot >= 0) and "W" or "S"
         end
     end
 
-    wrap("WhiteHighlight", function(model, duration)
-        if isAttackerInRange(model, S.parry.range) then
-            local dur = type(duration) == "number" and duration or 0.35
-            local waitSec = math.clamp(dur * 0.25 + (S.parry.reactionDelayMs or 35) / 1000, 0, 0.45)
-            scheduleDefense(waitSec, "Block", model, "WhiteFlash", S.parry.range + 6)
+    local function hasSpotDodge()
+        local inv = ClientData and ClientData.Inventory
+        if inv and type(inv.GetItem) == "function" then
+            local ok, res = pcall(inv.GetItem, inv, "Spot Dodge")
+            if ok and res ~= nil then return true end
         end
-    end)
+        return false
+    end
 
-    wrap("TelegraphGlint", function(model, a2)
-        if isAttackerInRange(model, S.parry.range) then
-            local waitSec = math.max(0, (S.parry.reactionDelayMs or 35) / 1000)
-            scheduleDefense(waitSec, "Block", model, "TelegraphGlint", S.parry.range + 6)
+    local function triggerClientProfileState(char, stateName, arg1)
+        if not char then return false end
+        local mc = char:FindFirstChild("MainClient")
+        local cpMod = mc and mc:FindFirstChild("ClientProfile")
+        if not cpMod or not cpMod:IsA("ModuleScript") then return false end
+        local okReq, cp = pcall(require, cpMod)
+        if okReq and type(cp) == "table" and type(cp.TriggerState) == "function" then
+            local okTrig = pcall(cp.TriggerState, cp, stateName, arg1)
+            return okTrig
         end
-    end)
+        return false
+    end
 
-    wrap("OrangeHighlight", function(model, duration)
-        if isAttackerInRange(model, S.parry.range) then
+    local function performSmartEvadeStep(char, evadeDir, exitDist)
+        if not S.parry.smartEvade or not evadeDir then return false end
+        local now = os.clock()
+        if (now - PE.lastEvadeStepAt) < 0.42 then return false end
+        local hrp = getHRP(char)
+        if not hrp then return false end
+
+        local flatDir = Vector3.new(evadeDir.X, 0, evadeDir.Z)
+        if flatDir.Magnitude < 0.05 then return false end
+        flatDir = flatDir.Unit
+
+        local stepDist = math.clamp(exitDist or 9, 6, 17)
+        local params = RaycastParams.new()
+        params.FilterType = Enum.RaycastFilterType.Exclude
+        params.FilterDescendantsInstances = { char }
+        local entFolder = Workspace:FindFirstChild("Entities")
+        if entFolder then
+            params.FilterDescendantsInstances = { char, entFolder }
+        end
+
+        -- Check wall clearance along evade direction (try primary dir, then +/-60 deg alternatives)
+        local candidates = {
+            flatDir,
+            Vector3.new(-flatDir.Z, 0, flatDir.X),
+            Vector3.new(flatDir.Z, 0, -flatDir.X),
+            -flatDir,
+        }
+        for _, dir in ipairs(candidates) do
+            local wallHit = Workspace:Raycast(hrp.Position + Vector3.new(0, 1.5, 0), dir * stepDist, params)
+            local allowed = wallHit and math.max(0, (wallHit.Position - hrp.Position).Magnitude - 2.2) or stepDist
+            if allowed >= 5.0 then
+                local destXZ = hrp.Position + dir * allowed
+                local groundHit = Workspace:Raycast(destXZ + Vector3.new(0, 6, 0), Vector3.new(0, -24, 0), params)
+                if groundHit then
+                    PE.lastEvadeStepAt = now
+                    local targetY = math.max(hrp.Position.Y, groundHit.Position.Y + 3.2)
+                    local destPos = Vector3.new(destXZ.X, targetY, destXZ.Z)
+                    local look = hrp.CFrame.LookVector
+                    hrp.CFrame = CFrame.lookAt(destPos, destPos + Vector3.new(look.X, 0, look.Z))
+                    pcall(function()
+                        hrp.AssemblyLinearVelocity = Vector3.new(dir.X * 18, 0, dir.Z * 18)
+                    end)
+                    return true
+                end
+            end
+        end
+        return false
+    end
+
+    local function executeDefense(actionType, attacker, sourceLabel, opts)
+        if not S.live or S.unloading or not S.parry.autoParry then return false end
+        local char = getChar()
+        local hum = getHum(char)
+        if not char or not hum or hum.Health <= 0 then return false end
+        local st = char:GetAttribute("ServerState")
+        if st == "Stunned" or st == "PostureBroken" or st == "KnockedDown" or st == "Unconscious" or st == "Dying" then
+            return false
+        end
+
+        local now = os.clock()
+        local minGlobalGap = (opts and opts.multiHit) and 0.14 or 0.19
+        if (now - PE.lastDefendGlobal) < minGlobalGap then return false end
+        if attacker then
+            local prev = PE.lastDefendByAttacker[attacker]
+            local minAttGap = (opts and opts.multiHit) and 0.16 or 0.24
+            if prev and (now - prev) < minAttGap then return false end
+            PE.lastDefendByAttacker[attacker] = now
+        end
+        PE.lastDefendGlobal = now
+
+        local holdSec = math.clamp((opts and opts.holdSec) or ((S.parry.holdMs or 130) / 1000), 0.08, 0.42)
+        S.parry.parryingUntil = math.max(S.parry.parryingUntil or 0, now + holdSec + 0.10)
+        S.parry.lastSource = tostring(sourceLabel or actionType)
+
+        if actionType == "Dodge" then
+            if not S.parry.autoDodgeUnparryable then return false end
+            S.parry.dodgeCount = S.parry.dodgeCount + 1
+            local evadeDir = opts and opts.evadeDir or nil
+            local exitDist = opts and opts.exitDist or 10
+            local dirKey = worldDirToKey(evadeDir)
+
+            if hasSpotDodge() then
+                if not triggerClientProfileState(char, "TriggerDodge", dirKey) then
+                    fireCharRemote("Dodge", dirKey)
+                end
+            else
+                -- Without Spot Dodge, use real directional Dash + smart hitbox step evade!
+                local dashed = triggerClientProfileState(char, "TriggerDash", dirKey)
+                fireCharRemote("Dash", dirKey)
+                if S.parry.smartEvade and evadeDir then
+                    performSmartEvadeStep(char, evadeDir, exitDist)
+                elseif not dashed and evadeDir then
+                    performSmartEvadeStep(char, evadeDir, exitDist)
+                end
+            end
+            return true
+        end
+
+        -- Block / Parry execution
+        faceAttacker(attacker)
+        S.parry.parryCount = S.parry.parryCount + 1
+        PE.blockToken = PE.blockToken + 1
+        local myToken = PE.blockToken
+        fireCharRemote("Block", true)
+        task.delay(holdSec, function()
+            if S.live and not S.unloading and PE.blockToken == myToken then
+                fireCharRemote("Block", false)
+            end
+        end)
+        return true
+    end
+
+    -- Priority: Telegraph(3) > AnimID(2) > GenericMelee(1)
+    local function enqueueThreat(spec)
+        if not S.live or S.unloading or not S.parry.autoParry then return nil end
+        local now = os.clock()
+        local attacker = spec.attacker
+        local prio = spec.priority or 1
+
+        -- Dedup & upgrade: if attacker already has a nearby pending entry, replace lower-priority with higher-priority (e.g. Telegraph overrides AnimID/Melee)
+        if attacker then
+            for i = #PE.pending, 1, -1 do
+                local ex = PE.pending[i]
+                if not ex.cancelled and ex.attacker == attacker then
+                    local dt = math.abs((ex.hitAt or now) - (spec.hitAt or now))
+                    if spec.attackId and ex.attackId == spec.attackId then
+                        if prio >= (ex.priority or 1) then
+                            ex.hitAt = spec.hitAt
+                            ex.actionType = spec.actionType
+                            ex.source = spec.source
+                            ex.priority = prio
+                            ex.range = spec.range or ex.range
+                            ex.aoe = spec.aoe ~= nil and spec.aoe or ex.aoe
+                            ex.holdSec = spec.holdSec or ex.holdSec
+                        end
+                        return ex
+                    elseif dt <= 0.55 then
+                        if prio > (ex.priority or 1) then
+                            ex.cancelled = true
+                        elseif prio < (ex.priority or 1) then
+                            return ex
+                        elseif ex.animId and spec.animId and ex.animId == spec.animId and dt <= 0.25 then
+                            return ex
+                        end
+                    end
+                end
+            end
+        end
+
+        PE.nextPendingId = PE.nextPendingId + 1
+        local item = {
+            id = PE.nextPendingId,
+            attacker = attacker,
+            attackId = spec.attackId,
+            animId = spec.animId,
+            track = spec.track,
+            hitFrac = spec.hitFrac,
+            animStartedAt = spec.animStartedAt or now,
+            fallbackSec = spec.fallbackSec or 0.25,
+            hitAt = spec.hitAt or (now + (spec.fallbackSec or 0.25)),
+            createdAt = now,
+            actionType = spec.actionType or "Block",
+            source = spec.source or "Unknown",
+            priority = prio,
+            range = spec.range,
+            aoe = spec.aoe == true,
+            requireFacing = spec.requireFacing ~= false,
+            holdSec = spec.holdSec,
+            multiHitsLeft = math.max(1, spec.multiHits or 1),
+            multiInterval = spec.multiInterval or 0,
+            isMultiFollowup = spec.isMultiFollowup == true,
+            cancelled = false,
+        }
+        table.insert(PE.pending, item)
+        return item
+    end
+    PE.enqueueThreat = enqueueThreat
+
+    local function calibrateAnimFromTelegraph(attacker, exactHitAtClock)
+        if not attacker or type(exactHitAtClock) ~= "number" then return end
+        local act = PE.activeAnims[attacker]
+        if not act or not act.id or not act.track then return end
+        local elapsed = exactHitAtClock - (act.startedAt or 0)
+        if elapsed < 0.06 or elapsed > 2.8 then return end
+        local len = 0
+        local spd = 1
+        pcall(function()
+            len = act.track.Length
+            spd = math.abs(act.track.Speed)
+        end)
+        if len and len > 0.08 and spd > 0.05 then
+            local frac = math.clamp((elapsed * spd) / len, 0.14, 0.88)
+            local prev = PE.learned[act.id]
+            if prev then
+                PE.learned[act.id] = prev * 0.55 + frac * 0.45
+            else
+                PE.learned[act.id] = frac
+                PE.learnedCount = PE.learnedCount + 1
+            end
+        end
+    end
+
+    local function classifyTelegraphKind(kind)
+        local k = string.lower(tostring(kind or "parryable"))
+        if k == "unparryable" or k == "grab" or k == "crimson" or k == "blue" or k == "red" then
+            return "Dodge"
+        elseif k == "guardbreak" or k == "unblockable" or k == "orange" then
+            return S.parry.parryOrange and "Block" or "Dodge"
+        end
+        return "Block"
+    end
+
+    -- Frame-synced Heartbeat scheduler: tracks exact AnimationTrack progress, yields M1 before impact, checks exact hitbox, compensates ping
+    addConn(RunService.Heartbeat:Connect(function()
+        if not S.live or S.unloading or E.FourBluesLoadEpoch ~= loadEpoch then return end
+        if #PE.pending == 0 then return end
+        if not S.parry.autoParry then
+            table.clear(PE.pending)
+            return
+        end
+
+        local now = os.clock()
+        local pingSec = S.parry.pingComp and getPingSec() or 0
+        local leadSec = math.clamp(((S.parry.leadMs or 65) / 1000) + (pingSec * 0.55), 0.035, 0.36)
+        local char = getChar()
+        local myState = char and char:GetAttribute("ServerState") or nil
+
+        local i = 1
+        while i <= #PE.pending do
+            local item = PE.pending[i]
+            local remove = false
+
+            if item.cancelled then
+                remove = true
+            elseif item.attacker and not isAttackerAliveAndActive(item.attacker) then
+                remove = true
+            elseif item.track then
+                local playing = false
+                local tPos, tLen, tSpd = 0, 0, 1
+                pcall(function()
+                    playing = item.track.IsPlaying
+                    tPos = item.track.TimePosition
+                    tLen = item.track.Length
+                    tSpd = math.abs(item.track.Speed)
+                end)
+                if not playing then
+                    remove = true
+                elseif item.priority < 3 and item.hitFrac and tLen > 0.08 and tSpd > 0.05 and not item.isMultiFollowup then
+                    -- Dynamically recompute exact hitAt from live track TimePosition & Speed
+                    local targetPos = tLen * item.hitFrac
+                    item.hitAt = now + ((targetPos - tPos) / tSpd)
+                end
+            end
+
+            if not remove then
+                local rem = item.hitAt - now
+
+                -- Stale / missed window cleanup
+                if rem < -0.14 or (now - item.createdAt) > 3.5 then
+                    remove = true
+                else
+                    -- Pre-impact M1 yield: pause Fast M1 ~0.36s before impact so character settles into Idle!
+                    if S.parry.pauseM1ForParry and rem <= 0.36 and rem > -0.05 then
+                        local inBox = evalAttackHitbox(item.attacker, item.range, item.aoe, item.requireFacing)
+                        if inBox then
+                            S.parry.parryingUntil = math.max(S.parry.parryingUntil or 0, item.hitAt + 0.16)
+                        end
+                    end
+
+                    -- Fire defense at exact ping-compensated lead window
+                    if rem <= leadSec then
+                        -- If briefly mid-M1 with a little time left, wait 1-3 frames for Idle rather than wasting block!
+                        local canDeferForIdle = (myState == "Attacking" or myState == "CriticalAttacking") and rem > -0.02
+                        if not canDeferForIdle then
+                            local inBox, evadeDir, _, _, exitDist = evalAttackHitbox(item.attacker, item.range, item.aoe, item.requireFacing)
+                            if inBox then
+                                executeDefense(item.actionType, item.attacker, item.source, {
+                                    holdSec = item.holdSec,
+                                    evadeDir = evadeDir,
+                                    exitDist = exitDist,
+                                    multiHit = item.isMultiFollowup or (item.multiHitsLeft > 1),
+                                })
+                                -- Multi-hit chaining (e.g., Morgan Spin 0.25s, Three Hit Slash 0.32s)
+                                if item.multiHitsLeft > 1 and item.multiInterval > 0.12 then
+                                    item.multiHitsLeft = item.multiHitsLeft - 1
+                                    item.isMultiFollowup = true
+                                    item.hitAt = now + item.multiInterval
+                                    item.holdSec = math.min((S.parry.holdMs or 130) / 1000, math.max(0.08, item.multiInterval - 0.08))
+                                    -- Keep item in queue for next beat
+                                else
+                                    remove = true
+                                end
+                            else
+                                -- Outside hitbox right now: if still ahead of impact, keep checking in case attacker dashes into us; else discard
+                                if rem <= 0.01 then
+                                    remove = true
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+
+            if remove then
+                table.remove(PE.pending, i)
+            else
+                i = i + 1
+            end
+        end
+    end))
+
+    -- Layer 1: CharacterEffects Hook (exact kind + duration + TelegraphActiveUntil + Parry telemetry)
+    local function installCharacterEffectsHook()
+        local mod = ReplicatedStorage:FindFirstChild("Modules")
+            and ReplicatedStorage.Modules:FindFirstChild("Effects")
+            and ReplicatedStorage.Modules.Effects:FindFirstChild("CharacterEffects")
+        if not mod then return end
+        local ok, CE = pcall(require, mod)
+        if not ok or type(CE) ~= "table" then return end
+        if S.hookedCE then return end
+
+        local orig = {}
+        S.hookedCE = { mod = CE, orig = orig }
+
+        local function wrap(name, handler)
+            if type(CE[name]) ~= "function" then return end
+            orig[name] = CE[name]
+            CE[name] = function(model, a2, a3, a4, ...)
+                if S.live and not S.unloading and S.parry.autoParry and S.parry.parryEffects then
+                    pcall(handler, model, a2, a3, a4)
+                end
+                return orig[name](model, a2, a3, a4, ...)
+            end
+        end
+
+        local function scheduleFromEffect(model, actionType, duration, label)
+            if not model or model == getChar() then return end
+            local activeUntil = model:GetAttribute("TelegraphActiveUntil")
+            local atkId = model:GetAttribute("TelegraphAttackId")
+            local gtRange = tonumber(model:GetAttribute("GroundTelegraphRange")) or S.parry.range or 28
+            local hitAt = serverToClock(activeUntil)
+            if not hitAt or (hitAt - os.clock()) < -0.05 or (hitAt - os.clock()) > 2.5 then
+                local dur = (type(duration) == "number" and duration > 0.03) and duration or 0.30
+                hitAt = os.clock() + dur
+            end
+            calibrateAnimFromTelegraph(model, hitAt)
+            enqueueThreat({
+                attacker = model,
+                attackId = atkId,
+                hitAt = hitAt,
+                actionType = actionType,
+                source = label,
+                priority = 3,
+                range = math.max(S.parry.range or 28, gtRange + 6),
+                aoe = true,
+                requireFacing = false,
+            })
+        end
+
+        -- Signature: TelegraphGlint(model, kind, duration, anchor)
+        wrap("TelegraphGlint", function(model, kind, duration)
+            local kStr = tostring(kind or (model and model:GetAttribute("TelegraphKind")) or "Parryable")
+            local act = classifyTelegraphKind(kStr)
+            scheduleFromEffect(model, act, duration, "Glint:" .. kStr)
+        end)
+
+        wrap("WhiteHighlight", function(model, duration)
+            local dur = (type(duration) == "number" and duration > 0.03) and (duration * 0.72) or 0.25
+            scheduleFromEffect(model, "Block", dur, "WhiteFlash")
+        end)
+
+        wrap("OrangeHighlight", function(model, duration)
             local act = S.parry.parryOrange and "Block" or "Dodge"
-            local dur = type(duration) == "number" and duration or 0.4
-            local waitSec = math.clamp(dur * 0.25 + (S.parry.reactionDelayMs or 35) / 1000, 0, 0.45)
-            scheduleDefense(waitSec, act, model, "OrangeFlash", S.parry.range + 6)
-        end
-    end)
+            local dur = (type(duration) == "number" and duration > 0.03) and (duration * 0.72) or 0.28
+            scheduleFromEffect(model, act, dur, "OrangeFlash")
+        end)
 
-    wrap("CrimsonHighlight", function(model, duration)
-        if isAttackerInRange(model, S.parry.range) then
-            local waitSec = math.max(0, (S.parry.reactionDelayMs or 35) / 1000)
-            scheduleDefense(waitSec, "Dodge", model, "CrimsonUnparry", S.parry.range + 6)
-        end
-    end)
+        wrap("CrimsonHighlight", function(model, duration)
+            local dur = (type(duration) == "number" and duration > 0.03) and (duration * 0.68) or 0.25
+            scheduleFromEffect(model, "Dodge", dur, "CrimsonUnparry")
+        end)
 
-    wrap("BlueHighlight", function(model, duration)
-        if isAttackerInRange(model, S.parry.range) then
-            local waitSec = math.max(0, (S.parry.reactionDelayMs or 35) / 1000)
-            scheduleDefense(waitSec, "Dodge", model, "BlueGrab", S.parry.range + 6)
-        end
-    end)
+        wrap("BlueHighlight", function(model, duration)
+            local dur = (type(duration) == "number" and duration > 0.03) and (duration * 0.65) or 0.22
+            scheduleFromEffect(model, "Dodge", dur, "BlueGrab")
+        end)
 
-    wrap("RedExclaim", function(model)
-        if isAttackerInRange(model, S.parry.range) then
-            scheduleDefense(0.03, "Dodge", model, "RedExclaim", S.parry.range + 6)
-        end
-    end)
+        wrap("RedExclaim", function(model, duration)
+            scheduleFromEffect(model, "Dodge", type(duration) == "number" and duration or 0.16, "RedExclaim")
+        end)
 
-    wrap("RedHighlight", function(model)
-        if isAttackerInRange(model, S.parry.range) then
-            scheduleDefense(0.03, "Dodge", model, "RedFlash", S.parry.range + 6)
-        end
-    end)
-end
-installCharacterEffectsHook()
+        wrap("RedHighlight", function(model, duration)
+            scheduleFromEffect(model, "Dodge", type(duration) == "number" and duration or 0.16, "RedFlash")
+        end)
 
--- Layer 2 & Layer 3: Entity Telegraph Attribute & Melee ServerState Watcher
-local watchedEntities = setmetatable({}, { __mode = "k" })
+        -- Telemetry hook: count real server-confirmed perfect parries on our character!
+        wrap("Parry", function(model)
+            if model == getChar() then
+                S.parry.perfectParryCount = (S.parry.perfectParryCount or 0) + 1
+            end
+        end)
+    end
+    installCharacterEffectsHook()
 
-local function watchEntityForParry(model)
-    if not model or model == getChar() or watchedEntities[model] then return end
-    if not model:IsA("Model") then return end
-    watchedEntities[model] = true
+    -- Layer 2 & Layer 3: Per-Entity Telegraph Watcher + Live Animator.AnimationPlayed + ServerState Fallback
+    local function hookEntityAnimator(model, animator)
+        if not animator or PE.watchedAnimators[animator] then return end
+        PE.watchedAnimators[animator] = true
 
-    -- Layer 2: GroundTelegraph attributes (TelegraphFlashAt / TelegraphKind)
-    addConn(model:GetAttributeChangedSignal("TelegraphFlashAt"):Connect(function()
+        addConn(animator.AnimationPlayed:Connect(function(track)
+            if not S.live or S.unloading or E.FourBluesLoadEpoch ~= loadEpoch then return end
+            if model == getChar() then return end
+            local animObj = track and track.Animation
+            local idStr = extractAnimId(animObj and animObj.AnimationId)
+            if not idStr then return end
+
+            local now = os.clock()
+            local entry = PE.animDb[idStr]
+            PE.activeAnims[model] = {
+                id = idStr,
+                track = track,
+                startedAt = now,
+                entry = entry,
+            }
+
+            if not (S.parry.autoParry and S.parry.animParry) then return end
+            if not entry then return end
+            if not isAttackerAliveAndActive(model) then return end
+
+            local hrp = getHRP()
+            local aPos = getModelPosition(model)
+            local checkR = math.max(entry.range or 18, S.parry.range or 28) + 12
+            if not hrp or not aPos or (aPos - hrp.Position).Magnitude > checkR then return end
+
+            local frac = PE.learned[idStr] or entry.hitFrac or 0.40
+            local tLen, tSpd = 0, 1
+            pcall(function()
+                tLen = track.Length
+                tSpd = math.abs(track.Speed)
+            end)
+            local estSec = (tLen > 0.08 and tSpd > 0.05)
+                and ((tLen * frac) / tSpd)
+                or (entry.fallbackSec or ((S.parry.m1WindupMs or 115) / 1000))
+
+            PE.lastAnimSeen = entry.name or idStr
+            enqueueThreat({
+                attacker = model,
+                animId = idStr,
+                track = track,
+                hitFrac = frac,
+                animStartedAt = now,
+                fallbackSec = estSec,
+                hitAt = now + estSec,
+                actionType = entry.action or "Block",
+                source = "Anim:" .. tostring(entry.name or idStr),
+                priority = 2,
+                range = entry.range or (S.parry.meleeRange or 16),
+                aoe = entry.aoe == true,
+                requireFacing = not entry.aoe,
+                multiHits = entry.multiHits or 1,
+                multiInterval = entry.multiInterval or 0,
+            })
+        end))
+    end
+
+    local function handleEntityTelegraph(model)
         if not S.live or S.unloading or not S.parry.autoParry or not S.parry.parryTelegraph then return end
+        local activeUntil = model:GetAttribute("TelegraphActiveUntil")
         local flashAt = model:GetAttribute("TelegraphFlashAt")
-        if type(flashAt) ~= "number" then return end
+        local targetTs = (type(activeUntil) == "number" and activeUntil > 0) and activeUntil
+            or ((type(flashAt) == "number" and flashAt > 0) and flashAt or nil)
+        if not targetTs then return end
+
+        local hitAt = serverToClock(targetTs)
+        if not hitAt then return end
+        local rem = hitAt - os.clock()
+        if rem < -0.05 or rem > 2.8 then return end
+
+        local atkId = model:GetAttribute("TelegraphAttackId")
         local gtRange = tonumber(model:GetAttribute("GroundTelegraphRange")) or 0
-        local checkRange = math.max(S.parry.range or 28, gtRange + 10)
-        if not isAttackerInRange(model, checkRange) then return end
+        local checkRange = math.max(S.parry.range or 28, gtRange + 12)
+        local hrp = getHRP()
+        local aPos = getModelPosition(model)
+        if not hrp or not aPos or (aPos - hrp.Position).Magnitude > checkRange then return end
 
         local kind = tostring(model:GetAttribute("TelegraphKind") or "Parryable")
-        local act = "Block"
-        if kind == "Unparryable" or kind == "Grab" then
-            act = "Dodge"
-        elseif (kind == "Guardbreak" or kind == "Unblockable") and not S.parry.parryOrange then
-            act = "Dodge"
-        end
-        local waitSec = math.clamp((flashAt - Workspace:GetServerTimeNow()) - ((S.parry.leadMs or 65) / 1000), 0, 1.5)
-        scheduleDefense(waitSec, act, model, "Telegraph:" .. kind, checkRange + 6)
-    end))
+        local act = classifyTelegraphKind(kind)
+        local holdUntil = serverToClock(model:GetAttribute("TelegraphHoldUntil"))
+        local holdSec = (holdUntil and holdUntil > hitAt)
+            and math.clamp(holdUntil - hitAt + 0.08, 0.12, 0.42)
+            or nil
 
-    -- Layer 3: Regular M1 / Critical / Skill melee swing detector
-    addConn(model:GetAttributeChangedSignal("ServerState"):Connect(function()
-        if not S.live or S.unloading or not S.parry.autoParry or not S.parry.parryMelee then return end
-        local state = model:GetAttribute("ServerState")
-        if state ~= "Attacking" and state ~= "CriticalAttacking" and state ~= "Skill" then return end
-        if not isEntityAlive(model) then return end
-        local mRange = S.parry.meleeRange or 16
-        if not isAttackerInRange(model, mRange) then return end
-        if not isAttackerFacingMe(model, 9.5) then return end
-
-        local windupMs = (state == "CriticalAttacking") and (S.parry.critWindupMs or 230)
-            or (state == "Skill" and (S.parry.critWindupMs or 230) * 0.85 or (S.parry.m1WindupMs or 115))
-        scheduleDefense(math.max(0, windupMs / 1000), "Block", model, "Melee:" .. state, mRange + 5)
-    end))
-end
-
-local entFolderForParry = Workspace:FindFirstChild("Entities")
-if entFolderForParry then
-    for _, child in ipairs(entFolderForParry:GetChildren()) do
-        watchEntityForParry(child)
+        calibrateAnimFromTelegraph(model, hitAt)
+        enqueueThreat({
+            attacker = model,
+            attackId = atkId,
+            hitAt = hitAt,
+            actionType = act,
+            source = "Telegraph:" .. kind,
+            priority = 3,
+            range = math.max(S.parry.range or 28, gtRange + 6),
+            aoe = true,
+            requireFacing = false,
+            holdSec = holdSec,
+        })
     end
-    addConn(entFolderForParry.ChildAdded:Connect(function(child)
-        if S.live and not S.unloading then
+
+    local function watchEntityForParry(model)
+        if not model or model == getChar() or PE.watchedEntities[model] then return end
+        if not model:IsA("Model") then return end
+        PE.watchedEntities[model] = true
+
+        -- Attach Animator watcher now + if Animator spawns later
+        local hum = model:FindFirstChildOfClass("Humanoid")
+        local anim = hum and hum:FindFirstChildOfClass("Animator")
+        if anim then
+            hookEntityAnimator(model, anim)
+        end
+        addConn(model.DescendantAdded:Connect(function(desc)
+            if S.live and not S.unloading and desc:IsA("Animator") then
+                hookEntityAnimator(model, desc)
+            end
+        end))
+
+        -- Layer 2: Exact TelegraphActiveUntil + TelegraphFlashAt
+        addConn(model:GetAttributeChangedSignal("TelegraphActiveUntil"):Connect(function()
+            handleEntityTelegraph(model)
+        end))
+        addConn(model:GetAttributeChangedSignal("TelegraphFlashAt"):Connect(function()
+            handleEntityTelegraph(model)
+        end))
+
+        -- Layer 3 Fallback: Generic ServerState swing (only triggers if no AnimID or Telegraph already scheduled for this swing)
+        addConn(model:GetAttributeChangedSignal("ServerState"):Connect(function()
+            if not S.live or S.unloading or not S.parry.autoParry or not S.parry.parryMelee then return end
+            local state = model:GetAttribute("ServerState")
+            if state ~= "Attacking" and state ~= "CriticalAttacking" and state ~= "Skill" then return end
+            if not isAttackerAliveAndActive(model) then return end
+
+            local mRange = (state == "Skill") and (S.parry.range or 28) or (S.parry.meleeRange or 16)
+            local hrp = getHRP()
+            local aPos = getModelPosition(model)
+            if not hrp or not aPos or (aPos - hrp.Position).Magnitude > (mRange + 6) then return end
+
+            local windupMs = (state == "CriticalAttacking") and (S.parry.critWindupMs or 230)
+                or (state == "Skill" and (S.parry.critWindupMs or 230) * 1.15 or (S.parry.m1WindupMs or 115))
+            local now = os.clock()
+            enqueueThreat({
+                attacker = model,
+                hitAt = now + math.max(0.05, windupMs / 1000),
+                actionType = "Block",
+                source = "Fallback:" .. state,
+                priority = 1,
+                range = mRange,
+                aoe = (state == "Skill"),
+                requireFacing = (state ~= "Skill"),
+            })
+        end))
+    end
+
+    local entFolderForParry = Workspace:FindFirstChild("Entities")
+    if entFolderForParry then
+        for _, child in ipairs(entFolderForParry:GetChildren()) do
             watchEntityForParry(child)
         end
-    end))
-end
-
--- Layer 4: ParryTrainer Remote Listener (Exact ImpactAt / PressFrom window)
-local parryTrainerRemote = Remotes:FindFirstChild("ParryTrainer")
-if parryTrainerRemote and parryTrainerRemote:IsA("RemoteEvent") then
-    addConn(parryTrainerRemote.OnClientEvent:Connect(function(kind, payload)
-        if not S.live or S.unloading or not S.parry.autoParry then return end
-        if kind == "Threat" and type(payload) == "table" then
-            local now = Workspace:GetServerTimeNow()
-            local targetTime = payload.PressFrom or (payload.ImpactAt and (payload.ImpactAt - ((S.parry.leadMs or 65) / 1000)))
-            local waitSec = targetTime and math.clamp(targetTime - now, 0, 1.5) or 0.03
-            local act = (payload.Parryable == false) and "Dodge" or "Block"
-            scheduleDefense(waitSec, act, nil, "ParryTrainer", nil)
-        end
-    end))
-end
-
--- Layer 5: Direct MainClient.QTE Hook (Parry/Counter/Shatter/Discharge rings & QTE sequences)
-local function hookQTEModule(char)
-    if not char or not S.live or S.unloading then return end
-    local mc = char:WaitForChild("MainClient", 10)
-    local qteMod = mc and mc:WaitForChild("QTE", 10)
-    if not qteMod then return end
-
-    local ok, QTE = pcall(require, qteMod)
-    if not ok or type(QTE) ~= "table" then return end
-    if S.hookedQTE[QTE] then return end
-
-    local origIndicator = QTE.indicator
-    local origNew = QTE.new
-    S.hookedQTE[QTE] = { indicator = origIndicator, new = origNew }
-
-    QTE.indicator = function(duration, serverTime, label, action, ...)
-        local obj = origIndicator(duration, serverTime, label, action, ...)
-        if S.live and not S.unloading and S.parry.autoParry then
-            local act = (type(action) == "string" and (action == "Dash" or action == "Dodge")) and "Dodge" or "Block"
-            local lifetime = (type(duration) == "number" and type(serverTime) == "number")
-                and (duration - (Workspace:GetServerTimeNow() - serverTime))
-                or 0.25
-            local delaySec = math.clamp(math.min(lifetime * 0.2, (S.parry.reactionDelayMs or 35) / 1000), 0, 0.25)
-            scheduleDefense(delaySec, act, nil, "QTE:" .. tostring(label or "Parry"), nil)
-        end
-        return obj
+        addConn(entFolderForParry.ChildAdded:Connect(function(child)
+            if S.live and not S.unloading then
+                watchEntityForParry(child)
+            end
+        end))
     end
 
-    QTE.new = function(name, duration, serverTime, seqStr, ...)
-        local obj = origNew(name, duration, serverTime, seqStr, ...)
-        if obj and S.live and not S.unloading and S.parry.autoQTE then
-            task.spawn(function()
-                task.wait(0.06)
-                if not S.live or S.unloading or not S.parry.autoQTE or obj.Destroyed then return end
-                if type(obj.Sequence) == "table" and type(obj.PressSequence) == "function" then
-                    for _, k in ipairs(obj.Sequence) do
-                        if obj.Destroyed or not S.parry.autoQTE then break end
-                        pcall(obj.PressSequence, obj, k)
-                        task.wait(0.07)
+    -- Layer 4: ParryTrainer Remote Listener (Exact ImpactAt / PressFrom window)
+    local parryTrainerRemote = Remotes:FindFirstChild("ParryTrainer")
+    if parryTrainerRemote and parryTrainerRemote:IsA("RemoteEvent") then
+        addConn(parryTrainerRemote.OnClientEvent:Connect(function(kind, payload)
+            if not S.live or S.unloading or not S.parry.autoParry then return end
+            if kind == "Threat" and type(payload) == "table" then
+                local hitAt = serverToClock(payload.ImpactAt)
+                    or (payload.PressFrom and (serverToClock(payload.PressFrom) + ((S.parry.leadMs or 65) / 1000)))
+                    or (os.clock() + 0.10)
+                local act = (payload.Parryable == false) and "Dodge" or "Block"
+                enqueueThreat({
+                    attacker = nil,
+                    hitAt = hitAt,
+                    actionType = act,
+                    source = "ParryTrainer",
+                    priority = 4,
+                    aoe = true,
+                    requireFacing = false,
+                })
+            end
+        end))
+    end
+
+    -- Layer 5: Direct MainClient.QTE Hook (Parry/Counter/Shatter/Discharge rings & QTE sequences)
+    local function hookQTEModule(char)
+        if not char or not S.live or S.unloading then return end
+        local mc = char:WaitForChild("MainClient", 10)
+        local qteMod = mc and mc:WaitForChild("QTE", 10)
+        if not qteMod then return end
+
+        local ok, QTE = pcall(require, qteMod)
+        if not ok or type(QTE) ~= "table" then return end
+        if S.hookedQTE[QTE] then return end
+
+        local origIndicator = QTE.indicator
+        local origNew = QTE.new
+        S.hookedQTE[QTE] = { indicator = origIndicator, new = origNew }
+
+        QTE.indicator = function(duration, serverTime, label, action, ...)
+            local obj = origIndicator(duration, serverTime, label, action, ...)
+            if S.live and not S.unloading and S.parry.autoParry then
+                local act = (type(action) == "string" and (action == "Dash" or action == "Dodge")) and "Dodge" or "Block"
+                local lifetime = (type(duration) == "number" and type(serverTime) == "number")
+                    and (duration - (Workspace:GetServerTimeNow() - serverTime))
+                    or 0.25
+                local delaySec = math.clamp(math.min(lifetime * 0.2, (S.parry.reactionDelayMs or 35) / 1000), 0, 0.25)
+                enqueueThreat({
+                    attacker = nil,
+                    hitAt = os.clock() + delaySec + ((S.parry.leadMs or 65) / 1000),
+                    actionType = act,
+                    source = "QTE:" .. tostring(label or "Parry"),
+                    priority = 4,
+                    aoe = true,
+                    requireFacing = false,
+                })
+            end
+            return obj
+        end
+
+        QTE.new = function(name, duration, serverTime, seqStr, ...)
+            local obj = origNew(name, duration, serverTime, seqStr, ...)
+            if obj and S.live and not S.unloading and S.parry.autoQTE then
+                task.spawn(function()
+                    task.wait(0.06)
+                    if not S.live or S.unloading or not S.parry.autoQTE or obj.Destroyed then return end
+                    if type(obj.Sequence) == "table" and type(obj.PressSequence) == "function" then
+                        for _, k in ipairs(obj.Sequence) do
+                            if obj.Destroyed or not S.parry.autoQTE then break end
+                            pcall(obj.PressSequence, obj, k)
+                            task.wait(0.07)
+                        end
+                        S.parry.qteCount = S.parry.qteCount + 1
+                    elseif type(obj.Fire) == "function" then
+                        pcall(obj.Fire, obj)
+                        S.parry.qteCount = S.parry.qteCount + 1
                     end
-                    S.parry.qteCount = S.parry.qteCount + 1
-                elseif type(obj.Fire) == "function" then
-                    pcall(obj.Fire, obj)
-                    S.parry.qteCount = S.parry.qteCount + 1
-                end
-            end)
+                end)
+            end
+            return obj
         end
-        return obj
     end
-end
 
-if LocalPlayer.Character then
-    task.spawn(hookQTEModule, LocalPlayer.Character)
-end
-addConn(LocalPlayer.CharacterAdded:Connect(function(char)
-    if S.live and not S.unloading then
-        task.spawn(hookQTEModule, char)
+    if LocalPlayer.Character then
+        task.spawn(hookQTEModule, LocalPlayer.Character)
     end
-end))
+    addConn(LocalPlayer.CharacterAdded:Connect(function(char)
+        if S.live and not S.unloading then
+            task.spawn(hookQTEModule, char)
+        end
+    end))
+    end
+    _initParryEngine()
+end
 
 -- ============================================================================
 -- AUTO HAKI & AUTO STATS
@@ -12532,26 +13391,46 @@ local function buildUI()
     -- ========================================================================
     -- 4. PARRY & DEFENSE
     -- ========================================================================
-    local parryLeft = parryTab:AddGroupbox({ Side = "Left", Name = "Auto Parry & QTE", IconName = "shield" })
+    local parryLeft = parryTab:AddGroupbox({ Side = "Left", Name = "Auto Parry & Dodge", IconName = "shield" })
+    S._factionUI.parryStatus = parryLeft:AddLabel("Parry: Idle | P:0 (Perf:0) D:0 | AnimDB:0", true)
     parryLeft:AddToggle("FBAutoParry", {
         Text = "Auto Parry",
         Default = false,
         Callback = function(v) S.parry.autoParry = v end,
     })
-    parryLeft:AddToggle("FBParryMelee", {
-        Text = "Parry Melee Swings",
+    parryLeft:AddToggle("FBParryAnim", {
+        Text = "AnimID Dynamic Timing",
         Default = true,
-        Callback = function(v) S.parry.parryMelee = v end,
+        Tooltip = "Reads every enemy AnimationTrack ID, Length & Speed live (includes Morgan/boss skills & all weapon M1s) and self-calibrates against telegraphs.",
+        Callback = function(v) S.parry.animParry = v end,
+    })
+    parryLeft:AddToggle("FBParryHitbox", {
+        Text = "Exact Hitbox Check",
+        Default = true,
+        Tooltip = "Evaluates Circle/Box/Cone GroundTelegraph geometry + melee facing before parrying or dodging.",
+        Callback = function(v) S.parry.hitboxCheck = v end,
     })
     parryLeft:AddToggle("FBParryTele", {
-        Text = "Parry Telegraphs",
+        Text = "Parry Telegraphs & Glints",
         Default = true,
         Callback = function(v) S.parry.parryTelegraph = v end,
     })
-    parryLeft:AddToggle("FBDodgeUnparry", {
-        Text = "Dodge Unparryables",
+    parryLeft:AddToggle("FBParryMelee", {
+        Text = "Fallback Melee Watcher",
         Default = true,
+        Callback = function(v) S.parry.parryMelee = v end,
+    })
+    parryLeft:AddToggle("FBDodgeUnparry", {
+        Text = "Auto Dodge Unparryables",
+        Default = true,
+        Tooltip = "Uses Spot Dodge if unlocked, otherwise directional Dash + Smart Hitbox Evade.",
         Callback = function(v) S.parry.autoDodgeUnparryable = v end,
+    })
+    parryLeft:AddToggle("FBParrySmartEvade", {
+        Text = "Smart Hitbox Evade",
+        Default = true,
+        Tooltip = "Steps cleanly outside Circle/Box/Cone Unparryable/Grab hitboxes with wall & floor checks.",
+        Callback = function(v) S.parry.smartEvade = v end,
     })
     parryLeft:AddToggle("FBParryFace", {
         Text = "Auto Face Attacker",
@@ -12564,7 +13443,19 @@ local function buildUI()
         Callback = function(v) S.parry.autoQTE = v end,
     })
 
-    local parryRight = parryTab:AddGroupbox({ Side = "Right", Name = "Timing Tuning", IconName = "gauge" })
+    local parryRight = parryTab:AddGroupbox({ Side = "Right", Name = "Timing & Compensation", IconName = "gauge" })
+    parryRight:AddToggle("FBParryPingComp", {
+        Text = "Dynamic Ping Compensation",
+        Default = true,
+        Tooltip = "Automatically adds half RTT latency to parry lead window.",
+        Callback = function(v) S.parry.pingComp = v end,
+    })
+    parryRight:AddToggle("FBParryOrange", {
+        Text = "Parry Guardbreak (Orange)",
+        Default = true,
+        Tooltip = "ON = parry orange Guardbreak/Unblockable telegraphs; OFF = dodge/evade them instead.",
+        Callback = function(v) S.parry.parryOrange = v end,
+    })
     parryRight:AddSlider("FBParryRange", {
         Text = "Parry Range",
         Default = 28,
@@ -12585,8 +13476,18 @@ local function buildUI()
         Suffix = " ms",
         Callback = function(v) S.parry.leadMs = v end,
     })
+    parryRight:AddSlider("FBParryHold", {
+        Text = "Block Hold",
+        Default = 130,
+        Min = 80,
+        Max = 300,
+        Rounding = 0,
+        Compact = true,
+        Suffix = " ms",
+        Callback = function(v) S.parry.holdMs = v end,
+    })
     parryRight:AddSlider("FBM1Windup", {
-        Text = "M1 Windup",
+        Text = "Fallback M1 Windup",
         Default = 115,
         Min = 40,
         Max = 250,
@@ -13194,6 +14095,18 @@ local function buildUI()
             if S._factionUI.commStatus then S._factionUI.commStatus:SetText(string.format("Commissions: %s | Claimed: %d", tostring(S.faction.repeatableStatus), tonumber(S.faction.repeatableClaimed) or 0)) end
             if S._factionUI.instaKillStatus and S._instaKill then
                 S._factionUI.instaKillStatus:SetText(string.format("InstaKill: %s | Owned: %d/%d | Kills: %d", tostring(S._instaKill.status), S._instaKill.ownedNearby or 0, S._instaKill.totalNearby or 0, S._instaKill.kills or 0))
+            end
+            if S._factionUI.parryStatus and S._parryEngine then
+                S._factionUI.parryStatus:SetText(string.format(
+                    "Last: %s | P:%d (Perf:%d) D:%d | DB:%d (Cal:%d) | %dms",
+                    tostring(S.parry.lastSource or "Idle"),
+                    S.parry.parryCount or 0,
+                    S.parry.perfectParryCount or 0,
+                    S.parry.dodgeCount or 0,
+                    S._parryEngine.animCount or 0,
+                    S._parryEngine.learnedCount or 0,
+                    S._parryEngine.lastPingMs or 0
+                ))
             end
             lblAutoLive:SetText("[" .. ft.mode .. "] Status: " .. statusLine)
             lblIslandBoss:SetText(string.format("Island Boss: %s | Kills: %d | Chests: %d", tostring(S.islandBoss.status), S.islandBoss.killed, S.islandBoss.chestsLooted))
