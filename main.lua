@@ -1,0 +1,12716 @@
+-- Beverly Hub | THE FOUR BLUES v2.2.0
+-- Built with BeverlyLIB + SaveManager (aligned with Growblox architecture)
+-- Dual Faction Mode: Pirate & Marine (Auto-Detect + Manual Override)
+
+local E = getgenv()
+local executorIdentity = type(getthreadidentity) == "function" and getthreadidentity() or 8
+local function restoreExecutorContext()
+    if type(setthreadidentity) == "function" then
+        pcall(setthreadidentity, executorIdentity)
+    end
+end
+
+assert(
+    game.GameId == 5914507672 or game.PlaceId == 18602137041 or game.PlaceId == 17288077662,
+    "THE FOUR BLUES client required"
+)
+
+-- Retire any previous running instance cleanly
+E.FourBluesLoadEpoch = (E.FourBluesLoadEpoch or 0) + 1
+local loadEpoch = E.FourBluesLoadEpoch
+
+if type(E.FourBluesHub) == "table" and type(E.FourBluesHub.Unload) == "function" then
+    pcall(E.FourBluesHub.Unload)
+    restoreExecutorContext()
+end
+
+-- Services
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local CollectionService = game:GetService("CollectionService")
+local TeleportService = game:GetService("TeleportService")
+local VirtualUser = game:GetService("VirtualUser")
+local Lighting = game:GetService("Lighting")
+local Workspace = game:GetService("Workspace")
+
+local LocalPlayer = Players.LocalPlayer
+
+-- Remote dependency loader
+local function remoteChunk(url, label)
+    E.FourBluesDependencyCache = E.FourBluesDependencyCache or {}
+    local cache = E.FourBluesDependencyCache
+    local last
+    for attempt = 1, 3 do
+        local ok, body = pcall(function()
+            return game:HttpGet(url)
+        end)
+        if ok and type(body) == "string" and #body > 0 then
+            local fn, err = loadstring(body)
+            if fn then
+                cache[label] = body
+                return fn
+            end
+            last = err
+        else
+            last = body
+        end
+        if attempt < 3 then
+            task.wait(0.5 * attempt)
+        end
+    end
+    if cache[label] then
+        local fn = loadstring(cache[label])
+        if fn then
+            return fn
+        end
+    end
+    error("Dependency " .. tostring(label) .. " unavailable: " .. tostring(last))
+end
+
+local libraryLoader = remoteChunk("https://raw.githubusercontent.com/bevankeren/BeverlyLIB/main/Library.lua", "BeverlyLIB_Library")
+local managerLoader
+pcall(function()
+    managerLoader = remoteChunk("https://raw.githubusercontent.com/bevankeren/BeverlyLIB/main/addons/SaveManager.lua", "BeverlyLIB_SaveManager")
+end)
+
+-- Safe Game Module References
+local ClientData
+pcall(function()
+    ClientData = require(ReplicatedStorage:WaitForChild("Modules"):WaitForChild("Client"):WaitForChild("ClientData"))
+end)
+
+local Remotes = ReplicatedStorage:WaitForChild("Remotes")
+
+local function getServerData()
+    return (ClientData and ClientData.ServerData) or {}
+end
+
+local function getChar()
+    return LocalPlayer.Character
+end
+
+local function getHRP(char)
+    char = char or getChar()
+    return char and char:FindFirstChild("HumanoidRootPart")
+end
+
+local function getHum(char)
+    char = char or getChar()
+    return char and char:FindFirstChildOfClass("Humanoid")
+end
+
+local function getModelPosition(inst)
+    if not inst or not inst.Parent then return nil end
+    if inst:IsA("BasePart") then return inst.Position end
+    local hrp = inst:FindFirstChild("HumanoidRootPart")
+    if hrp and hrp:IsA("BasePart") then return hrp.Position end
+    local head = inst:FindFirstChild("Head")
+    if head and head:IsA("BasePart") then return head.Position end
+    if inst:IsA("Model") then
+        local ok, piv = pcall(function() return inst:GetPivot().Position end)
+        if ok and typeof(piv) == "Vector3" then return piv end
+    end
+    local part = inst:FindFirstChildWhichIsA("BasePart", true)
+    return part and part.Position or nil
+end
+
+local function getCharRemote(name)
+    local char = getChar()
+    local handler = char and char:FindFirstChild("CharacterHandler")
+    local remFolder = handler and handler:FindFirstChild("Remotes")
+    return remFolder and remFolder:FindFirstChild(name)
+end
+
+local function fireCharRemote(name, ...)
+    local r = getCharRemote(name)
+    if r and r:IsA("RemoteEvent") then
+        r:FireServer(...)
+        return true
+    end
+    return false
+end
+
+local function getMainClientModule(name)
+    local char = getChar()
+    local mc = char and char:FindFirstChild("MainClient")
+    local mod = mc and mc:FindFirstChild(name)
+    if mod and mod:IsA("ModuleScript") then
+        local ok, res = pcall(require, mod)
+        if ok and type(res) == "table" then
+            return res
+        end
+    end
+    return nil
+end
+
+-- State
+local S = {
+    version = "2.2.0",
+    live = true,
+    unloading = false,
+    connections = {},
+    tasks = {},
+    espDrawings = {},
+    espFallbackGuis = {},
+    hookedQTE = {},
+    hookedCE = nil,
+    hookedDialogue = nil,
+    origNamecall = nil,
+    uiPrefs = {
+        theme = "Graphite Silver",
+    },
+    faction = {
+        mode = "Auto (Detect)", -- "Auto (Detect)" | "Marine" | "Pirate"
+        skipFriendlyMarineMobs = true,
+        prioritizePirateMobs = true,
+        marineMisconductGuard = true,
+        marineTakedownJail = true,
+        autoArrestDownedPirates = false,
+        autoRepeatable = false,
+        repeatableStatus = "Idle",
+        repeatableClaimed = 0,
+        prioritizeMarineMobs = false,
+        resolved = "Pirate",
+        actual = "Unknown",
+        status = "Auto",
+    },
+    farm = {
+        enabled = false,
+        autoBoss = false,
+        bossServerHop = false,
+        mode = "Nearest Mob",
+        specificMob = "",
+        specificBoss = "Any Nearest Boss",
+        positionMode = "Above",
+        distance = 8,
+        maxRange = 50,
+        autoEquipWeapon = false,
+        autoM1 = true,
+        autoCritical = false,
+        autoSkills = false,
+        autoExecute = false,
+        healInSky = false,
+        healThreshold = 35,
+        healingNow = false,
+        skillInterval = 1.4,
+        ignoreOthersPrivate = true,
+        prioritizeOwnPrivate = true,
+    },
+    mission = {
+        enabled = false,
+        mode = "PvE",
+        status = "Idle",
+        activeName = "-",
+        completed = 0,
+        enemies = {},
+        objects = {},
+        zones = {},
+        escort = nil,
+    },
+    outpost = {
+        enabled = false,
+        target = "Auto (Best Purse)",
+        hangDepth = 9,
+        status = "Idle",
+        captured = 0,
+        lastPurse = "",
+    },
+    islandBoss = {
+        enabled = false,
+        target = "All Island Bosses",
+        underDepth = 8.5,
+        useSkills = true,
+        autoEquipWeapon = true,
+        autoActivateSigil = true,
+        lootChest = true,
+        postKillWait = 5,
+        serverHopIfAllDead = false,
+        cycleDelay = 5,
+        status = "Idle",
+        killed = 0,
+        chestsLooted = 0,
+    },
+    ship = {
+        enabled = false,
+        boatId = "Auto (Best Owned)",
+        orderTier = "Highest Open",
+        boardingChoice = "Renown",
+        underDepth = 8.2,
+        loopDelay = 10,
+        useBoost = true,
+        useSkills = true,
+        autoEquipWeapon = true,
+        lootSeaChest = true,
+        status = "Idle",
+        phase = "Idle",
+        cycles = 0,
+        chestsLooted = 0,
+        activeOrder = (E.FourBluesHub and E.FourBluesHub.State and E.FourBluesHub.State.ship and E.FourBluesHub.State.ship.activeOrder) or nil,
+        lastBoard = (E.FourBluesHub and E.FourBluesHub.State and E.FourBluesHub.State.ship and E.FourBluesHub.State.ship.lastBoard) or nil,
+        lastBoardAt = 0,
+    },
+    fish = {
+        enabled = false,
+        autoEquipRod = true,
+        autoFaceWater = true,
+        autoBuyBait = true,
+        baitType = "Any (Auto)",
+        buyBaitType = "Worm Bait",
+        buyBatch = 10,
+        minTier = 1,
+        catchDelay = 3.15,
+        perfectCatch = true,
+        status = "Idle",
+        caught = 0,
+        skipped = 0,
+        lastTier = "-",
+    },
+    parry = {
+        autoParry = false,
+        parryEffects = true,
+        parryTelegraph = true,
+        parryMelee = true,
+        autoDodgeUnparryable = true,
+        parryOrange = true,
+        autoFace = true,
+        range = 28,
+        meleeRange = 16,
+        reactionDelayMs = 35,
+        m1WindupMs = 115,
+        critWindupMs = 230,
+        leadMs = 65,
+        holdMs = 130,
+        autoQTE = false,
+        parryCount = 0,
+        dodgeCount = 0,
+        qteCount = 0,
+        parryingUntil = 0,
+        lastSource = "None",
+    },
+    story = {
+        enabled = false,
+        arc = "Auto (Active / Next Story)",
+        autoDialogue = false,
+        autoMinigames = true,
+        autoSkipCutscene = true,
+        autoCombat = true,
+        useUnderFarm = true,
+        underDepth = 8.2,
+        autoSkills = true,
+        autoCritical = false,
+        autoEquipWeapon = true,
+        autoMission = true,
+        antiStuckSkip = true,
+        status = "Idle",
+        currentQuest = "-",
+        currentTask = "-",
+        stuckSeconds = 0,
+        completedCount = 0,
+        skipCount = 0,
+    },
+    haki = {
+        autoBuso = false,
+        autoKen = false,
+        autoConqueror = false,
+        autoEmission = false,
+        autoObsTrial = false,
+        trialHud = false,
+        obsLeadMs = 130,
+        obsDodged = 0,
+        obsParried = 0,
+        autoStats = false,
+        statTarget = "Strength",
+        statInterval = 1.0,
+        lastBusoAt = 0,
+        lastKenAt = 0,
+        lastConqAt = 0,
+    },
+    quest = {
+        autoQuest = false,
+        autoClaim = true,
+        autoReach = true,
+        autoInteract = false,
+        reachTargets = {},
+    },
+    world = {
+        autoHopLoot = false,
+        includeChests = true,
+        includeFruits = true,
+        includeFinds = false,
+        instaLootOpened = false,
+        chestMinRarity = "All",
+        autoHopServerEmpty = false,
+        dealerAlert = false,
+        dealerAutoBuy = false,
+        dealerWantedFruit = "Any Mythic/Legendary",
+        dealerStatus = "Scanning...",
+        underDepth = 3.2,
+        islandStreamWait = 1.8,
+        boatBoost = false,
+        chestsLooted = 0,
+        fruitsCollected = 0,
+        hopStatus = "Idle",
+    },
+    fruitNotifier = {
+        enabled = true,
+        soundAlert = true,
+        hudBanner = true,
+        autoCollect = false,
+        webhookAlert = true,
+        detectedCount = 0,
+        status = "Watching...",
+        lastFruit = nil,
+        activeFruits = {},
+    },
+    movement = {
+        hybridTP = true,
+        tpThreshold = 60,
+        useTween = true,
+        tweenSpeed = 180,
+        walkSpeedEnabled = false,
+        walkSpeed = 32,
+        jumpHeightEnabled = false,
+        jumpHeight = 14,
+        flyEnabled = false,
+        flySpeed = 200,
+        noclip = false,
+        clickTP = false,
+        infGeppo = false,
+        noDashCooldown = false,
+        noFallDamage = false,
+        noSlow = false,
+        oxygenGuard = false,
+        antiBurn = false,
+        instantPrompts = false,
+        noScreenShake = false,
+        autoEat = false,
+        tpBackOnDeath = false,
+        infZoom = false,
+    },
+    esp = {
+        mobs = false,
+        players = true,
+        advancedPlayers = true,
+        playerChams = true,
+        fruits = false,
+        chests = false,
+        chestItems = true,
+        npcs = false,
+        boxes = true,
+        tracers = false,
+        fullBright = false,
+        customFov = false,
+        fovValue = 70,
+        nameSpoof = false,
+        playerRadar = true,
+        radarLiveOnly = false,
+        radarMaxRows = 7,
+        radarMaxRange = 15000,
+        maxDistance = 15000,
+    },
+    safety = {
+        antiAFK = true,
+        staffDetect = true,
+        staffAction = "Notify + Stop",
+        nearbyRetreat = false,
+        alertedStaff = {},
+        nearbyRange = 90,
+        playerGuard = true,
+        playerGuardDist = 300,
+        playerNearActive = false,
+        playerGuardPaused = false,
+        playerNearName = nil,
+        playerNearDist = nil,
+        webhookUrl = "",
+        webhookFruits = true,
+        webhookChests = true,
+        webhookStaff = true,
+        webhookDealer = true,
+    },
+}
+
+local API = { State = S }
+E.FourBluesHub = API
+
+local function addConn(conn)
+    if conn then
+        table.insert(S.connections, conn)
+    end
+    return conn
+end
+
+local function spawnLoop(name, fn)
+    local co = task.spawn(function()
+        while S.live and not S.unloading and E.FourBluesLoadEpoch == loadEpoch do
+            local ok, err = pcall(fn)
+            if not ok then
+                warn("[BeverlyHub FourBlues][" .. name .. "] " .. tostring(err))
+                task.wait(1)
+            end
+        end
+    end)
+    table.insert(S.tasks, co)
+    return co
+end
+
+-- Themes
+local DEFAULT_UI_THEME = "Graphite Silver"
+local UI_THEME_ORDER = {
+    "Graphite Silver",
+    "Moss + Lime",
+    "Legacy Mono",
+    "Obsidian Rose",
+    "Nordic Slate",
+    "Catppuccin Mocha",
+    "Midnight Espresso",
+    "Deep Ocean",
+    "Strawberry Milk",
+}
+
+local UI_THEMES = {
+    ["Graphite Silver"] = { light = false, palette = {
+        BackgroundColor = Color3.fromRGB(19, 19, 21),
+        MainColor = Color3.fromRGB(31, 31, 34),
+        SurfaceColor = Color3.fromRGB(23, 23, 25),
+        AccentColor = Color3.fromRGB(186, 187, 192),
+        DarkAccentColor = Color3.fromRGB(136, 137, 141),
+        OutlineColor = Color3.fromRGB(54, 54, 58),
+        InlineColor = Color3.fromRGB(42, 42, 45),
+        HoverColor = Color3.fromRGB(43, 43, 47),
+        FontColor = Color3.fromRGB(224, 224, 226),
+        MutedFontColor = Color3.fromRGB(132, 132, 136),
+        ToggleOffColor = Color3.fromRGB(31, 31, 34),
+        RedColor = Color3.fromRGB(228, 86, 98),
+        DestructiveColor = Color3.fromRGB(186, 54, 68),
+    }},
+    ["Moss + Lime"] = { light = false, palette = {
+        BackgroundColor = Color3.fromRGB(13, 21, 17),
+        MainColor = Color3.fromRGB(21, 34, 27),
+        SurfaceColor = Color3.fromRGB(16, 25, 20),
+        AccentColor = Color3.fromRGB(211, 246, 107),
+        DarkAccentColor = Color3.fromRGB(151, 178, 80),
+        OutlineColor = Color3.fromRGB(53, 74, 60),
+        InlineColor = Color3.fromRGB(39, 55, 45),
+        HoverColor = Color3.fromRGB(34, 48, 39),
+        FontColor = Color3.fromRGB(238, 244, 233),
+        MutedFontColor = Color3.fromRGB(137, 144, 136),
+        ToggleOffColor = Color3.fromRGB(21, 34, 27),
+        RedColor = Color3.fromRGB(232, 92, 96),
+        DestructiveColor = Color3.fromRGB(186, 58, 66),
+    }},
+    ["Legacy Mono"] = { light = false, palette = {
+        BackgroundColor = Color3.fromRGB(14, 14, 15),
+        MainColor = Color3.fromRGB(20, 20, 22),
+        SurfaceColor = Color3.fromRGB(16, 16, 17),
+        AccentColor = Color3.fromRGB(232, 232, 236),
+        DarkAccentColor = Color3.fromRGB(166, 166, 170),
+        OutlineColor = Color3.fromRGB(36, 36, 39),
+        InlineColor = Color3.fromRGB(28, 28, 31),
+        HoverColor = Color3.fromRGB(33, 33, 36),
+        FontColor = Color3.fromRGB(236, 236, 240),
+        MutedFontColor = Color3.fromRGB(136, 136, 140),
+        ToggleOffColor = Color3.fromRGB(20, 20, 22),
+        RedColor = Color3.fromRGB(230, 82, 92),
+        DestructiveColor = Color3.fromRGB(184, 52, 64),
+    }},
+    ["Obsidian Rose"] = { light = false, palette = {
+        BackgroundColor = Color3.fromRGB(18, 15, 19),
+        MainColor = Color3.fromRGB(34, 28, 36),
+        SurfaceColor = Color3.fromRGB(25, 21, 27),
+        AccentColor = Color3.fromRGB(225, 92, 132),
+        DarkAccentColor = Color3.fromRGB(172, 60, 96),
+        OutlineColor = Color3.fromRGB(58, 45, 58),
+        InlineColor = Color3.fromRGB(40, 32, 42),
+        HoverColor = Color3.fromRGB(45, 36, 48),
+        FontColor = Color3.fromRGB(244, 234, 239),
+        MutedFontColor = Color3.fromRGB(168, 146, 158),
+        ToggleOffColor = Color3.fromRGB(68, 54, 68),
+        RedColor = Color3.fromRGB(235, 80, 102),
+        DestructiveColor = Color3.fromRGB(190, 48, 72),
+    }},
+    ["Nordic Slate"] = { light = false, palette = {
+        BackgroundColor = Color3.fromRGB(22, 26, 33),
+        MainColor = Color3.fromRGB(40, 47, 58),
+        SurfaceColor = Color3.fromRGB(30, 36, 46),
+        AccentColor = Color3.fromRGB(108, 182, 226),
+        DarkAccentColor = Color3.fromRGB(68, 134, 178),
+        OutlineColor = Color3.fromRGB(60, 70, 86),
+        InlineColor = Color3.fromRGB(44, 52, 64),
+        HoverColor = Color3.fromRGB(50, 58, 72),
+        FontColor = Color3.fromRGB(234, 240, 248),
+        MutedFontColor = Color3.fromRGB(148, 162, 182),
+        ToggleOffColor = Color3.fromRGB(68, 78, 96),
+        RedColor = Color3.fromRGB(230, 92, 102),
+        DestructiveColor = Color3.fromRGB(186, 58, 70),
+    }},
+    ["Catppuccin Mocha"] = { light = false, palette = {
+        BackgroundColor = Color3.fromRGB(24, 24, 37),
+        MainColor = Color3.fromRGB(43, 44, 62),
+        SurfaceColor = Color3.fromRGB(30, 30, 46),
+        AccentColor = Color3.fromRGB(203, 166, 247),
+        DarkAccentColor = Color3.fromRGB(154, 118, 206),
+        OutlineColor = Color3.fromRGB(69, 71, 90),
+        InlineColor = Color3.fromRGB(49, 50, 68),
+        HoverColor = Color3.fromRGB(54, 56, 76),
+        FontColor = Color3.fromRGB(205, 214, 244),
+        MutedFontColor = Color3.fromRGB(147, 153, 178),
+        ToggleOffColor = Color3.fromRGB(80, 84, 108),
+        RedColor = Color3.fromRGB(243, 139, 168),
+        DestructiveColor = Color3.fromRGB(200, 94, 126),
+    }},
+    ["Midnight Espresso"] = { light = false, palette = {
+        BackgroundColor = Color3.fromRGB(21, 17, 15),
+        MainColor = Color3.fromRGB(42, 34, 29),
+        SurfaceColor = Color3.fromRGB(30, 24, 20),
+        AccentColor = Color3.fromRGB(218, 152, 92),
+        DarkAccentColor = Color3.fromRGB(168, 108, 56),
+        OutlineColor = Color3.fromRGB(70, 56, 46),
+        InlineColor = Color3.fromRGB(48, 38, 32),
+        HoverColor = Color3.fromRGB(54, 44, 38),
+        FontColor = Color3.fromRGB(242, 232, 222),
+        MutedFontColor = Color3.fromRGB(166, 146, 132),
+        ToggleOffColor = Color3.fromRGB(76, 62, 52),
+        RedColor = Color3.fromRGB(224, 92, 82),
+        DestructiveColor = Color3.fromRGB(182, 58, 50),
+    }},
+    ["Deep Ocean"] = { light = false, palette = {
+        BackgroundColor = Color3.fromRGB(13, 21, 28),
+        MainColor = Color3.fromRGB(24, 40, 52),
+        SurfaceColor = Color3.fromRGB(18, 30, 40),
+        AccentColor = Color3.fromRGB(56, 194, 198),
+        DarkAccentColor = Color3.fromRGB(36, 142, 150),
+        OutlineColor = Color3.fromRGB(42, 68, 86),
+        InlineColor = Color3.fromRGB(28, 48, 62),
+        HoverColor = Color3.fromRGB(34, 56, 72),
+        FontColor = Color3.fromRGB(228, 242, 246),
+        MutedFontColor = Color3.fromRGB(134, 162, 176),
+        ToggleOffColor = Color3.fromRGB(48, 72, 88),
+        RedColor = Color3.fromRGB(234, 92, 102),
+        DestructiveColor = Color3.fromRGB(188, 56, 68),
+    }},
+    ["Strawberry Milk"] = { light = true, palette = {
+        BackgroundColor = Color3.fromRGB(246, 224, 230),
+        MainColor = Color3.fromRGB(244, 214, 222),
+        SurfaceColor = Color3.fromRGB(253, 241, 244),
+        AccentColor = Color3.fromRGB(186, 48, 88),
+        DarkAccentColor = Color3.fromRGB(148, 32, 66),
+        OutlineColor = Color3.fromRGB(220, 174, 187),
+        InlineColor = Color3.fromRGB(236, 198, 209),
+        HoverColor = Color3.fromRGB(238, 202, 212),
+        FontColor = Color3.fromRGB(54, 20, 34),
+        MutedFontColor = Color3.fromRGB(122, 74, 90),
+        ToggleOffColor = Color3.fromRGB(214, 168, 182),
+        RedColor = Color3.fromRGB(204, 40, 72),
+        DestructiveColor = Color3.fromRGB(164, 26, 54),
+    }},
+}
+
+-- ============================================================================
+-- SMOOTH CFRAME GLIDE ENGINE (NO TWEENSERVICE RESTART JITTER)
+-- ============================================================================
+local moveState = {
+    active = false,
+    targetCF = nil,
+    getter = nil,
+    continuous = false,
+    onArrived = nil,
+}
+
+local savedCollide = {}
+
+local function restoreCollisions()
+    if S.movement.noclip then return end
+    for part, orig in pairs(savedCollide) do
+        if part and part.Parent and part:IsA("BasePart") then
+            part.CanCollide = orig
+        end
+        savedCollide[part] = nil
+    end
+end
+
+local function setCharNoclip()
+    local char = getChar()
+    if not char then return end
+    for _, p in ipairs(char:GetDescendants()) do
+        if p:IsA("BasePart") and p.CanCollide then
+            if savedCollide[p] == nil then
+                savedCollide[p] = true
+            end
+            p.CanCollide = false
+        end
+    end
+end
+
+local farmGyro = nil
+
+local function cleanupFarmGyro(standUpright)
+    if farmGyro then
+        pcall(function() farmGyro:Destroy() end)
+        farmGyro = nil
+    end
+    local hum = getHum()
+    if hum then
+        hum.AutoRotate = true
+        if hum.PlatformStand then
+            hum.PlatformStand = false
+        end
+        pcall(hum.SetStateEnabled, hum, Enum.HumanoidStateType.Swimming, true)
+    end
+    if standUpright then
+        local hrp = getHRP()
+        if hrp then
+            local lv = hrp.CFrame.LookVector
+            local flat = Vector3.new(lv.X, 0, lv.Z)
+            if flat.Magnitude < 0.01 then flat = Vector3.zAxis end
+            hrp.CFrame = CFrame.lookAt(hrp.Position, hrp.Position + flat.Unit)
+        end
+    end
+end
+
+local function applyFarmGyro(hrp, cf)
+    if not hrp or not cf then return end
+    if not farmGyro or farmGyro.Parent ~= hrp then
+        if farmGyro then pcall(function() farmGyro:Destroy() end) end
+        farmGyro = Instance.new("BodyGyro")
+        farmGyro.Name = "BeverlyFarmGyro"
+        farmGyro.MaxTorque = Vector3.new(math.huge, math.huge, math.huge)
+        farmGyro.P = 1e6
+        farmGyro.D = 0
+        farmGyro.CFrame = cf
+        farmGyro.Parent = hrp
+    else
+        farmGyro.CFrame = cf
+    end
+end
+
+local function cancelMove()
+    local wasContinuous = moveState.continuous
+    moveState.active = false
+    moveState.targetCF = nil
+    moveState.getter = nil
+    moveState.continuous = false
+    moveState.onArrived = nil
+    cleanupFarmGyro(wasContinuous)
+    restoreCollisions()
+end
+
+local function moveToCFrame(targetCF, forceInstant, onArrived)
+    local hrp = getHRP()
+    if not hrp then return end
+    local dist = (hrp.Position - targetCF.Position).Magnitude
+    local shouldTP = (forceInstant == true)
+        or (forceInstant ~= false and S.movement.hybridTP and dist > (S.movement.tpThreshold or 60))
+        or (forceInstant ~= false and not S.movement.useTween)
+
+    if shouldTP then
+        cancelMove()
+        local fh = getMainClientModule("FallHandler")
+        if fh and type(fh.SetFallImmunity) == "function" then
+            pcall(fh.SetFallImmunity, fh, 5)
+        end
+        hrp.AssemblyLinearVelocity = Vector3.zero
+        hrp.AssemblyAngularVelocity = Vector3.zero
+        hrp.CFrame = targetCF
+        if onArrived then pcall(onArrived) end
+        return
+    end
+    moveState.active = true
+    moveState.targetCF = targetCF
+    moveState.getter = nil
+    moveState.continuous = false
+    moveState.onArrived = onArrived
+end
+
+local function followTargetGetter(getter)
+    moveState.active = true
+    moveState.getter = getter
+    moveState.targetCF = nil
+    moveState.continuous = true
+    moveState.onArrived = nil
+end
+
+API.MoveToCFrame = moveToCFrame
+API.CancelMove = cancelMove
+
+-- Click TP (Ctrl + Left Click)
+addConn(UserInputService.InputBegan:Connect(function(input, gameProcessed)
+    if gameProcessed or not S.live or S.unloading then return end
+    if S.movement.clickTP and input.UserInputType == Enum.UserInputType.MouseButton1 then
+        if UserInputService:IsKeyDown(Enum.KeyCode.LeftControl) or UserInputService:IsKeyDown(Enum.KeyCode.RightControl) then
+            local mouse = LocalPlayer:GetMouse()
+            if mouse and mouse.Hit then
+                moveToCFrame(CFrame.new(mouse.Hit.Position + Vector3.new(0, 3.5, 0)))
+            end
+        end
+    end
+end))
+
+-- ============================================================================
+-- WORLD / ENTITY / QUEST HELPERS
+-- ============================================================================
+local function parseVector3(val)
+    if typeof(val) == "Vector3" then return val end
+    if type(val) == "string" then
+        local x, y, z = val:match("^%s*([%-%.%d]+)%s*,%s*([%-%.%d]+)%s*,%s*([%-%.%d]+)%s*$")
+        if x and y and z then
+            return Vector3.new(tonumber(x), tonumber(y), tonumber(z))
+        end
+    end
+    return nil
+end
+
+local function isEntityDowned(model)
+    if not model or not model.Parent then return false end
+    local state = model:GetAttribute("ServerState")
+    if state ~= "Unconscious" and state ~= "KnockedDown" then return false end
+    return getModelPosition(model) ~= nil
+end
+
+local function isEntityAlive(model)
+    if not model or not model.Parent then return false end
+    local hum = model:FindFirstChildOfClass("Humanoid")
+    if hum and hum.Health <= 0 then return false end
+    local state = model:GetAttribute("ServerState")
+    if state == "Dying" or state == "Unconscious" or state == "Fainted" then return false end
+    return getModelPosition(model) ~= nil
+end
+
+local function isMobEntity(model)
+    if not model or model == getChar() then return false end
+    if Players:GetPlayerFromCharacter(model) then return false end
+    if model:GetAttribute("QuestPrivateFollower") == true then
+        return false
+    end
+    return model:GetAttribute("MobType") ~= nil or model:GetAttribute("EntityId") ~= nil
+end
+
+do
+    local cachedPvPRules, cachedPvPZoneData = false, false
+    local function getPvPModules()
+        if cachedPvPRules == false then
+            local okR, r = pcall(function() return require(ReplicatedStorage:WaitForChild("Modules"):WaitForChild("Shared"):WaitForChild("PvPRules")) end)
+            cachedPvPRules = (okR and type(r) == "table") and r or nil
+        end
+        if cachedPvPZoneData == false then
+            local okZ, z = pcall(function() return require(ReplicatedStorage:WaitForChild("Modules"):WaitForChild("Shared"):WaitForChild("PvPZoneData")) end)
+            cachedPvPZoneData = (okZ and type(z) == "table") and z or nil
+        end
+        return cachedPvPRules, cachedPvPZoneData
+    end
+
+    function API.IsInSafeZone(pos)
+        if typeof(pos) ~= "Vector3" then
+            local hrp = getHRP()
+            pos = hrp and hrp.Position or nil
+        end
+        if not pos then return false, nil end
+        local rules, zdata = getPvPModules()
+        if not (rules and zdata and type(zdata.Zones) == "table" and type(rules.InShape) == "function") then
+            return false, nil
+        end
+        for _, zone in ipairs(zdata.Zones) do
+            local ok, inside = pcall(rules.InShape, zone, pos)
+            if ok and inside == true then
+                return true, zone.Name
+            end
+        end
+        return false, nil
+    end
+
+    function API.IsGoaLevelGateBlocked(targetPlayer)
+        if not targetPlayer or targetPlayer == LocalPlayer then return false end
+        local rules, zdata = getPvPModules()
+        local gate = zdata and zdata.LevelGates and zdata.LevelGates["Goa Kingdom"]
+        if not (rules and gate and type(rules.GapBlocked) == "function") then return false end
+        local sd = getServerData()
+        local myLvl = tonumber(sd.Level or LocalPlayer:GetAttribute("Level")) or 1
+        local otherLvl = tonumber(targetPlayer:GetAttribute("Level"))
+        if not otherLvl then return false end
+        local ok, blocked = pcall(rules.GapBlocked, gate, myLvl, otherLvl)
+        return ok and blocked == true
+    end
+end
+
+-- ============================================================================
+-- DUAL FACTION MODE ENGINE (PIRATE & MARINE | AUTO-DETECT + OVERRIDE)
+-- ============================================================================
+S._faction = {}
+
+do
+    local getActualPlayerFaction
+    local getActiveFactionMode
+    local isMarineMode
+    local isPirateMode
+    local shouldSkipMobForFaction
+    local getFactionMobScoreAdjust
+    local isSafeToExecuteEntity
+    local canArrestDownedPiratePlayer
+    local syncMarineTakedownSetting
+    local getUnlockedShipOrderTier
+    local getFactionTelemetry
+    local findNearestFactionPrompt
+    local countBountyTagsInInventory
+
+    local cachedMods = {}
+    local function getSharedFactionMod(name)
+        if cachedMods[name] == false then return nil end
+        if cachedMods[name] then return cachedMods[name] end
+        local ok, mod = pcall(function()
+            return require(ReplicatedStorage:WaitForChild("Modules"):WaitForChild("Shared"):WaitForChild(name))
+        end)
+        if ok and type(mod) == "table" then
+            cachedMods[name] = mod
+            return mod
+        end
+        cachedMods[name] = false
+        return nil
+    end
+
+    local function formatComma(n)
+        local num = math.floor(tonumber(n) or 0)
+        local s = tostring(math.abs(num))
+        local rev = s:reverse():gsub("(%d%d%d)", "%1,"):reverse():gsub("^,", "")
+        return (num < 0 and "-" or "") .. rev
+    end
+
+    getActualPlayerFaction = function()
+        local sd = getServerData()
+        local f = sd.Faction or LocalPlayer:GetAttribute("Faction")
+        if f == "Marine" or f == "Pirate" then
+            S.faction.actual = f
+            return f
+        end
+        S.faction.actual = tostring(f or "Civilian")
+        return S.faction.actual
+    end
+
+    getActiveFactionMode = function()
+        local actual = getActualPlayerFaction()
+        local mode = S.faction.mode
+        local resolved
+        if mode == "Marine" then
+            resolved = "Marine"
+        elseif mode == "Pirate" then
+            resolved = "Pirate"
+        else
+            resolved = (actual == "Marine") and "Marine" or "Pirate"
+        end
+        S.faction.resolved = resolved
+        S.faction.status = (mode == "Auto (Detect)") and (resolved .. " (Auto)") or (resolved .. " (Manual)")
+        return resolved
+    end
+
+    isMarineMode = function()
+        return getActiveFactionMode() == "Marine"
+    end
+
+    isPirateMode = function()
+        return getActiveFactionMode() == "Pirate"
+    end
+
+    shouldSkipMobForFaction = function(model, allowFactionMatch)
+        if not model or allowFactionMatch == true then return false end
+        if model:GetAttribute("QuestPrivateOwnerId") == LocalPlayer.UserId then
+            return false
+        end
+        if isMarineMode() and S.faction.skipFriendlyMarineMobs then
+            local mFac = model:GetAttribute("Faction")
+            if mFac == "Marine" then
+                return true
+            end
+        end
+        return false
+    end
+
+    getFactionMobScoreAdjust = function(model)
+        if not model then return 0 end
+        local mFac = model:GetAttribute("Faction")
+        if isMarineMode() and S.faction.prioritizePirateMobs and mFac == "Pirate" then
+            return -80
+        elseif isPirateMode() and S.faction.prioritizeMarineMobs and mFac == "Marine" then
+            return -80
+        end
+        return 0
+    end
+
+    isSafeToExecuteEntity = function(model)
+        if not model or not model.Parent then return false end
+        local plr = Players:GetPlayerFromCharacter(model)
+        if not plr then
+            return not shouldSkipMobForFaction(model, false)
+        end
+        if plr == LocalPlayer then return false end
+        if isMarineMode() and S.faction.marineMisconductGuard then
+            -- Prevent FriendlyMarineGrip (-1,500 Service Merit + Misconduct Strike)
+            if plr:GetAttribute("Faction") == "Marine" then
+                return false
+            end
+            -- Prevent LowLevelGrip (-750 Service Merit + Misconduct Strike)
+            if API.IsGoaLevelGateBlocked(plr) then
+                return false
+            end
+            local sd = getServerData()
+            local myLvl = tonumber(sd.Level or LocalPlayer:GetAttribute("Level")) or 1
+            local otherLvl = tonumber(plr:GetAttribute("Level")) or myLvl
+            if (myLvl - otherLvl) >= 15 and otherLvl < 30 then
+                return false
+            end
+        end
+        return true
+    end
+
+    canArrestDownedPiratePlayer = function(model)
+        if not isMarineMode() or not S.faction.autoArrestDownedPirates then return false end
+        if not model or not model.Parent then return false end
+        local st = model:GetAttribute("ServerState")
+        if st ~= "Unconscious" and st ~= "KnockedDown" then return false end
+        local plr = Players:GetPlayerFromCharacter(model)
+        if not plr or plr == LocalPlayer then return false end
+        if plr:GetAttribute("Faction") == "Marine" then return false end
+        if plr:GetAttribute("InMarineOutpost") == true or LocalPlayer:GetAttribute("InMarineOutpost") == true then
+            return false
+        end
+        if not isSafeToExecuteEntity(model) then return false end
+        local jbc = getSharedFactionMod("JailBindingConfig")
+        if jbc and type(jbc.IsJailTarget) == "function" then
+            local ok, canJail = pcall(jbc.IsJailTarget, LocalPlayer, model)
+            if ok and canJail == false and LocalPlayer:GetAttribute("MarineTakedownJail") == true then
+                return false
+            end
+        end
+        return true
+    end
+
+    syncMarineTakedownSetting = function(useJail)
+        S.faction.marineTakedownJail = (useJail == true)
+        local se = Remotes:FindFirstChild("SettingsEvent")
+        if se and se:IsA("RemoteEvent") then
+            pcall(function()
+                se:FireServer("SaveSetting", "Marine Takedowns", useJail == true)
+            end)
+            return true
+        end
+        return false
+    end
+
+    getUnlockedShipOrderTier = function()
+        local actual = getActualPlayerFaction()
+        local sd = getServerData()
+        local frr = getSharedFactionMod("FactionRankRewards")
+        local tier = 0
+        if actual == "Marine" then
+            local standing = sd.FactionStanding or {}
+            local highestTier = tonumber(standing.HighestTier or sd.FactionRankTier) or 1
+            if frr and type(frr.PerkValue) == "function" then
+                local ok, val = pcall(frr.PerkValue, "Marine", highestTier, "Orders")
+                if ok and type(val) == "number" then tier = val end
+            else
+                if highestTier >= 14 then tier = 4
+                elseif highestTier >= 10 then tier = 3
+                elseif highestTier >= 6 then tier = 2
+                elseif highestTier >= 2 then tier = 1 end
+            end
+            return tier, "Marine Rank: Seaman Recruit (Tier 2)"
+        elseif actual == "Pirate" then
+            local bounty = tonumber(sd.Bounty or LocalPlayer:GetAttribute("Bounty")) or 0
+            local standing = sd.FactionStanding or {}
+            local highestTier = tonumber(standing.HighestTier) or 1
+            if bounty >= 600000 then highestTier = math.max(highestTier, 8)
+            elseif bounty >= 100000 then highestTier = math.max(highestTier, 6)
+            elseif bounty >= 15000 then highestTier = math.max(highestTier, 4)
+            elseif bounty >= 1000 then highestTier = math.max(highestTier, 2) end
+            if frr and type(frr.PerkValue) == "function" then
+                local ok, val = pcall(frr.PerkValue, "Pirate", highestTier, "Orders")
+                if ok and type(val) == "number" then tier = val end
+            else
+                if bounty >= 600000 then tier = 4
+                elseif bounty >= 100000 then tier = 3
+                elseif bounty >= 15000 then tier = 2
+                elseif bounty >= 1000 then tier = 1 end
+            end
+            return tier, "Pirate Bounty: 1,000 (Wanted Rookie)"
+        end
+        return 0, "Join Pirate or Marine faction first"
+    end
+
+    countBountyTagsInInventory = function()
+        local inv = ClientData and ClientData.Inventory
+        if type(inv) ~= "table" or type(inv.Items) ~= "table" then return 0, 0 end
+        local count, totalBounty = 0, 0
+        for _, item in pairs(inv.Items) do
+            if type(item) == "table" and item.Name == "BountyTag" then
+                count = count + (tonumber(item.Amount) or 1)
+                local b = type(item.MetaData) == "table" and tonumber(item.MetaData.BountyAtDeath) or 0
+                totalBounty = totalBounty + b
+            end
+        end
+        return count, totalBounty
+    end
+
+    findNearestFactionPrompt = function(folderName)
+        local regs = Workspace:FindFirstChild("Map") and Workspace.Map:FindFirstChild("Regions")
+        if not regs then return nil, nil, nil end
+        local hrp = getHRP()
+        local myPos = hrp and hrp.Position or Vector3.zero
+        local bestPP, bestPos, bestRegion, bestD = nil, nil, nil, math.huge
+        for _, reg in ipairs(regs:GetChildren()) do
+            local ppRoot = reg:FindFirstChild("ProximityPrompts")
+            local sub = ppRoot and ppRoot:FindFirstChild(folderName)
+            if sub then
+                for _, d in ipairs(sub:GetDescendants()) do
+                    if d:IsA("ProximityPrompt") then
+                        local pos = getModelPosition(d.Parent)
+                        if pos then
+                            local dist = (pos - myPos).Magnitude
+                            if dist < bestD then
+                                bestD = dist
+                                bestPP = d
+                                bestPos = pos
+                                bestRegion = reg.Name
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        return bestPP, bestPos, bestRegion
+    end
+
+    getFactionTelemetry = function()
+        local sd = getServerData()
+        local mode = getActiveFactionMode()
+        local actual = getActualPlayerFaction()
+        local lvl = tonumber(sd.Level or LocalPlayer:GetAttribute("Level")) or 1
+        local beli = tonumber(sd.Beli) or 0
+        local orderTier, orderLockReason = getUnlockedShipOrderTier()
+        local hmg = getSharedFactionMod("HakiMasterGate")
+        local reqLvl = (hmg and tonumber(hmg.Level)) or 40
+        local reqFee = (hmg and tonumber(hmg.Fee)) or 25000
+        local reqBounty = (hmg and tonumber(hmg.Bounty)) or 15000
+        local reqMarineRank = (hmg and tostring(hmg.MarineRank)) or "Warrant Officer"
+        local tagsCount = select(1, countBountyTagsInInventory())
+
+        if mode == "Marine" then
+            local frp = sd.FactionRankProgress or {}
+            local standing = sd.FactionStanding or {}
+            local rankName = tostring(sd.FactionRankName or standing.DisplayName or "Chore Boy")
+            local rankTier = tonumber(sd.FactionRankTier or standing.Tier) or 1
+            local highestTier = tonumber(standing.HighestTier or rankTier) or rankTier
+            local merit = tonumber(frp.ServiceMerit or standing.Value) or 0
+            local nextName = tostring(frp.NextRankName or standing.NextName or "Max")
+            local nextMerit = tonumber(frp.NextRankMerit or standing.NextValue) or 0
+            local prog = frp.Progress or {}
+            local strikes = tonumber(frp.ActiveMisconductStrikes) or 0
+
+            local nextTasks = {}
+            local nrp = frp.NextRankRequirementProgress
+            if type(nrp) == "table" and type(nrp.Counters) == "table" then
+                for _, c in ipairs(nrp.Counters) do
+                    if type(c) == "table" and not c.Complete then
+                        table.insert(nextTasks, string.format("%s %d/%d", tostring(c.DisplayName or c.Key), tonumber(c.Progress) or 0, tonumber(c.Amount) or 0))
+                    end
+                end
+            end
+            local taskStr = (#nextTasks > 0) and table.concat(nextTasks, " | ") or "Counters Met"
+
+            local rankOk = (rankTier >= 8)
+            local hakiGateLine = string.format(
+                "Haki Gate: Lv %d/%d | %s (%d/8%s) | Beli %s/%s",
+                lvl, reqLvl, reqMarineRank, rankTier, rankOk and " OK" or "",
+                formatComma(beli), formatComma(reqFee)
+            )
+
+            local rp = getSharedFactionMod("RankPerks")
+            local reqLv = (rp and type(rp.RequisitionLevel) == "function") and (select(2, pcall(rp.RequisitionLevel, "Marine", highestTier)) or 0) or 0
+            local reqStr
+            if type(reqLv) ~= "number" or reqLv < 1 then
+                reqStr = "Requisition: Locked (Need Petty Officer Tier 5)"
+            else
+                local readyAt = tonumber(frp.RequisitionReadyAt) or 0
+                local nowSrv = Workspace:GetServerTimeNow()
+                if readyAt <= nowSrv then
+                    reqStr = string.format("Requisition Tier %d: READY!", reqLv)
+                else
+                    local rem = math.max(0, math.floor(readyAt - nowSrv))
+                    reqStr = string.format("Requisition Tier %d: CD %dh %dm", reqLv, math.floor(rem / 3600), math.floor((rem % 3600) / 60))
+                end
+            end
+
+            local orderStr = (orderTier > 0)
+                and string.format("Ship Orders: Tier 1-%d Open", orderTier)
+                or ("Ship Orders: Locked (" .. orderLockReason .. ")")
+
+            local recStr = (strikes > 0) and ("Misconduct Strikes: " .. strikes) or "Record: Clean"
+
+            return {
+                mode = mode,
+                actual = actual,
+                headerLine = string.format("Mode: %s | Account: %s | Tags: %d", S.faction.status, actual, tagsCount),
+                progressLine = string.format(
+                    "Rank: %s (T%d) | Merit: %s/%s -> %s\nNext: %s\n%s | %s | %s",
+                    rankName, rankTier, formatComma(merit), formatComma(nextMerit), nextName,
+                    taskStr, orderStr, reqStr, recStr
+                ),
+                hakiGateLine = hakiGateLine,
+                orderTier = orderTier,
+                orderLockReason = orderLockReason,
+            }
+        else
+            local bounty = tonumber(sd.Bounty or LocalPlayer:GetAttribute("Bounty")) or 0
+            local infamy = tonumber(sd.Infamy or LocalPlayer:GetAttribute("Infamy")) or 0
+            local standing = (actual == "Pirate" and type(sd.FactionStanding) == "table") and sd.FactionStanding or nil
+            local tierName, tierNum, nextName, nextVal, highestTier = "Small Fry", 1, "Wanted Rookie", 1000, 1
+            if standing then
+                tierName = tostring(standing.DisplayName or tierName)
+                tierNum = tonumber(standing.Tier) or tierNum
+                nextName = tostring(standing.NextName or nextName)
+                nextVal = tonumber(standing.NextValue) or nextVal
+                highestTier = tonumber(standing.HighestTier or tierNum) or tierNum
+            else
+                local frd = getSharedFactionMod("FactionRankData")
+                if frd and type(frd.GetBountyTiers) == "function" then
+                    local okT, tiers = pcall(frd.GetBountyTiers)
+                    if okT and type(tiers) == "table" then
+                        for i, t in ipairs(tiers) do
+                            if bounty >= (tonumber(t.RequiredBounty) or 0) then
+                                tierName = tostring(t.DisplayName or tierName)
+                                tierNum = tonumber(t.Tier) or i
+                                highestTier = tierNum
+                                local nxt = tiers[i + 1]
+                                if nxt then
+                                    nextName = tostring(nxt.DisplayName or "Max")
+                                    nextVal = tonumber(nxt.RequiredBounty) or nextVal
+                                else
+                                    nextName = "Max"
+                                    nextVal = tonumber(t.RequiredBounty) or bounty
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+
+            local rp = getSharedFactionMod("RankPerks")
+            local fencePct = (rp and type(rp.FenceBonusPercent) == "function") and (select(2, pcall(rp.FenceBonusPercent, "Pirate", highestTier)) or 0) or 0
+            if type(fencePct) ~= "number" then fencePct = 0 end
+
+            local hakiGateLine = string.format(
+                "Haki Gate: Lv %d/%d | Bounty %s/%s%s | Beli %s/%s",
+                lvl, reqLvl, formatComma(bounty), formatComma(reqBounty),
+                (bounty >= reqBounty) and " OK" or "",
+                formatComma(beli), formatComma(reqFee)
+            )
+
+            local orderStr = (orderTier > 0)
+                and string.format("Ship Orders: Tier 1-%d Open", orderTier)
+                or ("Ship Orders: Locked (" .. orderLockReason .. ")")
+
+            return {
+                mode = mode,
+                actual = actual,
+                headerLine = string.format("Mode: %s | Account: %s | Tags: %d", S.faction.status, actual, tagsCount),
+                progressLine = string.format(
+                    "Tier: %s (T%d) | Bounty: %s/%s -> %s | Infamy: %s\n%s | Fence Bonus: +%d%%",
+                    tierName, tierNum, formatComma(bounty), formatComma(nextVal), nextName, formatComma(infamy),
+                    orderStr, fencePct
+                ),
+                hakiGateLine = hakiGateLine,
+                orderTier = orderTier,
+                orderLockReason = orderLockReason,
+            }
+        end
+    end
+
+    function API.TurnInBountyTagsNow(forceFaction)
+        local targetFac = forceFaction or getActiveFactionMode()
+        local count, approx = countBountyTagsInInventory()
+        if count <= 0 then
+            if S.library then S.library:Notify("No Bounty Tags in inventory", 2.5) end
+            return false, "No Bounty Tags"
+        end
+        local folder = (targetFac == "Marine") and "MarineEnlist" or "PirateInitiate"
+        local pp, pos, reg = findNearestFactionPrompt(folder)
+        if not pp or not pos then
+            -- Fallback TP to Goa Kingdom where Cutlass Yara / Recruiter live so prompts stream in
+            local fallbackPos = (targetFac == "Marine") and Vector3.new(-7746, 14, 738) or Vector3.new(-2122, 19, 18)
+            moveToCFrame(CFrame.new(fallbackPos + Vector3.new(0, 4, 0)), true)
+            task.wait(1.2)
+            pp, pos, reg = findNearestFactionPrompt(folder)
+        end
+        if not pp or not pos then
+            if S.library then S.library:Notify("Recruiter NPC (" .. folder .. ") not streamed — TP to Goa/Shells first", 3) end
+            return false, "NPC not found"
+        end
+        moveToCFrame(CFrame.new(pos + Vector3.new(0, 3, 4)), true)
+        task.wait(0.35)
+        local pa = Remotes:FindFirstChild("ProximityAction")
+        if pa and pa:IsA("RemoteEvent") then
+            pcall(function() pa:FireServer("TurnInBountyTags", pp) end)
+            if S.library then
+                S.library:Notify(string.format("Turned in %d Bounty Tag(s) (~%s) at %s!", count, formatComma(approx), tostring(reg or folder)), 3)
+            end
+            return true
+        end
+        return false, "ProximityAction missing"
+    end
+
+    function API.ClaimRequisitionNow()
+        if getActualPlayerFaction() ~= "Marine" then
+            if S.library then S.library:Notify("Requisition Crates are Marine-only", 2.5) end
+            return false, "Not Marine"
+        end
+        local sd = getServerData()
+        local frp = sd.FactionRankProgress or {}
+        local standing = sd.FactionStanding or {}
+        local highestTier = tonumber(standing.HighestTier or sd.FactionRankTier) or 1
+        local rp = getSharedFactionMod("RankPerks")
+        local reqLv = (rp and type(rp.RequisitionLevel) == "function") and (select(2, pcall(rp.RequisitionLevel, "Marine", highestTier)) or 0) or 0
+        if type(reqLv) ~= "number" or reqLv < 1 then
+            if S.library then S.library:Notify("Need Marine Rank Petty Officer (Tier 5) for Requisition Crate", 3) end
+            return false, "Rank too low"
+        end
+        local readyAt = tonumber(frp.RequisitionReadyAt) or 0
+        local nowSrv = Workspace:GetServerTimeNow()
+        if readyAt > nowSrv then
+            local rem = math.floor(readyAt - nowSrv)
+            if S.library then
+                S.library:Notify(string.format("Requisition on CD: %dh %dm left", math.floor(rem / 3600), math.floor((rem % 3600) / 60)), 3)
+            end
+            return false, "Cooldown"
+        end
+        local pp, pos, reg = findNearestFactionPrompt("MarineEnlist")
+        if not pp or not pos then
+            moveToCFrame(CFrame.new(Vector3.new(-7746, 14, 738) + Vector3.new(0, 4, 0)), true)
+            task.wait(1.2)
+            pp, pos, reg = findNearestFactionPrompt("MarineEnlist")
+        end
+        if not pp or not pos then
+            if S.library then S.library:Notify("Marine Recruiter not streamed — TP to Shells Town / Goa first", 3) end
+            return false, "NPC not found"
+        end
+        moveToCFrame(CFrame.new(pos + Vector3.new(0, 3, 4)), true)
+        task.wait(0.35)
+        local pa = Remotes:FindFirstChild("ProximityAction")
+        if pa and pa:IsA("RemoteEvent") then
+            pcall(function() pa:FireServer("ClaimRequisition", pp) end)
+            if S.library then
+                S.library:Notify("Claimed Marine Requisition Crate (Tier " .. reqLv .. ") at " .. tostring(reg or "Marine Post") .. "!", 3)
+            end
+            return true
+        end
+        return false, "ProximityAction missing"
+    end
+
+    function API.ApplyFactionPreset(modeName)
+        if modeName ~= "Auto (Detect)" and modeName ~= "Marine" and modeName ~= "Pirate" then
+            modeName = "Auto (Detect)"
+        end
+        S.faction.mode = modeName
+        local resolved = getActiveFactionMode()
+        if resolved == "Marine" then
+            S.faction.skipFriendlyMarineMobs = true
+            S.faction.prioritizePirateMobs = true
+            S.faction.marineMisconductGuard = true
+            S.faction.prioritizeMarineMobs = false
+            S.ship.boardingChoice = "Renown"
+            if getActualPlayerFaction() == "Marine" then
+                syncMarineTakedownSetting(S.faction.marineTakedownJail)
+            end
+        else
+            S.faction.skipFriendlyMarineMobs = false
+            S.faction.prioritizePirateMobs = false
+            S.faction.autoArrestDownedPirates = false
+        end
+        if S.library then
+            pcall(function()
+                if S.library.Options and S.library.Options.FBFactionMode then
+                    S.library.Options.FBFactionMode:SetValue(modeName)
+                end
+                if S.library.Toggles then
+                    if S.library.Toggles.FBMarineSkipFriendly then S.library.Toggles.FBMarineSkipFriendly:SetValue(S.faction.skipFriendlyMarineMobs) end
+                    if S.library.Toggles.FBMarinePrioPirate then S.library.Toggles.FBMarinePrioPirate:SetValue(S.faction.prioritizePirateMobs) end
+                    if S.library.Toggles.FBMarineMisconductGuard then S.library.Toggles.FBMarineMisconductGuard:SetValue(S.faction.marineMisconductGuard) end
+                    if S.library.Toggles.FBMarineAutoArrest then S.library.Toggles.FBMarineAutoArrest:SetValue(S.faction.autoArrestDownedPirates) end
+                    if S.library.Toggles.FBPiratePrioMarine then S.library.Toggles.FBPiratePrioMarine:SetValue(S.faction.prioritizeMarineMobs) end
+                end
+                if S.library.Options and S.library.Options.FBShipChoice then
+                    S.library.Options.FBShipChoice:SetValue(S.ship.boardingChoice)
+                end
+            end)
+            S.library:Notify("Faction Mode -> " .. S.faction.status, 2.5)
+        end
+        return resolved
+    end
+
+    S._faction.getActual = getActualPlayerFaction
+    S._faction.getActiveMode = getActiveFactionMode
+    S._faction.isMarine = isMarineMode
+    S._faction.isPirate = isPirateMode
+    S._faction.shouldSkipMob = shouldSkipMobForFaction
+    S._faction.mobScoreAdjust = getFactionMobScoreAdjust
+    S._faction.isSafeToExecute = isSafeToExecuteEntity
+    S._faction.canArrestDownedPirate = canArrestDownedPiratePlayer
+    S._faction.syncTakedownSetting = syncMarineTakedownSetting
+    S._faction.getUnlockedShipOrderTier = getUnlockedShipOrderTier
+    S._faction.getTelemetry = getFactionTelemetry
+
+    API.GetActiveFactionMode = getActiveFactionMode
+    API.IsMarineMode = isMarineMode
+    API.IsPirateMode = isPirateMode
+    API.GetFactionTelemetry = getFactionTelemetry
+
+    -- ========================================================================
+    -- AUTO REPEATABLE COMMISSIONS (MARINE RANK & MERIT FARMER)
+    -- ========================================================================
+    local REPEATABLE_COMMISSIONS = {
+        { quest = "Bandit Encampment", npc = "Captain Rocxerre", region = "Goa Kingdom", fallbackPos = Vector3.new(-1394, 53, -1154) },
+        { quest = "Test Your Mettle",  npc = "Captain Rocxerre", region = "Goa Kingdom", fallbackPos = Vector3.new(-1394, 53, -1154) },
+        { quest = "Bandit Stash",      npc = "Innkeeper Helena", region = "Goa Kingdom", fallbackPos = Vector3.new(-1057, 72, -1152) },
+        { quest = "Bandit Presence",   npc = "Lookout Miro",     region = "Shells Town", fallbackPos = Vector3.new(-7746, 14, 738) },
+        { quest = "Local Disruption",  npc = "Guard Tomas",      region = "Shells Town", fallbackPos = Vector3.new(-7746, 14, 738) },
+    }
+    local REPEATABLE_MAP = {}
+    for _, entry in ipairs(REPEATABLE_COMMISSIONS) do
+        REPEATABLE_MAP[entry.quest] = entry
+    end
+
+    local cachedMenuQuests = false
+    local function getMenuQuestsMod()
+        if cachedMenuQuests == false then
+            local ok, m = pcall(function()
+                return require(LocalPlayer.PlayerGui:WaitForChild("MainGui"):WaitForChild("Menu"):WaitForChild("Quests"))
+            end)
+            cachedMenuQuests = (ok and type(m) == "table") and m or nil
+        end
+        return cachedMenuQuests
+    end
+
+    local function findRepeatableNpcPrompt(entry)
+        local regs = Workspace:FindFirstChild("Map") and Workspace.Map:FindFirstChild("Regions")
+        local reg = regs and regs:FindFirstChild(entry.region)
+        local ppRoot = reg and reg:FindFirstChild("ProximityPrompts")
+        if ppRoot then
+            for _, subName in ipairs({ "QuestNPCs", "NPCs", "VisitingTrainers", "Bosses" }) do
+                local sub = ppRoot:FindFirstChild(subName)
+                local npc = sub and sub:FindFirstChild(entry.npc)
+                if npc then
+                    local pp = npc:FindFirstChildWhichIsA("ProximityPrompt", true)
+                    local pos = getModelPosition(npc)
+                    if pp and pos then return npc, pp, pos end
+                end
+            end
+        end
+        return nil, nil, nil
+    end
+
+    local function getCommissionMarkerPos(qName, qData)
+        local mq = getMenuQuestsMod()
+        if mq and type(mq.GetObjectiveMarkerPosition) == "function" then
+            local ok, pos = pcall(mq.GetObjectiveMarkerPosition, qName)
+            if ok and typeof(pos) == "Vector3" then return pos end
+        end
+        if type(qData) == "table" and type(qData.Tasks) == "table" then
+            for _, t in pairs(qData.Tasks) do
+                if type(t) == "table" and not t.Complete and type(t.Markers) == "table" then
+                    for _, mk in pairs(t.Markers) do
+                        if typeof(mk) == "Vector3" then return mk
+                        elseif type(mk) == "table" then
+                            if typeof(mk.Position) == "Vector3" then return mk.Position end
+                            if typeof(mk.TargetInstance) == "Instance" then
+                                local p = getModelPosition(mk.TargetInstance)
+                                if p then return p end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        return nil
+    end
+
+    local function findCommissionMob(refPos)
+        local ent = Workspace:FindFirstChild("Entities")
+        local hrp = getHRP()
+        if not ent or not hrp then return nil end
+        local myId = LocalPlayer.UserId
+        local best, bestScore = nil, math.huge
+        for _, m in ipairs(ent:GetChildren()) do
+            if isMobEntity(m) and (isEntityAlive(m) or isEntityDowned(m)) then
+                local priv = m:GetAttribute("QuestPrivateOwnerId")
+                if not (priv and priv ~= 0 and priv ~= myId) then
+                    local mPos = getModelPosition(m)
+                    if mPos then
+                        if priv == myId then return m end
+                        if not shouldSkipMobForFaction(m, false) then
+                            local mt = tostring(m:GetAttribute("MobType") or ""):lower()
+                            if not (mt:find("civilian") or mt:find("citizen") or mt:find("villager") or mt:find("wildhare") or mt:find("wilddeer") or mt:find("shorecrab")) then
+                                local dRef = refPos and (mPos - refPos).Magnitude or (mPos - hrp.Position).Magnitude
+                                if dRef <= 220 then
+                                    local sc = dRef + getFactionMobScoreAdjust(m)
+                                    if sc < bestScore then
+                                        bestScore = sc
+                                        best = m
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        return best
+    end
+
+    local lastCommAcceptAt = 0
+    local lastCommSkillAt = 0
+    spawnLoop("AutoRepeatableCommissions", function()
+        if not S.faction.autoRepeatable or S.story.enabled or S.ship.enabled or S.outpost.enabled or S.islandBoss.enabled then
+            if S.faction.repeatableStatus ~= "Idle" then
+                S.faction.repeatableStatus = "Idle"
+            end
+            task.wait(0.35)
+            return
+        end
+
+        local char = getChar()
+        local hrp = getHRP(char)
+        local hum = getHum(char)
+        if not char or not hrp or not hum or hum.Health <= 0 then
+            S.faction.repeatableStatus = "Waiting for character..."
+            task.wait(0.5)
+            return
+        end
+
+        local sd = getServerData()
+        local quests = sd.Quests or {}
+        local cooldowns = quests.RepeatableCooldowns or {}
+        local nowSrv = Workspace:GetServerTimeNow()
+        local qe = Remotes:FindFirstChild("QuestEvent")
+        local pa = Remotes:FindFirstChild("ProximityAction")
+        local mq = getMenuQuestsMod()
+
+        -- 1. Check if any tracked repeatable commission is active
+        local activeName, activeData, activeEntry = nil, nil, nil
+        for _, entry in ipairs(REPEATABLE_COMMISSIONS) do
+            local qd = quests[entry.quest]
+            if type(qd) == "table" then
+                activeName, activeData, activeEntry = entry.quest, qd, entry
+                break
+            end
+        end
+
+        -- 2. If active & Claimable -> claim immediately (and TP to NPC if needed)
+        if activeName and activeData then
+            if activeData.Tracked == false and qe then
+                pcall(function() qe:FireServer("Track", activeName, true) end)
+            end
+            local sum = activeData.TaskSummary or {}
+            local isReady = activeData.Claimable == true
+                or (tonumber(sum.Amount) and tonumber(sum.Amount) > 0 and (tonumber(sum.Progress) or 0) >= tonumber(sum.Amount))
+
+            if isReady then
+                S.faction.repeatableStatus = "Claiming: " .. activeName
+                if mq and type(mq.ClaimQuestFromNPC) == "function" then
+                    pcall(mq.ClaimQuestFromNPC, activeName)
+                end
+                if qe then
+                    pcall(function() qe:FireServer("Claim", activeName) end)
+                end
+                task.wait(0.45)
+                local checkQ = getServerData().Quests
+                if not (checkQ and checkQ[activeName]) then
+                    S.faction.repeatableClaimed = (S.faction.repeatableClaimed or 0) + 1
+                    S.faction.repeatableStatus = "Claimed " .. activeName .. " (#" .. S.faction.repeatableClaimed .. ")"
+                    task.wait(0.35)
+                    return
+                end
+                -- Move to NPC and retry claim if server requires proximity
+                local _, pp, npcPos = findRepeatableNpcPrompt(activeEntry)
+                local dest = npcPos or activeEntry.fallbackPos
+                if dest and (hrp.Position - dest).Magnitude > 14 then
+                    moveToCFrame(CFrame.new(dest + Vector3.new(0, 3, 4)), true)
+                    task.wait(0.6)
+                end
+                if mq and type(mq.ClaimQuestFromNPC) == "function" then
+                    pcall(mq.ClaimQuestFromNPC, activeName)
+                end
+                if qe then pcall(function() qe:FireServer("Claim", activeName) end) end
+                if pp and type(fireproximityprompt) == "function" then
+                    pcall(fireproximityprompt, pp)
+                end
+                task.wait(0.6)
+                return
+            end
+
+            -- 3. Active & In-Progress -> move to objective marker, interact/reach or under-farm mobs
+            local mPos = getCommissionMarkerPos(activeName, activeData)
+            if type(activeData.Tasks) == "table" and qe then
+                for tName, t in pairs(activeData.Tasks) do
+                    if type(t) == "table" and not t.Complete then
+                        local tType = tostring(t.Type or "")
+                        if tType == "ReachedLocation" and mPos then
+                            S.faction.repeatableStatus = activeName .. ": Reaching spot..."
+                            moveToCFrame(CFrame.new(mPos + Vector3.new(0, 3, 0)), true)
+                            task.wait(0.25)
+                            pcall(function() qe:FireServer("ReachedLocation", activeName, tName) end)
+                            task.wait(0.4)
+                            return
+                        end
+                    end
+                end
+            end
+
+            -- Check nearby QuestProps prompt near marker first
+            local qpFolder = Workspace:FindFirstChild("QuestProps")
+            if qpFolder and mPos and type(fireproximityprompt) == "function" then
+                for _, d in ipairs(qpFolder:GetDescendants()) do
+                    if d:IsA("ProximityPrompt") and d.Enabled then
+                        local p = getModelPosition(d.Parent)
+                        if p and (p - mPos).Magnitude <= 100 then
+                            S.faction.repeatableStatus = activeName .. ": Collecting prop..."
+                            moveToCFrame(CFrame.new(p + Vector3.new(0, 2.5, 2)), true)
+                            task.wait(0.2)
+                            pcall(fireproximityprompt, d)
+                            task.wait(0.45)
+                            return
+                        end
+                    end
+                end
+            end
+
+            local mob = findCommissionMob(mPos)
+            if not mob and mPos and (hrp.Position - mPos).Magnitude > 30 then
+                S.faction.repeatableStatus = activeName .. ": Moving to area..."
+                moveToCFrame(CFrame.new(mPos + Vector3.new(0, 6, 0)), true)
+                task.wait(0.5)
+                mob = findCommissionMob(mPos)
+            end
+
+            if mob and mob.Parent then
+                local mobPos = getModelPosition(mob)
+                if mobPos then
+                    if mob:GetAttribute("ServerState") == "Unconscious" then
+                        S.faction.repeatableStatus = activeName .. ": Executing..."
+                        moveToCFrame(CFrame.new(mobPos + Vector3.new(0, 2.2, 2.0)), true)
+                        fireCharRemote("Execute")
+                        task.wait(0.2)
+                        return
+                    end
+                    S.faction.repeatableStatus = string.format("%s (%s/%s)", activeName, tostring(sum.Progress or 0), tostring(sum.Amount or 1))
+                    if S._ensureWeaponEquipped then pcall(S._ensureWeaponEquipped, char) end
+                    local belowCF = CFrame.lookAt(mobPos - Vector3.new(0, 8.2, 0), mobPos, -Vector3.zAxis)
+                    hrp.AssemblyLinearVelocity = Vector3.zero
+                    hrp.AssemblyAngularVelocity = Vector3.zero
+                    hrp.CFrame = belowCF
+                    local equipped = char:GetAttribute("Equipped") == true
+                    if equipped then
+                        fireCharRemote("Toolbar", "Attack", true, false, false)
+                        task.wait(0.05)
+                        fireCharRemote("Toolbar", "M1", false)
+                    else
+                        fireCharRemote("Attack", true, false, false, nil, false, nil, nil)
+                        task.wait(0.05)
+                        fireCharRemote("Attack", false)
+                    end
+                    if os.clock() - lastCommSkillAt >= 1.5 and S._useSkills then
+                        lastCommSkillAt = os.clock()
+                        pcall(S._useSkills)
+                    end
+                    task.wait(0.1)
+                    return
+                end
+            end
+
+            S.faction.repeatableStatus = activeName .. ": Waiting target..."
+            task.wait(0.45)
+            return
+        end
+
+        -- 4. No active commission -> pick next off-cooldown commission & accept via RepeatableQuestStart
+        local chosen = nil
+        local soonestCd = math.huge
+        for _, entry in ipairs(REPEATABLE_COMMISSIONS) do
+            local cdEnd = tonumber(cooldowns[entry.quest]) or 0
+            if cdEnd <= nowSrv then
+                chosen = entry
+                break
+            else
+                soonestCd = math.min(soonestCd, cdEnd - nowSrv)
+            end
+        end
+
+        if not chosen then
+            local rem = math.max(1, math.floor(soonestCd))
+            S.faction.repeatableStatus = string.format("All on CD (next in %dm %ds)", math.floor(rem / 60), rem % 60)
+            task.wait(2.0)
+            return
+        end
+
+        local _, pp, npcPos = findRepeatableNpcPrompt(chosen)
+        if not pp or not npcPos then
+            S.faction.repeatableStatus = "TP -> " .. chosen.npc .. " (" .. chosen.region .. ")"
+            moveToCFrame(CFrame.new(chosen.fallbackPos + Vector3.new(0, 4, 4)), true)
+            task.wait(1.3)
+            _, pp, npcPos = findRepeatableNpcPrompt(chosen)
+        end
+
+        if pp and npcPos then
+            if (hrp.Position - npcPos).Magnitude > 14 then
+                moveToCFrame(CFrame.new(npcPos + Vector3.new(0, 3, 4), npcPos), true)
+                task.wait(0.3)
+            end
+            if pa and (os.clock() - lastCommAcceptAt >= 1.8) then
+                lastCommAcceptAt = os.clock()
+                S.faction.repeatableStatus = "Accepting: " .. chosen.quest
+                pcall(function() pa:FireServer("RepeatableQuestStart", pp, chosen.quest) end)
+                task.wait(0.8)
+            else
+                task.wait(0.3)
+            end
+        else
+            S.faction.repeatableStatus = "Waiting NPC: " .. chosen.npc
+            task.wait(1.2)
+        end
+    end)
+end
+
+local function getAvailableMobTypes()
+    local seen, list = {}, {}
+    local ent = Workspace:FindFirstChild("Entities")
+    if ent then
+        for _, m in ipairs(ent:GetChildren()) do
+            if isMobEntity(m) then
+                local mt = m:GetAttribute("MobType") or m.Name
+                if not seen[mt] then
+                    seen[mt] = true
+                    table.insert(list, mt)
+                end
+            end
+        end
+    end
+    table.sort(list)
+    if #list == 0 then
+        list = { "GoaThug", "GoaFarmlandPirate", "BanditBrute", "PlayerNPC" }
+    end
+    return list
+end
+
+local function getRegionList()
+    local list = {}
+    local regions = Workspace:FindFirstChild("Map") and Workspace.Map:FindFirstChild("Regions")
+    if regions then
+        for _, r in ipairs(regions:GetChildren()) do
+            table.insert(list, r.Name)
+        end
+    end
+    table.sort(list)
+    return list
+end
+
+local function getRegionPosition(regionName)
+    local regions = Workspace:FindFirstChild("Map") and Workspace.Map:FindFirstChild("Regions")
+    local r = regions and regions:FindFirstChild(regionName)
+    return r and getModelPosition(r) or nil
+end
+
+local function getQuestNPCList()
+    local list = {}
+    local regions = Workspace:FindFirstChild("Map") and Workspace.Map:FindFirstChild("Regions")
+    if regions then
+        for _, r in ipairs(regions:GetChildren()) do
+            local pp = r:FindFirstChild("ProximityPrompts")
+            local qn = pp and pp:FindFirstChild("QuestNPCs")
+            if qn then
+                for _, npc in ipairs(qn:GetChildren()) do
+                    table.insert(list, r.Name .. " | " .. npc.Name)
+                end
+            end
+        end
+    end
+    table.sort(list)
+    return list
+end
+
+local function findQuestNPC(entry)
+    if type(entry) ~= "string" then return nil end
+    local regionName, npcName = entry:match("^(.-) | (.+)$")
+    if not regionName or not npcName then return nil end
+    local regions = Workspace:FindFirstChild("Map") and Workspace.Map:FindFirstChild("Regions")
+    local r = regions and regions:FindFirstChild(regionName)
+    local pp = r and r:FindFirstChild("ProximityPrompts")
+    local qn = pp and pp:FindFirstChild("QuestNPCs")
+    return qn and qn:FindFirstChild(npcName) or nil
+end
+
+local function getFastTravelDests()
+    local list = {}
+    local ft = LocalPlayer.PlayerGui:FindFirstChild("FastTravel")
+    local cont = ft and ft:FindFirstChild("Container", true)
+    if cont then
+        for _, ch in ipairs(cont:GetChildren()) do
+            if ch:IsA("GuiButton") then
+                table.insert(list, ch.Name)
+            end
+        end
+    end
+    table.sort(list)
+    if #list == 0 then
+        list = { "Spawn Island", "Alabasta", "Marine Outpost", "Skypiea", "Thriller Bark" }
+    end
+    return list
+end
+
+local function getQuestTargetPosition()
+    local sd = getServerData()
+    local quests = sd.Quests
+    if type(quests) ~= "table" then return nil, nil end
+    for qName, qData in pairs(quests) do
+        if type(qData) == "table" and qName ~= "CompletedQuests" and qName ~= "RepeatableCooldowns" then
+            if qData.Tracked and qData.ActiveTask and type(qData.Tasks) == "table" then
+                local taskData = qData.Tasks[qData.ActiveTask]
+                if taskData and type(taskData.Markers) == "table" and taskData.Markers[1] then
+                    local mk = taskData.Markers[1]
+                    local vec = parseVector3(mk.Position)
+                    if vec then
+                        return vec, qName
+                    elseif typeof(mk.TargetInstance) == "Instance" then
+                        local pos = getModelPosition(mk.TargetInstance)
+                        if pos then return pos, qName end
+                    end
+                end
+            end
+        end
+    end
+    return nil, nil
+end
+
+local function isBossEntity(m)
+    if not m or not isMobEntity(m) then return false end
+    if m:GetAttribute("BossFatigueMax") ~= nil or m:GetAttribute("BossShares") ~= nil then
+        return true
+    end
+    local mt = tostring(m:GetAttribute("MobType") or ""):lower()
+    local nm = tostring(m.Name or ""):lower()
+    local ti = tostring(m:GetAttribute("Title") or ""):lower()
+    local ig = tostring(m:GetAttribute("IngameName") or ""):lower()
+    if mt:find("boss") or nm:find("boss") or ti:find("boss") or mt:find("stylemaster")
+        or mt:find("banditking") or mt:find("incidious") or mt:find("axe hand") or mt:find("arlong")
+        or mt:find("smoker") or mt:find("crocodile") or mt:find("warlord") or mt:find("priest")
+        or ig:find("morgan") or ig:find("arlong") or ig:find("smoker") or ig:find("kesh")
+        or ig:find("bandit king") or ig:find("white hunter") or ig:find("last blade")
+        or ig:find("incidious") or ig:find("crocodile") or ig:find("hassan")
+        or ig:find("velis") or ig:find("harrow") or ig:find("enel") or ig:find("moria") then
+        return true
+    end
+    return false
+end
+
+local function getAvailableBosses()
+    local list, seen = { "Any Nearest Boss" }, {}
+    local ent = Workspace:FindFirstChild("Entities")
+    if ent then
+        for _, m in ipairs(ent:GetChildren()) do
+            if isBossEntity(m) and isEntityAlive(m) then
+                local label = tostring(m:GetAttribute("IngameName") or m:GetAttribute("MobType") or m.Name)
+                if not seen[label] then
+                    seen[label] = true
+                    table.insert(list, label)
+                end
+            end
+        end
+    end
+    return list
+end
+
+local isForeignPrivateMob
+do
+    local cachedInitiationIsolation = nil
+    local function getInitiationIsolationModule()
+        if cachedInitiationIsolation == false then return nil end
+        if cachedInitiationIsolation then return cachedInitiationIsolation end
+        local ok, mod = pcall(function()
+            return require(ReplicatedStorage:WaitForChild("Modules"):WaitForChild("Shared"):WaitForChild("InitiationIsolation"))
+        end)
+        if ok and type(mod) == "table" then
+            cachedInitiationIsolation = mod
+            return mod
+        end
+        cachedInitiationIsolation = false
+        return nil
+    end
+
+    isForeignPrivateMob = function(m)
+        if not m then return false end
+        local priv = m:GetAttribute("QuestPrivateOwnerId")
+        if not priv or priv == 0 or priv == LocalPlayer.UserId then
+            return false
+        end
+        local iso = getInitiationIsolationModule()
+        if iso and type(iso.IsForeignNpc) == "function" then
+            local ok, res = pcall(iso.IsForeignNpc, LocalPlayer, m)
+            if ok then return res == true end
+        end
+        if m:GetAttribute("QuestPrivateSolo") == true then return true end
+        local myParty = LocalPlayer:GetAttribute("PartyId")
+        local ownerPlr = Players:GetPlayerByUserId(priv)
+        if myParty ~= nil and ownerPlr and ownerPlr:GetAttribute("PartyId") == myParty then
+            return false
+        end
+        return true
+    end
+end
+
+local function findFarmTarget()
+    local hrp = getHRP()
+    if not hrp then return nil end
+    local ent = Workspace:FindFirstChild("Entities")
+    if not ent then return nil end
+
+    local best, bestScore = nil, math.huge
+    local myId = LocalPlayer.UserId
+    local bossPriority = S.farm.autoBoss == true
+    local mode = bossPriority and "Bosses Only" or S.farm.mode
+    local qPos = (mode == "Quest Target") and getQuestTargetPosition() or nil
+    local maxRange = S.farm.maxRange or 50
+    local enforceRange = (not bossPriority) and (mode == "Nearest Mob" or mode == "Specific Mob") and (maxRange < 1500)
+
+    for _, m in ipairs(ent:GetChildren()) do
+        if isMobEntity(m) and isEntityAlive(m) then
+            local priv = m:GetAttribute("QuestPrivateOwnerId")
+            local skip = false
+            if S.farm.ignoreOthersPrivate and isForeignPrivateMob(m) then
+                skip = true
+            end
+            if not skip and mode ~= "Specific Mob" and mode ~= "Bosses Only" and S._faction.shouldSkipMob(m, false) then
+                skip = true
+            end
+            if not skip and mode == "Specific Mob" and S.farm.specificMob ~= "" then
+                local mt = m:GetAttribute("MobType") or m.Name
+                if mt ~= S.farm.specificMob then
+                    skip = true
+                end
+            elseif not skip and mode == "Bosses Only" then
+                if not isBossEntity(m) then
+                    skip = true
+                elseif bossPriority and S.farm.specificBoss and S.farm.specificBoss ~= "" and S.farm.specificBoss ~= "Any Nearest Boss" then
+                    local label = tostring(m:GetAttribute("IngameName") or m:GetAttribute("MobType") or m.Name)
+                    if label ~= S.farm.specificBoss then
+                        skip = true
+                    end
+                end
+            end
+
+            if not skip then
+                local mPos = getModelPosition(m)
+                if mPos then
+                    local dist = (mPos - hrp.Position).Magnitude
+                    if enforceRange and dist > maxRange then
+                        skip = true
+                    end
+                    if not skip then
+                        local score = dist + S._faction.mobScoreAdjust(m)
+                        if S.farm.prioritizeOwnPrivate and priv == myId then
+                            score = score - 10000
+                        end
+                        if mode == "Quest Target" and qPos then
+                            score = (mPos - qPos).Magnitude + S._faction.mobScoreAdjust(m) + (priv == myId and -10000 or 0)
+                        end
+                        if score < bestScore then
+                            bestScore = score
+                            best = m
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return best
+end
+
+-- ============================================================================
+-- UNIFIED COMBAT & AUTO FARM / BOSS LOOP (SHARED POSITION & COMBAT SETTINGS)
+-- ============================================================================
+local currentFarmTarget = nil
+local lastSkillCastAt = 0
+local bossMissingSince = nil
+local bossHopRequested = false
+
+local function computeFarmTargetCF(target)
+    if not target or not target.Parent then return nil end
+    local tHrp = target:FindFirstChild("HumanoidRootPart")
+    local tPos = tHrp and tHrp.Position or getModelPosition(target)
+    if not tPos then return nil end
+
+    local d = S.farm.distance or 8
+    local lookDir = tHrp and tHrp.CFrame.LookVector or Vector3.zAxis
+    local horiz = Vector3.new(lookDir.X, 0, lookDir.Z)
+    local dir = horiz.Magnitude > 0.01 and horiz.Unit or Vector3.zAxis
+    local goalPos
+    if S.farm.positionMode == "Above" then
+        goalPos = tPos + Vector3.new(0, d, 0)
+        return CFrame.lookAt(goalPos, tPos, dir)
+    elseif S.farm.positionMode == "Below" then
+        goalPos = tPos + Vector3.new(0, -d, 0)
+        return CFrame.lookAt(goalPos, tPos, -dir)
+    else
+        goalPos = tPos - dir * d
+        return CFrame.lookAt(goalPos, Vector3.new(tPos.X, goalPos.Y, tPos.Z))
+    end
+end
+
+local function useToolbarSkills()
+    local inv = ClientData and ClientData.Inventory
+    if not inv or type(inv.Toolbar) ~= "table" or type(inv.Items) ~= "table" then return end
+    local tbRemote = getCharRemote("Toolbar")
+    if not tbRemote then return end
+
+    for _, itemId in pairs(inv.Toolbar) do
+        if type(itemId) == "string" then
+            local item = inv.Items[itemId]
+            if type(item) == "table" and item.Type == "Skill" then
+                pcall(function()
+                    tbRemote:FireServer("Equip", itemId, false, nil, false, false)
+                    task.wait(0.06)
+                    tbRemote:FireServer("Released", itemId, false)
+                end)
+                task.wait(0.1)
+            end
+        end
+    end
+
+    local sd = getServerData()
+    if sd.Mastery and sd.Mastery.Fruit then
+        for _, key in ipairs({ "Z", "X", "C" }) do
+            pcall(function()
+                tbRemote:FireServer("FruitKey", key, "Tap", false, nil, false)
+            end)
+        end
+    end
+end
+
+-- Shared weapon-unsheathe helper (checks WeaponInHand + 1.5s cooldown so it NEVER toggles sheathe/unsheathe!)
+S._lastWeaponToggleAt = 0
+function S._ensureWeaponEquipped(char)
+    if not char then return end
+    if char:GetAttribute("WeaponInHand") == true then return end
+    if os.clock() - (S._lastWeaponToggleAt or 0) < 1.5 then return end
+    local inv = ClientData and ClientData.Inventory
+    local eq = inv and inv.Equipment
+    if eq and (eq.Weapon1 or eq.Weapon2 or eq.Weapon3) then
+        S._lastWeaponToggleAt = os.clock()
+        fireCharRemote("Weapon")
+        task.wait(0.18)
+    end
+end
+
+-- Shared combat execution used by Auto Farm, Auto Boss, and Auto Main Story
+local function executeCombatRotation(char, forceSkills)
+    if not char then return end
+    local st = char:GetAttribute("ServerState")
+    local canAct = (os.clock() >= (S.parry.parryingUntil or 0))
+        and (st == nil or st == "Idle" or st == "Dashing" or st == "Sprinting")
+    if not canAct then return end
+
+    if S.farm.autoEquipWeapon then
+        S._ensureWeaponEquipped(char)
+    end
+
+    local equipped = char:GetAttribute("Equipped") == true
+    if S.farm.autoM1 then
+        if equipped then
+            fireCharRemote("Toolbar", "Attack", true, false, false)
+            task.wait(0.05)
+            fireCharRemote("Toolbar", "M1", false)
+        else
+            fireCharRemote("Attack", true, false, false, nil, false, nil, nil)
+            task.wait(0.05)
+            fireCharRemote("Attack", false)
+        end
+    end
+
+    if S.farm.autoCritical then
+        fireCharRemote("Critical", true)
+        task.wait(0.05)
+        fireCharRemote("Critical", false)
+    end
+
+    if S.farm.autoExecute or (S._faction.isMarine() and S.faction.autoArrestDownedPirates) then
+        local ent = Workspace:FindFirstChild("Entities")
+        local myHrp = getHRP(char)
+        if ent and myHrp then
+            for _, m in ipairs(ent:GetChildren()) do
+                local st = m:GetAttribute("ServerState")
+                if st == "Unconscious" or st == "KnockedDown" then
+                    local mp = getModelPosition(m)
+                    if mp and (mp - myHrp.Position).Magnitude <= 14 then
+                        if isMobEntity(m) and S.farm.autoExecute and S._faction.isSafeToExecute(m) then
+                            fireCharRemote("Execute")
+                            break
+                        elseif S._faction.canArrestDownedPirate(m) then
+                            if LocalPlayer:GetAttribute("MarineTakedownJail") ~= true then
+                                S._faction.syncTakedownSetting(true)
+                            end
+                            fireCharRemote("Execute")
+                            break
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    if (S.farm.autoSkills or forceSkills) and (os.clock() - lastSkillCastAt >= (S.farm.skillInterval or 1.4)) then
+        lastSkillCastAt = os.clock()
+        useToolbarSkills()
+    end
+end
+
+spawnLoop("AutoFarm", function()
+    local farmingActive = (S.farm.enabled or S.farm.autoBoss) and not S.story.enabled and not S.mission.enabled and not S.outpost.enabled and not S.ship.enabled and not S.islandBoss.enabled
+    if not farmingActive then
+        if currentFarmTarget then
+            currentFarmTarget = nil
+            if not S.story.enabled and not S.mission.enabled and not S.outpost.enabled and not S.ship.enabled and not S.islandBoss.enabled then cancelMove() end
+        end
+        task.wait(0.2)
+        return
+    end
+
+    local char = getChar()
+    local hrp = getHRP(char)
+    local hum = getHum(char)
+    if not hrp or not hum or hum.Health <= 0 then
+        currentFarmTarget = nil
+        S.farm.healingNow = false
+        task.wait(0.3)
+        return
+    end
+
+    -- Heal In Sky (hold safely 140 studs above current position until HP recovers >= 85%)
+    if S.farm.healInSky and hum.MaxHealth > 0 then
+        local hpPct = (hum.Health / hum.MaxHealth) * 100
+        if hpPct <= (S.farm.healThreshold or 35) then
+            S.farm.healingNow = true
+        elseif S.farm.healingNow and hpPct >= 85 then
+            S.farm.healingNow = false
+        end
+        if S.farm.healingNow then
+            cancelMove()
+            local skyPos = Vector3.new(hrp.Position.X, math.max(hrp.Position.Y, 260), hrp.Position.Z)
+            if (hrp.Position.Y < 240) then
+                skyPos = hrp.Position + Vector3.new(0, 145, 0)
+            end
+            hrp.AssemblyLinearVelocity = Vector3.zero
+            hrp.CFrame = CFrame.new(skyPos)
+            task.wait(0.25)
+            return
+        end
+    else
+        S.farm.healingNow = false
+    end
+
+    local keepCurrent = currentFarmTarget and (
+        isEntityAlive(currentFarmTarget)
+        or (S.farm.autoExecute and isEntityDowned(currentFarmTarget))
+    )
+    if not keepCurrent then
+        currentFarmTarget = findFarmTarget()
+    elseif isEntityAlive(currentFarmTarget) then
+        local better = findFarmTarget()
+        if better and better ~= currentFarmTarget then
+            currentFarmTarget = better
+        end
+    end
+
+    if not currentFarmTarget then
+        local qPos = (not S.farm.autoBoss and S.farm.mode == "Quest Target") and getQuestTargetPosition() or nil
+        if qPos and (hrp.Position - qPos).Magnitude > 20 then
+            moveToCFrame(CFrame.new(qPos + Vector3.new(0, 6, 0)))
+        elseif moveState.active then
+            cancelMove()
+        end
+        if S.farm.autoBoss and S.farm.bossServerHop and not bossHopRequested then
+            bossMissingSince = bossMissingSince or os.clock()
+            if os.clock() - bossMissingSince >= 6.0 then
+                bossHopRequested = true
+                if S.library then S.library:Notify("Boss not found — hopping servers...", 3) end
+                hopToPublicServer()
+            end
+        else
+            bossMissingSince = nil
+        end
+        task.wait(0.25)
+        return
+    end
+    bossMissingSince = nil
+    bossHopRequested = false
+
+    -- If current target was knocked Unconscious (20s max wakeup in Nov 27 patch), close in and Execute immediately
+    if S.farm.autoExecute and currentFarmTarget:GetAttribute("ServerState") == "Unconscious" then
+        cancelMove()
+        local tPos = getModelPosition(currentFarmTarget)
+        if tPos then
+            moveToCFrame(CFrame.new(tPos + Vector3.new(0, 2.2, 2.0)), true)
+            fireCharRemote("Execute")
+        end
+        task.wait(0.2)
+        return
+    end
+
+    -- Continuous follower: Far (> tpThreshold) = Instant TP, Close (<= tpThreshold) = Smooth Tween
+    if not moveState.active or not moveState.continuous then
+        followTargetGetter(function()
+            if not (S.farm.enabled or S.farm.autoBoss) or S.story.enabled or S.mission.enabled or S.outpost.enabled or S.ship.enabled or S.islandBoss.enabled or not currentFarmTarget then return nil end
+            return computeFarmTargetCF(currentFarmTarget)
+        end)
+    end
+
+    local tPos = getModelPosition(currentFarmTarget)
+    if tPos and (hrp.Position - tPos).Magnitude <= ((S.farm.distance or 8) + 8) then
+        executeCombatRotation(char, false)
+    end
+
+    task.wait(0.12)
+end)
+
+-- ============================================================================
+-- MULTI-LAYER PRO AUTO PARRY, AUTO DODGE & QTE ENGINE (5 LAYERS)
+-- ============================================================================
+local lastDefendGlobal = 0
+local lastDefendByAttacker = setmetatable({}, { __mode = "k" })
+
+local function faceAttacker(attacker)
+    if not S.parry.autoFace or not attacker then return end
+    local hrp = getHRP()
+    local aPos = getModelPosition(attacker)
+    if hrp and aPos then
+        local flat = Vector3.new(aPos.X, hrp.Position.Y, aPos.Z)
+        if (flat - hrp.Position).Magnitude > 0.5 then
+            hrp.CFrame = CFrame.lookAt(hrp.Position, flat)
+        end
+    end
+end
+
+local function isAttackerInRange(attacker, maxRange)
+    if not attacker or attacker == getChar() then return false end
+    local hrp = getHRP()
+    local aPos = getModelPosition(attacker)
+    if not hrp or not aPos then return false end
+    return (aPos - hrp.Position).Magnitude <= (maxRange or S.parry.range or 28)
+end
+
+local function isAttackerFacingMe(attacker, closeBypass)
+    if not attacker then return true end
+    local hrp = getHRP()
+    local aHrp = attacker:IsA("Model") and attacker:FindFirstChild("HumanoidRootPart") or nil
+    if not hrp or not aHrp then return true end
+    local delta = hrp.Position - aHrp.Position
+    if delta.Magnitude <= (closeBypass or 9.5) then return true end
+    local horiz = Vector3.new(delta.X, 0, delta.Z)
+    local look = Vector3.new(aHrp.CFrame.LookVector.X, 0, aHrp.CFrame.LookVector.Z)
+    if horiz.Magnitude < 0.01 or look.Magnitude < 0.01 then return true end
+    return horiz.Unit:Dot(look.Unit) >= 0.3
+end
+
+local function executeDefense(actionType, attacker, sourceLabel)
+    if not S.live or S.unloading or not S.parry.autoParry then return false end
+    local char = getChar()
+    local hum = getHum(char)
+    if not char or not hum or hum.Health <= 0 then return false end
+    local st = char:GetAttribute("ServerState")
+    if st == "Stunned" or st == "PostureBroken" or st == "KnockedDown" or st == "Unconscious" or st == "Dying" then
+        return false
+    end
+
+    local now = os.clock()
+    if now - lastDefendGlobal < 0.22 then return false end
+    if attacker then
+        local prev = lastDefendByAttacker[attacker]
+        if prev and (now - prev) < 0.32 then return false end
+        lastDefendByAttacker[attacker] = now
+    end
+    lastDefendGlobal = now
+
+    local holdSec = math.clamp((S.parry.holdMs or 130) / 1000, 0.06, 0.35)
+    S.parry.parryingUntil = now + holdSec + 0.12
+    S.parry.lastSource = tostring(sourceLabel or actionType)
+
+    if actionType == "Dodge" then
+        if not S.parry.autoDodgeUnparryable then return false end
+        S.parry.dodgeCount = S.parry.dodgeCount + 1
+        if not fireCharRemote("Dodge") then
+            fireCharRemote("Dash", false)
+        end
+        return true
+    end
+
+    faceAttacker(attacker)
+    S.parry.parryCount = S.parry.parryCount + 1
+    fireCharRemote("Block", true)
+    task.delay(holdSec, function()
+        if S.live and not S.unloading then
+            fireCharRemote("Block", false)
+        end
+    end)
+    return true
+end
+
+local function scheduleDefense(delaySec, actionType, attacker, sourceLabel, maxRange)
+    task.spawn(function()
+        if delaySec and delaySec > 0 then
+            task.wait(delaySec)
+        end
+        if not S.live or S.unloading or not S.parry.autoParry then return end
+        if attacker and maxRange and not isAttackerInRange(attacker, maxRange) then return end
+        executeDefense(actionType, attacker, sourceLabel)
+    end)
+end
+
+-- Layer 1: Direct CharacterEffects Hook (WhiteHighlight, TelegraphGlint, Orange/Crimson/Blue/Red)
+local function installCharacterEffectsHook()
+    local mod = ReplicatedStorage:FindFirstChild("Modules")
+        and ReplicatedStorage.Modules:FindFirstChild("Effects")
+        and ReplicatedStorage.Modules.Effects:FindFirstChild("CharacterEffects")
+    if not mod then return end
+    local ok, CE = pcall(require, mod)
+    if not ok or type(CE) ~= "table" then return end
+    if S.hookedCE then return end
+
+    local orig = {}
+    S.hookedCE = { mod = CE, orig = orig }
+
+    local function wrap(name, handler)
+        if type(CE[name]) ~= "function" then return end
+        orig[name] = CE[name]
+        CE[name] = function(model, a2, a3, a4, ...)
+            if S.live and not S.unloading and S.parry.autoParry and S.parry.parryEffects then
+                pcall(handler, model, a2, a3, a4)
+            end
+            return orig[name](model, a2, a3, a4, ...)
+        end
+    end
+
+    wrap("WhiteHighlight", function(model, duration)
+        if isAttackerInRange(model, S.parry.range) then
+            local dur = type(duration) == "number" and duration or 0.35
+            local waitSec = math.clamp(dur * 0.25 + (S.parry.reactionDelayMs or 35) / 1000, 0, 0.45)
+            scheduleDefense(waitSec, "Block", model, "WhiteFlash", S.parry.range + 6)
+        end
+    end)
+
+    wrap("TelegraphGlint", function(model, a2)
+        if isAttackerInRange(model, S.parry.range) then
+            local waitSec = math.max(0, (S.parry.reactionDelayMs or 35) / 1000)
+            scheduleDefense(waitSec, "Block", model, "TelegraphGlint", S.parry.range + 6)
+        end
+    end)
+
+    wrap("OrangeHighlight", function(model, duration)
+        if isAttackerInRange(model, S.parry.range) then
+            local act = S.parry.parryOrange and "Block" or "Dodge"
+            local dur = type(duration) == "number" and duration or 0.4
+            local waitSec = math.clamp(dur * 0.25 + (S.parry.reactionDelayMs or 35) / 1000, 0, 0.45)
+            scheduleDefense(waitSec, act, model, "OrangeFlash", S.parry.range + 6)
+        end
+    end)
+
+    wrap("CrimsonHighlight", function(model, duration)
+        if isAttackerInRange(model, S.parry.range) then
+            local waitSec = math.max(0, (S.parry.reactionDelayMs or 35) / 1000)
+            scheduleDefense(waitSec, "Dodge", model, "CrimsonUnparry", S.parry.range + 6)
+        end
+    end)
+
+    wrap("BlueHighlight", function(model, duration)
+        if isAttackerInRange(model, S.parry.range) then
+            local waitSec = math.max(0, (S.parry.reactionDelayMs or 35) / 1000)
+            scheduleDefense(waitSec, "Dodge", model, "BlueGrab", S.parry.range + 6)
+        end
+    end)
+
+    wrap("RedExclaim", function(model)
+        if isAttackerInRange(model, S.parry.range) then
+            scheduleDefense(0.03, "Dodge", model, "RedExclaim", S.parry.range + 6)
+        end
+    end)
+
+    wrap("RedHighlight", function(model)
+        if isAttackerInRange(model, S.parry.range) then
+            scheduleDefense(0.03, "Dodge", model, "RedFlash", S.parry.range + 6)
+        end
+    end)
+end
+installCharacterEffectsHook()
+
+-- Layer 2 & Layer 3: Entity Telegraph Attribute & Melee ServerState Watcher
+local watchedEntities = setmetatable({}, { __mode = "k" })
+
+local function watchEntityForParry(model)
+    if not model or model == getChar() or watchedEntities[model] then return end
+    if not model:IsA("Model") then return end
+    watchedEntities[model] = true
+
+    -- Layer 2: GroundTelegraph attributes (TelegraphFlashAt / TelegraphKind)
+    addConn(model:GetAttributeChangedSignal("TelegraphFlashAt"):Connect(function()
+        if not S.live or S.unloading or not S.parry.autoParry or not S.parry.parryTelegraph then return end
+        local flashAt = model:GetAttribute("TelegraphFlashAt")
+        if type(flashAt) ~= "number" then return end
+        local gtRange = tonumber(model:GetAttribute("GroundTelegraphRange")) or 0
+        local checkRange = math.max(S.parry.range or 28, gtRange + 10)
+        if not isAttackerInRange(model, checkRange) then return end
+
+        local kind = tostring(model:GetAttribute("TelegraphKind") or "Parryable")
+        local act = "Block"
+        if kind == "Unparryable" or kind == "Grab" then
+            act = "Dodge"
+        elseif (kind == "Guardbreak" or kind == "Unblockable") and not S.parry.parryOrange then
+            act = "Dodge"
+        end
+        local waitSec = math.clamp((flashAt - Workspace:GetServerTimeNow()) - ((S.parry.leadMs or 65) / 1000), 0, 1.5)
+        scheduleDefense(waitSec, act, model, "Telegraph:" .. kind, checkRange + 6)
+    end))
+
+    -- Layer 3: Regular M1 / Critical / Skill melee swing detector
+    addConn(model:GetAttributeChangedSignal("ServerState"):Connect(function()
+        if not S.live or S.unloading or not S.parry.autoParry or not S.parry.parryMelee then return end
+        local state = model:GetAttribute("ServerState")
+        if state ~= "Attacking" and state ~= "CriticalAttacking" and state ~= "Skill" then return end
+        if not isEntityAlive(model) then return end
+        local mRange = S.parry.meleeRange or 16
+        if not isAttackerInRange(model, mRange) then return end
+        if not isAttackerFacingMe(model, 9.5) then return end
+
+        local windupMs = (state == "CriticalAttacking") and (S.parry.critWindupMs or 230)
+            or (state == "Skill" and (S.parry.critWindupMs or 230) * 0.85 or (S.parry.m1WindupMs or 115))
+        scheduleDefense(math.max(0, windupMs / 1000), "Block", model, "Melee:" .. state, mRange + 5)
+    end))
+end
+
+local entFolderForParry = Workspace:FindFirstChild("Entities")
+if entFolderForParry then
+    for _, child in ipairs(entFolderForParry:GetChildren()) do
+        watchEntityForParry(child)
+    end
+    addConn(entFolderForParry.ChildAdded:Connect(function(child)
+        if S.live and not S.unloading then
+            watchEntityForParry(child)
+        end
+    end))
+end
+
+-- Layer 4: ParryTrainer Remote Listener (Exact ImpactAt / PressFrom window)
+local parryTrainerRemote = Remotes:FindFirstChild("ParryTrainer")
+if parryTrainerRemote and parryTrainerRemote:IsA("RemoteEvent") then
+    addConn(parryTrainerRemote.OnClientEvent:Connect(function(kind, payload)
+        if not S.live or S.unloading or not S.parry.autoParry then return end
+        if kind == "Threat" and type(payload) == "table" then
+            local now = Workspace:GetServerTimeNow()
+            local targetTime = payload.PressFrom or (payload.ImpactAt and (payload.ImpactAt - ((S.parry.leadMs or 65) / 1000)))
+            local waitSec = targetTime and math.clamp(targetTime - now, 0, 1.5) or 0.03
+            local act = (payload.Parryable == false) and "Dodge" or "Block"
+            scheduleDefense(waitSec, act, nil, "ParryTrainer", nil)
+        end
+    end))
+end
+
+-- Layer 5: Direct MainClient.QTE Hook (Parry/Counter/Shatter/Discharge rings & QTE sequences)
+local function hookQTEModule(char)
+    if not char or not S.live or S.unloading then return end
+    local mc = char:WaitForChild("MainClient", 10)
+    local qteMod = mc and mc:WaitForChild("QTE", 10)
+    if not qteMod then return end
+
+    local ok, QTE = pcall(require, qteMod)
+    if not ok or type(QTE) ~= "table" then return end
+    if S.hookedQTE[QTE] then return end
+
+    local origIndicator = QTE.indicator
+    local origNew = QTE.new
+    S.hookedQTE[QTE] = { indicator = origIndicator, new = origNew }
+
+    QTE.indicator = function(duration, serverTime, label, action, ...)
+        local obj = origIndicator(duration, serverTime, label, action, ...)
+        if S.live and not S.unloading and S.parry.autoParry then
+            local act = (type(action) == "string" and (action == "Dash" or action == "Dodge")) and "Dodge" or "Block"
+            local lifetime = (type(duration) == "number" and type(serverTime) == "number")
+                and (duration - (Workspace:GetServerTimeNow() - serverTime))
+                or 0.25
+            local delaySec = math.clamp(math.min(lifetime * 0.2, (S.parry.reactionDelayMs or 35) / 1000), 0, 0.25)
+            scheduleDefense(delaySec, act, nil, "QTE:" .. tostring(label or "Parry"), nil)
+        end
+        return obj
+    end
+
+    QTE.new = function(name, duration, serverTime, seqStr, ...)
+        local obj = origNew(name, duration, serverTime, seqStr, ...)
+        if obj and S.live and not S.unloading and S.parry.autoQTE then
+            task.spawn(function()
+                task.wait(0.06)
+                if not S.live or S.unloading or not S.parry.autoQTE or obj.Destroyed then return end
+                if type(obj.Sequence) == "table" and type(obj.PressSequence) == "function" then
+                    for _, k in ipairs(obj.Sequence) do
+                        if obj.Destroyed or not S.parry.autoQTE then break end
+                        pcall(obj.PressSequence, obj, k)
+                        task.wait(0.07)
+                    end
+                    S.parry.qteCount = S.parry.qteCount + 1
+                elseif type(obj.Fire) == "function" then
+                    pcall(obj.Fire, obj)
+                    S.parry.qteCount = S.parry.qteCount + 1
+                end
+            end)
+        end
+        return obj
+    end
+end
+
+if LocalPlayer.Character then
+    task.spawn(hookQTEModule, LocalPlayer.Character)
+end
+addConn(LocalPlayer.CharacterAdded:Connect(function(char)
+    if S.live and not S.unloading then
+        task.spawn(hookQTEModule, char)
+    end
+end))
+
+-- ============================================================================
+-- AUTO HAKI & AUTO STATS
+-- ============================================================================
+spawnLoop("HakiAndStats", function()
+    local sd = getServerData()
+    local char = getChar()
+    local inv = ClientData and ClientData.Inventory
+    local now = os.clock()
+
+    if char and inv and char:GetAttribute("ServerState") == "Idle" then
+        if S.haki.autoBuso and (now - S.haki.lastBusoAt >= 3.0) then
+            local hasBuso = inv.GetItem and inv:GetItem("Hardening")
+            local isActive = char:GetAttribute("ArmamentActive") or char:GetAttribute("BusoActive") or char:GetAttribute("HardeningActive")
+            if hasBuso and not isActive then
+                S.haki.lastBusoAt = now
+                fireCharRemote("Buso", "1")
+            end
+        end
+
+        if S.haki.autoKen and (now - S.haki.lastKenAt >= 3.0) then
+            local hasKen = inv.GetItem and inv:GetItem("Presence Sense")
+            local isActive = char:GetAttribute("ObservationSenseTier") ~= nil
+            if hasKen and not isActive then
+                S.haki.lastKenAt = now
+                fireCharRemote("Ken")
+            end
+        end
+
+        if S.haki.autoConqueror and (now - S.haki.lastConqAt >= 5.0) then
+            local hasConq = inv.GetItem and inv:GetItem("Spirit Domination")
+            if hasConq then
+                S.haki.lastConqAt = now
+                fireCharRemote("Conqueror", "Cast", false)
+            end
+        end
+    end
+
+    if S.haki.autoStats and (tonumber(sd.SP) or 0) > 0 then
+        local sp = math.floor(tonumber(sd.SP) or 0)
+        local stat = S.haki.statTarget or "Strength"
+        local req = Remotes:FindFirstChild("RequestStatIncrement")
+        if req and sp > 0 then
+            pcall(function()
+                req:FireServer({ [stat] = math.min(sp, 5) })
+            end)
+        end
+    end
+
+    task.wait(math.max(0.5, S.haki.statInterval or 1.0))
+end)
+
+-- ============================================================================
+-- AUTO MAIN QUEST / STORY ENGINE v2 (SEAMLESS, ALL-ARC, NON-STUCKABLE)
+-- ============================================================================
+local STORY_ARCS = {
+    "Auto (Active / Next Story)",
+    "Main Questline",
+    "Heritage",
+    "Shells Town",
+    "Arlong Park",
+    "Loguetown",
+    "Alabasta",
+    "The First Sea",
+    "Skypiea",
+    "Impel Down",
+}
+
+local function tpToCFrame(cf, forceInstant)
+    moveToCFrame(cf, forceInstant)
+end
+
+;(function()
+    local QuestlineData
+    pcall(function()
+        QuestlineData = require(ReplicatedStorage:WaitForChild("Modules"):WaitForChild("Shared"):WaitForChild("QuestlineData"))
+    end)
+
+    local MenuQuests
+    pcall(function()
+        MenuQuests = require(LocalPlayer.PlayerGui:WaitForChild("MainGui"):WaitForChild("Menu"):WaitForChild("Quests"))
+    end)
+
+    local OptionOrder
+    pcall(function()
+        local oo = LocalPlayer.PlayerGui:FindFirstChild("MainGui")
+            and LocalPlayer.PlayerGui.MainGui:FindFirstChild("ProximityInteract")
+            and LocalPlayer.PlayerGui.MainGui.ProximityInteract:FindFirstChild("DialogueHandler")
+            and LocalPlayer.PlayerGui.MainGui.ProximityInteract.DialogueHandler:FindFirstChild("OptionOrder")
+        if oo then OptionOrder = require(oo) end
+    end)
+
+    local WantedPosters
+    pcall(function()
+        WantedPosters = require(ReplicatedStorage:WaitForChild("Modules"):WaitForChild("Shared"):WaitForChild("WantedPosters"))
+    end)
+
+    local function getAllWantedPosters()
+        local out = {}
+        if type(WantedPosters) ~= "table" then return out end
+        for _, fnName in ipairs({ "GetNotices", "GetIslandPosters", "GetBossPosters" }) do
+            local fn = WantedPosters[fnName]
+            if type(fn) == "function" then
+                local ok, list = pcall(fn)
+                if ok and type(list) == "table" then
+                    for _, p in ipairs(list) do
+                        if type(p) == "table" and type(p.Id) == "string" then
+                            table.insert(out, p)
+                        end
+                    end
+                end
+            end
+        end
+        return out
+    end
+
+    local function findMatchingWantedPoster(hintText, regionName)
+        if type(hintText) ~= "string" or hintText == "" then return nil end
+        local low = hintText:lower()
+        local regLow = type(regionName) == "string" and regionName:lower() or ""
+        local sd = getServerData()
+        local myFaction = sd.Faction or LocalPlayer:GetAttribute("Faction")
+        local best, bestScore = nil, -1
+        for _, p in ipairs(getAllWantedPosters()) do
+            local dn = tostring(p.DisplayName or p.Name or ""):lower()
+            local idLow = tostring(p.Id or ""):lower()
+            local score = 0
+            if dn ~= "" and low:find(dn, 1, true) then
+                score = score + 100 + #dn
+            elseif idLow ~= "" and low:find(idLow, 1, true) then
+                score = score + 80 + #idLow
+            end
+            if score > 0 then
+                if p.Faction and myFaction and p.Faction == myFaction then
+                    score = score + 25
+                elseif p.Faction and myFaction and p.Faction ~= myFaction then
+                    score = score - 60
+                end
+                if regLow ~= "" and type(p.Region) == "string" and p.Region:lower() == regLow then
+                    score = score + 15
+                end
+                if p.Kind == "Notice" then
+                    score = score + 10
+                end
+                if score > bestScore then
+                    bestScore = score
+                    best = p
+                end
+            end
+        end
+        return best
+    end
+
+    local activeDialogueObj = nil
+    local storyHoldingUnder = false
+    local storyDrivingFish = false
+    local lastStoryFishCaught = 0
+    local lockedStoryMob = nil
+    local lastCombatMobRef = nil
+    local lastCombatMobHP = nil
+    local stuckCooldowns = {}
+    local syncedReachKeys = {}
+    local seenActiveQuests = {}
+    local lastProgressSig = ""
+    local lastProgressAt = os.clock()
+    local lastStage1At = 0
+    local lastStage2At = 0
+    local lastStoryInteractAt = 0
+    local lastStoryMissionAt = 0
+    local lastCutsceneSkipAt = 0
+    local lastMinigameFireAt = 0
+
+    local DECLINE_WORDS = {
+        "not now", "nevermind", "never mind", "leave", "cancel", "back",
+        "that's enough", "thats enough", "end dialogue", "no thanks",
+        "later", "goodbye", "bye", "drop quest", "abandon", "decline", "refuse", "forget it",
+    }
+
+    local UTILITY_PROMPT_BLACKLIST = {
+        "spawn boat", "recall", "barbershop", "bank", "set spawn",
+        "fruit dealer", "shop", "store", "buy", "sell", "upgrade", "inventory",
+    }
+
+    local TAG_PRIORITY = {
+        Claim = 10,
+        Report = 12,
+        Fight = 15,
+        Quest = 20,
+        MainQuest = 20,
+        Choose = 21,
+        Side = 23,
+        SideQuest = 23,
+        Line = 24,
+        Repeatable = 26,
+        Briefing = 40,
+        Reminder = 40,
+        Guidance = 42,
+    }
+
+    local function underSet(cf)
+        if S._under and S._under.set then
+            storyHoldingUnder = (cf ~= nil)
+            S._under.set(cf)
+        end
+    end
+
+    local function underRelease(returnCF)
+        if storyHoldingUnder then
+            storyHoldingUnder = false
+            if S._under and S._under.release then
+                S._under.release(returnCF)
+            end
+        end
+    end
+
+    local function isDeclineText(txt)
+        if type(txt) ~= "string" then return false end
+        local low = txt:lower()
+        for _, w in ipairs(DECLINE_WORDS) do
+            if low:find(w, 1, true) then return true end
+        end
+        return false
+    end
+
+    local function isQuestStepOption(opt)
+        if type(opt) ~= "table" then return false end
+        if opt.QuestStep == true then return true end
+        if OptionOrder and type(OptionOrder.IsQuestStep) == "function" then
+            local ok, res = pcall(OptionOrder.IsQuestStep, opt)
+            if ok and res == true then return true end
+        end
+        local tag = opt.Tag or opt.Category or opt.Kind
+        if type(tag) == "string" and TAG_PRIORITY[tag] and TAG_PRIORITY[tag] <= 30 then
+            return true
+        end
+        return false
+    end
+
+    local function scoreDialogueOption(opt, idx, clickedSet)
+        if type(opt) ~= "table" then return 99999 end
+        local txt = tostring(opt.Text or opt.Label or opt.Title or opt.Name or "")
+        local sig = tostring(idx) .. "::" .. txt
+        local alreadyClicked = clickedSet and clickedSet[sig]
+        local isQStep = isQuestStepOption(opt)
+        local decline = isDeclineText(txt)
+
+        -- 1. QuestStep options ALWAYS win (even if CloseDialogue == true — Claim/Accept/Report/Fight!)
+        if isQStep and not decline then
+            local tag = opt.Tag or opt.Category or opt.Kind
+            local prio = (type(tag) == "string" and TAG_PRIORITY[tag]) or 18
+            if OptionOrder and type(OptionOrder.GetPriority) == "function" then
+                local ok, p = pcall(OptionOrder.GetPriority, opt)
+                if ok and type(p) == "number" then prio = p end
+            end
+            return (alreadyClicked and 200 or 0) + prio + idx * 0.01
+        end
+
+        -- 2. Normal advance/continue option (non-close, non-decline)
+        if not opt.CloseDialogue and not decline then
+            return (alreadyClicked and 400 or 100) + idx
+        end
+
+        -- 3. CloseDialogue that is NOT explicitly a decline
+        if opt.CloseDialogue and not decline then
+            return (alreadyClicked and 700 or 500) + idx
+        end
+
+        -- 4. Explicit decline / leave / back -> last resort
+        return (alreadyClicked and 950 or 850) + idx
+    end
+
+    local function closeActiveDialogue()
+        local dlg = activeDialogueObj
+        if not dlg or dlg.Destroyed then return end
+        local opts = dlg.OptionDataByIndex
+        if type(opts) == "table" and type(dlg.InvokeOption) == "function" then
+            for _, opt in ipairs(opts) do
+                if type(opt) == "table" and (opt.CloseDialogue or isDeclineText(opt.Text or opt.Label or "")) then
+                    pcall(dlg.InvokeOption, dlg, opt, "stage")
+                    return
+                end
+            end
+        end
+        if type(dlg.Close) == "function" then pcall(dlg.Close, dlg) end
+        if type(dlg.Destroy) == "function" then pcall(dlg.Destroy, dlg) end
+    end
+
+    -- Smart Auto-Dialogue Advancer Hook v2 (NEVER skips QuestStep w/ CloseDialogue!)
+    local function installDialogueAutoAdvancer()
+        local dlgMod = LocalPlayer.PlayerGui:FindFirstChild("MainGui")
+            and LocalPlayer.PlayerGui.MainGui:FindFirstChild("ProximityInteract")
+            and LocalPlayer.PlayerGui.MainGui.ProximityInteract:FindFirstChild("DialogueHandler")
+            and LocalPlayer.PlayerGui.MainGui.ProximityInteract.DialogueHandler:FindFirstChild("Dialogue")
+        if not dlgMod then return end
+        local ok, Dlg = pcall(require, dlgMod)
+        if not ok or type(Dlg) ~= "table" or type(Dlg.DisplayCurrentDialogue) ~= "function" then return end
+        if S.hookedDialogue then return end
+
+        local origDisplay = Dlg.DisplayCurrentDialogue
+        S.hookedDialogue = { mod = Dlg, orig = origDisplay }
+        local clickedByDlg = setmetatable({}, { __mode = "k" })
+
+        Dlg.DisplayCurrentDialogue = function(self, ...)
+            activeDialogueObj = self
+            local res = origDisplay(self, ...)
+            if S.live and not S.unloading and (S.story.enabled or S.story.autoDialogue) then
+                task.spawn(function()
+                    task.wait(0.16)
+                    if not S.live or S.unloading or self.Destroyed then return end
+                    if not (S.story.enabled or S.story.autoDialogue) then return end
+                    if type(self.SkipTyping) == "function" then
+                        pcall(self.SkipTyping, self)
+                    end
+                    task.wait(0.10)
+                    if self.Destroyed or not S.live or S.unloading then return end
+                    local opts = self.OptionDataByIndex
+                    if type(opts) == "table" and #opts > 0 and type(self.InvokeOption) == "function" then
+                        local clicked = clickedByDlg[self]
+                        if not clicked then
+                            clicked = {}
+                            clickedByDlg[self] = clicked
+                        end
+                        local bestOpt, bestIdx, bestScore = nil, nil, math.huge
+                        for i, opt in ipairs(opts) do
+                            local sc = scoreDialogueOption(opt, i, clicked)
+                            if sc < bestScore then
+                                bestScore = sc
+                                bestOpt = opt
+                                bestIdx = i
+                            end
+                        end
+                        if bestOpt then
+                            local txt = tostring(bestOpt.Text or bestOpt.Label or bestOpt.Title or bestOpt.Name or "")
+                            clicked[tostring(bestIdx) .. "::" .. txt] = true
+                            pcall(self.InvokeOption, self, bestOpt, "stage")
+                        end
+                    end
+                end)
+            end
+            return res
+        end
+    end
+    task.spawn(installDialogueAutoAdvancer)
+
+    local activeMinigameUntil = 0
+    local activeMinigameName = nil
+
+    -- Universal 7-Minigame Auto-Completer v2 (server-safe timing + LockpickSetup + clean GUI/input unbind)
+    local mgRemote = Remotes:FindFirstChild("MinigameEvent")
+    if mgRemote and mgRemote:IsA("RemoteEvent") then
+        addConn(mgRemote.OnClientEvent:Connect(function(mgName, action)
+            if not S.live or S.unloading then return end
+            if not (S.story.enabled and S.story.autoMinigames) then return end
+            if type(mgName) ~= "string" or mgName == "" then return end
+            if action == "Stop" or action == "End" or action == "Cancel" or action == "Close" then
+                if activeMinigameName == mgName then
+                    activeMinigameName = nil
+                    activeMinigameUntil = 0
+                end
+                return
+            end
+            local now = os.clock()
+            if now - lastMinigameFireAt < 0.35 then return end
+            lastMinigameFireAt = now
+
+            local waitSec = 1.15
+            local lockSetup = nil
+            if mgName == "Lockpick" then
+                pcall(function()
+                    local raw = LocalPlayer:GetAttribute("LockpickSetup")
+                    if type(raw) == "string" then
+                        lockSetup = HttpService:JSONDecode(raw)
+                    end
+                end)
+                local ms = lockSetup and tonumber(lockSetup.MinSeconds) or 2.0
+                waitSec = math.max(1.2, ms + 0.45)
+            elseif mgName == "RiceballShaping" then
+                waitSec = 11.5
+            end
+
+            activeMinigameName = mgName
+            activeMinigameUntil = now + waitSec + 1.5
+            lastProgressAt = now
+            S.story.stuckSeconds = 0
+            S.story.status = string.format("Minigame: %s (%.1fs)...", mgName, waitSec)
+
+            task.spawn(function()
+                if mgName == "Lockpick" and type(lockSetup) == "table" and type(lockSetup.Id) == "string" then
+                    pcall(function() mgRemote:FireServer("Lockpick", "Shown", lockSetup.Id) end)
+                end
+                local tEnd = os.clock() + waitSec
+                while os.clock() < tEnd and S.live and not S.unloading and activeMinigameName == mgName do
+                    lastProgressAt = os.clock()
+                    S.story.stuckSeconds = 0
+                    task.wait(0.25)
+                end
+                if not S.live or S.unloading then return end
+                if mgName == "Lockpick" and type(lockSetup) == "table" and type(lockSetup.Id) == "string" then
+                    pcall(function() mgRemote:FireServer("Lockpick", "Progress", lockSetup.Id, tonumber(lockSetup.Pins) or 3, 3) end)
+                    task.wait(0.12)
+                end
+                pcall(function()
+                    mgRemote:FireServer(mgName, "End", "Complete")
+                end)
+                task.wait(0.35)
+                -- Cleanly close client minigame GUI & unbind input sink!
+                if type(firesignal) == "function" then
+                    pcall(firesignal, mgRemote.OnClientEvent, mgName, "Stop")
+                end
+                pcall(function()
+                    local cas = game:GetService("ContextActionService")
+                    cas:UnbindAction("RiceballShapingInput")
+                end)
+                activeMinigameName = nil
+                activeMinigameUntil = 0
+                lastProgressAt = os.clock()
+            end)
+        end))
+    end
+
+    -- Cutscene Auto-Skipper
+    local function isInCutscene(char)
+        if char and (char:GetAttribute("InCutscene") == true or char:GetAttribute("Cutscene") == true) then
+            return true
+        end
+        if LocalPlayer:GetAttribute("InCutscene") == true then return true end
+        local pg = LocalPlayer:FindFirstChild("PlayerGui")
+        if pg then
+            for _, g in ipairs(pg:GetChildren()) do
+                if g.Name == "RichDialougeGUI" and g:IsA("ScreenGui") and g.Enabled then
+                    local skipBtn = g:FindFirstChild("DialogueSkipButton_skipScene", true)
+                    if skipBtn and skipBtn:IsA("GuiButton") and skipBtn.Visible then
+                        return true
+                    end
+                end
+            end
+        end
+        return false
+    end
+
+    local function trySkipCutscene()
+        if not (S.story.enabled and S.story.autoSkipCutscene) then return false end
+        local now = os.clock()
+        if now - lastCutsceneSkipAt < 0.5 then return false end
+        local pg = LocalPlayer:FindFirstChild("PlayerGui")
+        if not pg then return false end
+        local skipped = false
+        for _, g in ipairs(pg:GetChildren()) do
+            if g:IsA("ScreenGui") and g.Enabled and (g.Name == "RichDialougeGUI" or g.Name:lower():find("cutscene") or g.Name:lower():find("dial")) then
+                for _, d in ipairs(g:GetDescendants()) do
+                    if d:IsA("GuiButton") and d.Visible then
+                        local nl = d.Name:lower()
+                        if nl:find("skipscene") or nl:find("skip_scene") or nl == "skip" or nl == "skipbutton" then
+                            lastCutsceneSkipAt = now
+                            if type(firesignal) == "function" then
+                                pcall(firesignal, d.Activated)
+                                pcall(firesignal, d.MouseButton1Click)
+                            end
+                            skipped = true
+                        end
+                    end
+                end
+            end
+        end
+        return skipped
+    end
+
+    -- Path & Instance Resolver (handles both live Instance & dot-separated path strings)
+    local function resolveInstanceByPath(pathOrInst)
+        if typeof(pathOrInst) == "Instance" then
+            return pathOrInst.Parent and pathOrInst or nil
+        end
+        if type(pathOrInst) ~= "string" or pathOrInst == "" then return nil end
+        local cur = game
+        local first = true
+        for seg in pathOrInst:gmatch("[^%.]+") do
+            if first then
+                first = false
+                if seg == "Workspace" or seg == "workspace" then
+                    cur = Workspace
+                elseif seg == "ReplicatedStorage" then
+                    cur = ReplicatedStorage
+                elseif seg == "game" then
+                    cur = game
+                else
+                    cur = cur:FindFirstChild(seg)
+                end
+            else
+                if not cur then return nil end
+                cur = cur:FindFirstChild(seg)
+            end
+            if not cur then return nil end
+        end
+        return cur
+    end
+
+    -- Enhanced NPC Finder (QuestNPCs, VisitingTrainers, Bosses, NPCs, all ProximityPrompts subfolders)
+    local function findNPCModelByName(npcName, preferredIsland)
+        if type(npcName) ~= "string" or npcName == "" then return nil end
+        local targetLow = npcName:lower()
+        local regions = Workspace:FindFirstChild("Map") and Workspace.Map:FindFirstChild("Regions")
+
+        local function checkFolder(folder)
+            if not folder then return nil end
+            local exact = folder:FindFirstChild(npcName)
+            if exact then return exact end
+            for _, c in ipairs(folder:GetChildren()) do
+                if c.Name:lower() == targetLow then return c end
+                local ig = c:GetAttribute("IngameName") or c:GetAttribute("DisplayName") or c:GetAttribute("NPCName")
+                if type(ig) == "string" and ig:lower() == targetLow then return c end
+            end
+            return nil
+        end
+
+        local function checkRegion(r)
+            if not r then return nil end
+            local pp = r:FindFirstChild("ProximityPrompts")
+            if pp then
+                for _, subName in ipairs({ "QuestNPCs", "VisitingTrainers", "NPCs", "Bosses", "Trainers" }) do
+                    local found = checkFolder(pp:FindFirstChild(subName))
+                    if found then return found end
+                end
+                for _, sub in ipairs(pp:GetChildren()) do
+                    if sub:IsA("Folder") or sub:IsA("Model") then
+                        local found = checkFolder(sub)
+                        if found then return found end
+                    end
+                end
+            end
+            return nil
+        end
+
+        if regions then
+            if preferredIsland then
+                local found = checkRegion(regions:FindFirstChild(preferredIsland))
+                if found then return found end
+            end
+            for _, r in ipairs(regions:GetChildren()) do
+                local found = checkRegion(r)
+                if found then return found end
+            end
+        end
+
+        -- Also check Workspace.Entities / Workspace.NPCs
+        local ent = Workspace:FindFirstChild("Entities")
+        if ent then
+            local found = checkFolder(ent)
+            if found then return found end
+        end
+        return nil
+    end
+
+    local function getStoryArcOrder()
+        local ordered = {}
+        if type(QuestlineData) ~= "table" then return ordered end
+        for name, data in pairs(QuestlineData) do
+            if type(data) == "table" and type(data.Order) == "number" and type(data.QuestNames) == "table" then
+                table.insert(ordered, { name = name, order = data.Order, data = data })
+            end
+        end
+        table.sort(ordered, function(a, b) return a.order < b.order end)
+        return ordered
+    end
+
+    local function isQuestCompleted(qName)
+        local sd = getServerData()
+        local comp = sd.Quests and sd.Quests.CompletedQuests and sd.Quests.CompletedQuests.NonRepeatable
+        return type(comp) == "table" and comp[qName] == true
+    end
+
+    local function isQuestOnSkipCooldown(qName)
+        local exp = stuckCooldowns[qName]
+        return exp ~= nil and os.clock() < exp
+    end
+
+    local function getStoryGiverName(qName, arc)
+        if not (arc and arc.data) then return nil end
+        local sd = getServerData()
+        local myFaction = sd.Faction or LocalPlayer:GetAttribute("Faction")
+        if type(arc.data.FactionGivers) == "table" then
+            local fg = arc.data.FactionGivers[qName]
+            if type(fg) == "table" and myFaction and type(fg[myFaction]) == "string" then
+                return fg[myFaction]
+            end
+        end
+        if type(arc.data.QuestNpcNames) == "table" and type(arc.data.QuestNpcNames[qName]) == "string" then
+            return arc.data.QuestNpcNames[qName]
+        end
+        return nil
+    end
+
+    -- Detect completed quests to update counter cleanly
+    local function syncCompletedCounter(quests)
+        for qName in pairs(seenActiveQuests) do
+            if isQuestCompleted(qName) or (type(quests) == "table" and quests[qName] == nil) then
+                seenActiveQuests[qName] = nil
+                stuckCooldowns[qName] = nil
+                if isQuestCompleted(qName) then
+                    S.story.completedCount = (S.story.completedCount or 0) + 1
+                end
+            end
+        end
+    end
+
+    local function resolveActiveOrNextStoryQuest(ignoreCooldowns)
+        local sd = getServerData()
+        local quests = sd.Quests or {}
+        syncCompletedCounter(quests)
+        local arcs = getStoryArcOrder()
+        local selectedArc = S.story.arc or "Auto (Active / Next Story)"
+
+        local candidateArcs = {}
+        for _, entry in ipairs(arcs) do
+            if selectedArc == "Auto (Active / Next Story)" or entry.name == selectedArc then
+                table.insert(candidateArcs, entry)
+            end
+        end
+
+        local function allowed(qName)
+            return ignoreCooldowns or not isQuestOnSkipCooldown(qName)
+        end
+
+        -- 1. Any CLAIMABLE story quest in candidate arcs comes FIRST (instant turn-in!)
+        for _, arc in ipairs(candidateArcs) do
+            for _, qName in ipairs(arc.data.QuestNames or {}) do
+                local qd = quests[qName]
+                if type(qd) == "table" and allowed(qName) then
+                    local sum = qd.TaskSummary or {}
+                    if qd.Claimable == true or (tonumber(sum.Amount) and tonumber(sum.Amount) > 0 and (tonumber(sum.Progress) or 0) >= tonumber(sum.Amount)) then
+                        return qName, qd, arc, true
+                    end
+                end
+            end
+        end
+
+        -- 2. Any active Core story quest in candidate arcs
+        for _, arc in ipairs(candidateArcs) do
+            local list = (type(arc.data.Core) == "table" and #arc.data.Core > 0) and arc.data.Core or arc.data.QuestNames
+            for _, qName in ipairs(list) do
+                if type(quests[qName]) == "table" and allowed(qName) then
+                    return qName, quests[qName], arc, true
+                end
+            end
+            for _, qName in ipairs(arc.data.QuestNames or {}) do
+                if type(quests[qName]) == "table" and allowed(qName) then
+                    return qName, quests[qName], arc, true
+                end
+            end
+        end
+
+        -- 3. Next uncompleted story quest AFTER the highest completed quest in each arc
+        -- (avoids looping back to bypassed/faction-specific quests like Strange Town, and prioritizes real story over tracked side quests!)
+        for _, arc in ipairs(candidateArcs) do
+            local list = (type(arc.data.Core) == "table" and #arc.data.Core > 0) and arc.data.Core or arc.data.QuestNames
+            if type(list) == "table" and #list > 0 then
+                local lastCompIdx = 0
+                for idx, qName in ipairs(list) do
+                    if isQuestCompleted(qName) then lastCompIdx = idx end
+                end
+                for idx = lastCompIdx + 1, #list do
+                    local qName = list[idx]
+                    if not isQuestCompleted(qName) and allowed(qName) then
+                        return qName, nil, arc, false
+                    end
+                end
+            end
+        end
+
+        -- 4. Earlier uncompleted story quests in candidate arcs (only if nothing after last completed quest remains)
+        for _, arc in ipairs(candidateArcs) do
+            local list = (type(arc.data.Core) == "table" and #arc.data.Core > 0) and arc.data.Core or arc.data.QuestNames
+            for _, qName in ipairs(list or {}) do
+                if not isQuestCompleted(qName) and allowed(qName) then
+                    return qName, nil, arc, false
+                end
+            end
+            for _, qName in ipairs(arc.data.QuestNames or {}) do
+                if not isQuestCompleted(qName) and allowed(qName) then
+                    return qName, nil, arc, false
+                end
+            end
+        end
+
+        -- 5. Fallback: tracked active non-PvP side quest in Auto mode (when no main story quest is available)
+        if selectedArc == "Auto (Active / Next Story)" then
+            for qName, qData in pairs(quests) do
+                if type(qData) == "table" and qData.Tracked and qName ~= "CompletedQuests" and qName ~= "RepeatableCooldowns" and allowed(qName) then
+                    local at = qData.ActiveTask and type(qData.Tasks) == "table" and qData.Tasks[qData.ActiveTask]
+                    local tType = at and tostring(at.Type or "") or ""
+                    if tType ~= "MissionQueued" then
+                        return qName, qData, arcs[1], true
+                    end
+                end
+            end
+        end
+
+        -- 5. If everything candidate was skipped on cooldown, release the earliest-expiring cooldown so we never deadlock!
+        if not ignoreCooldowns and next(stuckCooldowns) ~= nil then
+            local soonestQ, soonestExp = nil, math.huge
+            for qn, exp in pairs(stuckCooldowns) do
+                if exp < soonestExp then
+                    soonestExp = exp
+                    soonestQ = qn
+                end
+            end
+            if soonestQ then
+                stuckCooldowns[soonestQ] = nil
+                return resolveActiveOrNextStoryQuest(true)
+            end
+        end
+
+        return nil, nil, nil, false
+    end
+
+    local function resolveQuestMarkerAndTarget(qName, qData, arc)
+        local targetInst = nil
+        local markerTitle = nil
+
+        -- 1. ActiveTask Markers (check TargetInstance, TargetPath, Position)
+        if type(qData) == "table" and qData.ActiveTask and type(qData.Tasks) == "table" then
+            local t = qData.Tasks[qData.ActiveTask]
+            if type(t) == "table" and type(t.Markers) == "table" then
+                for _, mk in ipairs(t.Markers) do
+                    if type(mk) == "table" then
+                        markerTitle = markerTitle or mk.Title
+                        local inst = resolveInstanceByPath(mk.TargetInstance) or resolveInstanceByPath(mk.TargetPath)
+                        if inst then
+                            targetInst = inst
+                            local p = getModelPosition(inst)
+                            if p then return p, inst, mk.Title end
+                        end
+                        local vec = parseVector3(mk.Position)
+                        if vec then return vec, targetInst, mk.Title end
+                    end
+                end
+            end
+        end
+
+        -- 2. Native MenuQuests.GetObjectiveMarkerPosition
+        if MenuQuests and type(MenuQuests.GetObjectiveMarkerPosition) == "function" then
+            local ok, pos = pcall(MenuQuests.GetObjectiveMarkerPosition, qName)
+            if ok and typeof(pos) == "Vector3" then return pos, targetInst, markerTitle end
+        end
+
+        -- 3. QuickAction.Track NPC
+        if type(qData) == "table" and qData.ActiveTask and type(qData.Tasks) == "table" then
+            local t = qData.Tasks[qData.ActiveTask]
+            local qa = type(t) == "table" and t.QuickAction
+            if type(qa) == "table" and type(qa.Track) == "string" then
+                local npc = findNPCModelByName(qa.Track, arc and arc.data and arc.data.Island)
+                if npc then
+                    local p = getModelPosition(npc)
+                    if p then return p, npc, qa.Track end
+                end
+            end
+        end
+
+        -- 4. Native MenuQuests.GetQuestGiverModel
+        if MenuQuests and type(MenuQuests.GetQuestGiverModel) == "function" then
+            local ok, mdl = pcall(MenuQuests.GetQuestGiverModel, qName)
+            if ok and typeof(mdl) == "Instance" then
+                local p = getModelPosition(mdl)
+                if p then return p, mdl, mdl.Name end
+            end
+        end
+
+        -- 5. FactionGivers / QuestNpcNames
+        local giverName = getStoryGiverName(qName, arc)
+        if giverName then
+            local npc = findNPCModelByName(giverName, arc and arc.data and arc.data.Island)
+            if npc then
+                local p = getModelPosition(npc)
+                if p then return p, npc, giverName end
+            end
+        end
+
+        -- 6. Island region position fallback
+        local island = arc and arc.data and arc.data.Island
+        if island then
+            local rPos = getRegionPosition(island)
+            if rPos then return rPos, nil, island end
+        end
+
+        return nil, targetInst, markerTitle
+    end
+
+    local function resolveQuestNPCAndPrompt(qName, qData, arc, targetInst, markerPos)
+        local myId = LocalPlayer.UserId
+        if targetInst and targetInst.Parent then
+            for _, scope in ipairs({ targetInst, targetInst.Parent, targetInst.Parent and targetInst.Parent.Parent }) do
+                if scope and scope ~= Workspace and scope ~= Workspace:FindFirstChild("Map") then
+                    local bestPP = nil
+                    for _, d in ipairs(scope:GetDescendants()) do
+                        if d:IsA("ProximityPrompt") and d.Enabled then
+                            local owner = d:GetAttribute("QuestStepOwner")
+                            if not (owner ~= nil and owner ~= 0 and owner ~= myId) then
+                                if owner == myId then
+                                    return d.Parent, d
+                                end
+                                bestPP = bestPP or d
+                            end
+                        end
+                    end
+                    if bestPP then
+                        return bestPP.Parent, bestPP
+                    end
+                end
+            end
+        end
+
+        local npc = nil
+        if type(qData) == "table" and qData.ActiveTask and type(qData.Tasks) == "table" then
+            local t = qData.Tasks[qData.ActiveTask]
+            local qa = type(t) == "table" and t.QuickAction
+            if type(qa) == "table" and type(qa.Track) == "string" then
+                npc = findNPCModelByName(qa.Track, arc and arc.data and arc.data.Island)
+            end
+        end
+        if not npc and MenuQuests and type(MenuQuests.GetQuestGiverModel) == "function" then
+            local ok, mdl = pcall(MenuQuests.GetQuestGiverModel, qName)
+            if ok and typeof(mdl) == "Instance" then npc = mdl end
+        end
+        if not npc then
+            local giverName = getStoryGiverName(qName, arc)
+            if giverName then
+                npc = findNPCModelByName(giverName, arc and arc.data and arc.data.Island)
+            end
+        end
+
+        -- CRITICAL: If this active task has an explicit markerPos (e.g. Stove / Ledger Box / Prop),
+        -- NEVER return a quest-giver NPC that is > 25 studs away from markerPos (prevents Rika <-> Stove ping-pong!)
+        if npc and markerPos then
+            local nPos = getModelPosition(npc)
+            if nPos and (nPos - markerPos).Magnitude > 25 then
+                return nil, nil
+            end
+        end
+
+        local pp = npc and npc:FindFirstChildWhichIsA("ProximityPrompt", true) or nil
+        if pp and not pp.Enabled then pp = nil end
+        return npc, pp
+    end
+
+    -- Safe Ground Raycast Helper (avoids falling into ocean/void after long cross-island glide)
+    local function raycastSolidGround(x, yStart, z)
+        local char = getChar()
+        local params = RaycastParams.new()
+        params.FilterType = Enum.RaycastFilterType.Exclude
+        params.FilterDescendantsInstances = char and { char } or {}
+        local res = Workspace:Raycast(Vector3.new(x, yStart, z), Vector3.new(0, -180, 0), params)
+        if res and res.Instance and res.Instance:IsA("BasePart") and res.Instance.CanCollide and res.Instance.Name ~= "Water" then
+            return res.Position
+        end
+        return nil
+    end
+
+    -- Safe Streaming Inter-Island Glide (never falls into ocean/void on unstreamed islands!)
+    local function safeStoryMoveTo(destPos, keepGoing)
+        local char = getChar()
+        local hrp = getHRP(char)
+        if not char or not hrp or not destPos then return false end
+
+        local dist = (hrp.Position - destPos).Magnitude
+        -- Short local move (<= 160 studs)
+        if dist <= 160 then
+            underRelease(nil)
+            local targetPos = destPos + Vector3.new(0, 2.8, 0)
+            local ground = raycastSolidGround(destPos.X, destPos.Y + 14, destPos.Z)
+            if ground and math.abs(ground.Y - destPos.Y) <= 18 then
+                targetPos = Vector3.new(destPos.X, ground.Y + 3.2, destPos.Z)
+            end
+            tpToCFrame(CFrame.new(targetPos), true)
+            return true
+        end
+
+        -- Long / cross-island move (> 160 studs): sky-safe glide using S._under
+        local cruiseY = math.max(hrp.Position.Y, destPos.Y) + 45
+        local waypoints = {
+            Vector3.new(hrp.Position.X, cruiseY, hrp.Position.Z),
+            Vector3.new(destPos.X, cruiseY, destPos.Z),
+            Vector3.new(destPos.X, destPos.Y + 8, destPos.Z),
+        }
+        -- For Skypiea or vertical jumps (> 800 studs Y delta), direct 3D glide is cleaner
+        if math.abs(hrp.Position.Y - destPos.Y) > 600 then
+            waypoints = {
+                Vector3.new(destPos.X, destPos.Y + 10, destPos.Z),
+            }
+        end
+
+        local speed = 390
+        local curPos = hrp.Position
+        for _, wp in ipairs(waypoints) do
+            while keepGoing() do
+                local c = getChar()
+                local r = getHRP(c)
+                if not c or not r then underRelease(nil) return false end
+                local delta = wp - curPos
+                local d = delta.Magnitude
+                if d <= 14 then
+                    curPos = wp
+                    underSet(CFrame.new(curPos))
+                    break
+                end
+                local dt = RunService.Heartbeat:Wait()
+                local step = math.min(d, speed * math.clamp(dt, 0.008, 0.05))
+                curPos = curPos + delta.Unit * step
+                underSet(CFrame.new(curPos))
+            end
+            if not keepGoing() then
+                underRelease(nil)
+                return false
+            end
+        end
+
+        -- Wait briefly for island floor to stream in before releasing hold!
+        local streamDeadline = os.clock() + 1.4
+        local landedPos = destPos + Vector3.new(0, 3.2, 0)
+        while keepGoing() and os.clock() < streamDeadline do
+            local ground = raycastSolidGround(destPos.X, destPos.Y + 25, destPos.Z)
+            if ground then
+                landedPos = Vector3.new(destPos.X, ground.Y + 3.2, destPos.Z)
+                break
+            end
+            underSet(CFrame.new(destPos + Vector3.new(0, 6, 0)))
+            task.wait(0.12)
+        end
+
+        underRelease(CFrame.new(landedPos))
+        return true
+    end
+
+    -- Smart Prompt Scanner (respects QuestStepOwner, prefers targetInst, filters utility prompts)
+    local function isPromptOwnedByOther(pp)
+        local owner = pp and pp:GetAttribute("QuestStepOwner")
+        return owner ~= nil and owner ~= 0 and owner ~= LocalPlayer.UserId
+    end
+
+    local function findBestNearbyPrompt(anchorPos, maxDist, hintText, targetInst)
+        local myId = LocalPlayer.UserId
+        if targetInst and targetInst.Parent then
+            for _, scope in ipairs({ targetInst, targetInst.Parent, targetInst.Parent and targetInst.Parent.Parent }) do
+                if scope and scope ~= Workspace and scope ~= Workspace:FindFirstChild("Map") then
+                    local bestDirect = nil
+                    for _, d in ipairs(scope:GetDescendants()) do
+                        if d:IsA("ProximityPrompt") and d.Enabled and not isPromptOwnedByOther(d) then
+                            if d:GetAttribute("QuestStepOwner") == myId then return d end
+                            bestDirect = bestDirect or d
+                        end
+                    end
+                    if bestDirect then return bestDirect end
+                end
+            end
+        end
+
+        if not anchorPos then return nil end
+        local hintLow = type(hintText) == "string" and hintText:lower() or ""
+        local hintWords = {}
+        for w in hintLow:gmatch("[a-z]+") do
+            if #w >= 4 then table.insert(hintWords, w) end
+        end
+
+        local containers = {}
+        local qp = Workspace:FindFirstChild("QuestProps")
+        if qp then table.insert(containers, qp) end
+        local regions = Workspace:FindFirstChild("Map") and Workspace.Map:FindFirstChild("Regions")
+        if regions then table.insert(containers, regions) end
+        local ent = Workspace:FindFirstChild("Entities")
+        if ent then table.insert(containers, ent) end
+
+        local best, bestScore = nil, math.huge
+        for _, folder in ipairs(containers) do
+            for _, d in ipairs(folder:GetDescendants()) do
+                if d:IsA("ProximityPrompt") and d.Enabled and d.Parent and not isPromptOwnedByOther(d) then
+                    local pPos = getModelPosition(d.Parent)
+                    if pPos then
+                        local dist = (pPos - anchorPos).Magnitude
+                        if dist <= maxDist then
+                            local fullName = (tostring(d.ActionText or "") .. " " .. tostring(d.ObjectText or "") .. " " .. d.Parent.Name .. " " .. (d.Parent.Parent and d.Parent.Parent.Name or "")):lower()
+                            local skipUtil = false
+                            for _, uw in ipairs(UTILITY_PROMPT_BLACKLIST) do
+                                if fullName:find(uw, 1, true) and not hintLow:find(uw, 1, true) then
+                                    skipUtil = true
+                                    break
+                                end
+                            end
+                            if not skipUtil then
+                                local bonus = 0
+                                if d:GetAttribute("QuestStepOwner") == myId then
+                                    bonus = bonus - 250
+                                end
+                                for _, hw in ipairs(hintWords) do
+                                    if fullName:find(hw, 1, true) then
+                                        bonus = bonus - 20
+                                    end
+                                end
+                                -- Bonus for QuestProps folder
+                                if qp and d:IsDescendantOf(qp) then
+                                    bonus = bonus - 15
+                                end
+                                local sc = dist + bonus
+                                if sc < bestScore then
+                                    bestScore = sc
+                                    best = d
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        return best
+    end
+
+    -- Smart Prompt Trigger (supports BOTH instant fireproximityprompt AND HoldDuration > 0 prompts!)
+    local function triggerPromptSmart(pp, keepGoing)
+        if not pp or not pp.Parent or not pp.Enabled then return false end
+        local pPos = getModelPosition(pp.Parent)
+        local hrp = getHRP()
+        if pPos and hrp then
+            local maxR = math.max(6, (pp.MaxActivationDistance or 10) - 2)
+            if (hrp.Position - pPos).Magnitude > maxR then
+                tpToCFrame(CFrame.new(pPos + Vector3.new(0, 2.2, 2.5)), true)
+                task.wait(0.12)
+            end
+        end
+
+        local ok = false
+        if type(fireproximityprompt) == "function" then
+            ok = pcall(fireproximityprompt, pp)
+        end
+
+        -- For HoldDuration > 0 prompts, also perform native InputHoldBegin/End
+        if (pp.HoldDuration or 0) > 0.05 and pp.Parent and pp.Enabled then
+            pcall(function() pp:InputHoldBegin() end)
+            local holdEnd = os.clock() + math.min((pp.HoldDuration or 0.5) + 0.25, 3.8)
+            while os.clock() < holdEnd and pp.Parent and pp.Enabled and (not keepGoing or keepGoing()) do
+                task.wait(0.08)
+            end
+            pcall(function() pp:InputHoldEnd() end)
+            ok = true
+        end
+        return ok
+    end
+
+    -- Story Mob Finder (private quest mob > exact WantedPoster MobType > name-matched mob > nearby hostile mob)
+    local function findStoryMobTarget(markerPos, hintText, searchRadius, exactMobType)
+        local ent = Workspace:FindFirstChild("Entities")
+        local hrp = getHRP()
+        if not ent or not hrp then return nil end
+        local myId = LocalPlayer.UserId
+        local radius = searchRadius or 180
+        local hintLow = type(hintText) == "string" and hintText:lower() or ""
+        local exactLow = type(exactMobType) == "string" and exactMobType ~= "" and exactMobType:lower() or nil
+
+        local best, bestScore = nil, math.huge
+        local myPrivMob = nil
+        for _, m in ipairs(ent:GetChildren()) do
+            if isMobEntity(m) and (isEntityAlive(m) or isEntityDowned(m)) then
+                local priv = m:GetAttribute("QuestPrivateOwnerId")
+                if not isForeignPrivateMob(m) then
+                    local mPos = getModelPosition(m)
+                    if mPos then
+                        -- 1. Own private quest mob always wins!
+                        if priv == myId then
+                            myPrivMob = m
+                            break
+                        end
+                        local rawMt = tostring(m:GetAttribute("MobType") or "")
+                        local rawIg = tostring(m:GetAttribute("IngameName") or "")
+                        local mLabel = (rawIg .. " " .. rawMt .. " " .. m.Name):lower()
+                        local isCivilian = mLabel:find("civilian") or mLabel:find("citizen") or mLabel:find("villager") or mLabel:find("merchant")
+                        local storyNeedsMarine = hintLow:find("marine") or hintLow:find("morgan") or hintLow:find("helmeppo") or hintLow:find("smoker") or hintLow:find("officer") or hintLow:find("captain") or hintLow:find("guard")
+                        local skipFriendly = (not exactLow) and (not storyNeedsMarine) and S._faction.shouldSkipMob(m, false)
+                        if not isCivilian and not skipFriendly then
+                            local refPos = markerPos or hrp.Position
+                            local dToRef = (mPos - refPos).Magnitude
+                            local dToMe = (mPos - hrp.Position).Magnitude
+
+                            -- 2. Exact WantedPoster / Notice MobType match (search whole island up to 1600 studs!)
+                            if exactLow then
+                                if rawMt:lower() == exactLow or m.Name:lower():find(exactLow, 1, true) then
+                                    if dToRef <= 1600 and dToMe < bestScore then
+                                        bestScore = dToMe
+                                        best = m
+                                    end
+                                end
+                            elseif markerPos and dToRef <= radius then
+                                local nameBonus = 0
+                                local mt = (rawMt ~= "" and rawMt or rawIg):lower()
+                                if #mt >= 4 and hintLow:find(mt, 1, true) then
+                                    nameBonus = -120
+                                end
+                                local sc = dToRef + nameBonus
+                                if sc < bestScore then
+                                    bestScore = sc
+                                    best = m
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        if myPrivMob then
+            lockedStoryMob = myPrivMob
+            return myPrivMob
+        end
+        -- Stick to lockedStoryMob until dead/gone so we never ping-pong between 2 nearby mobs!
+        if lockedStoryMob and lockedStoryMob.Parent and isMobEntity(lockedStoryMob) and (isEntityAlive(lockedStoryMob) or isEntityDowned(lockedStoryMob)) then
+            local lp = getModelPosition(lockedStoryMob)
+            local lmt = tostring(lockedStoryMob:GetAttribute("MobType") or ""):lower()
+            local matchExact = (not exactLow) or lmt == exactLow or lockedStoryMob.Name:lower():find(exactLow, 1, true)
+            if lp and matchExact and (not markerPos or (lp - markerPos).Magnitude <= (exactLow and 1600 or (radius + 60))) then
+                return lockedStoryMob
+            end
+        end
+        lockedStoryMob = best
+        return best
+    end
+
+    -- Under-Farm Story Combat (same rock-solid below-target pitch-up engine as AutoIslandBoss & ShipFarm!)
+    local function fightStoryMobStep(mob, forceSkills, keepGoing)
+        local char = getChar()
+        local hrp = getHRP(char)
+        local hum = getHum(char)
+        if not char or not hrp or not hum or hum.Health <= 0 then return end
+        local isDowned = mob and mob.Parent and mob:GetAttribute("ServerState") == "Unconscious"
+        if not mob or not mob.Parent or (not isEntityAlive(mob) and not isDowned) then
+            underRelease(nil)
+            return
+        end
+
+        local mName = mob:GetAttribute("IngameName") or mob:GetAttribute("MobType") or mob.Name
+        S.story.status = "Fighting: " .. tostring(mName)
+
+        -- Reset anti-stuck timer whenever mob HP drops (so long boss fights NEVER falsely trigger anti-stuck!)
+        local mHum = mob:FindFirstChildOfClass("Humanoid")
+        local mHP = mHum and mHum.Health or nil
+        if mob ~= lastCombatMobRef then
+            lastCombatMobRef = mob
+            lastCombatMobHP = mHP
+            lastProgressAt = os.clock()
+            S.story.stuckSeconds = 0
+        elseif mHP and lastCombatMobHP and mHP < (lastCombatMobHP - 0.5) then
+            lastCombatMobHP = mHP
+            lastProgressAt = os.clock()
+            S.story.stuckSeconds = 0
+        end
+
+        -- Always execute Unconscious story mobs immediately so kills count cleanly!
+        if mob:GetAttribute("ServerState") == "Unconscious" then
+            local mPos = getModelPosition(mob)
+            if mPos then
+                underRelease(nil)
+                tpToCFrame(CFrame.new(mPos + Vector3.new(0, 2.2, 1.8)), true)
+                fireCharRemote("Execute")
+                task.wait(0.22)
+                return
+            end
+        end
+
+        -- Heal-In-Sky safety check
+        local hpPct = (hum.MaxHealth > 0) and (hum.Health / hum.MaxHealth * 100) or 100
+        if S.farm.healInSky and (hpPct <= (S.farm.healAtPct or 35) or S.farm.healingNow) then
+            S.farm.healingNow = true
+            S.story.status = string.format("Sky Heal (%.0f%%)...", hpPct)
+            local mPos = getModelPosition(mob) or hrp.Position
+            underSet(CFrame.new(mPos + Vector3.new(0, 115, 0)))
+            if hpPct >= (S.farm.resumeAtPct or 75) then
+                S.farm.healingNow = false
+            end
+            task.wait(0.25)
+            return
+        end
+
+        if S.story.useUnderFarm then
+            local mRoot = mob:FindFirstChild("HumanoidRootPart") or mob.PrimaryPart or mob:FindFirstChildWhichIsA("BasePart")
+            if not mRoot then return end
+            local depth = tonumber(S.story.underDepth) or 8.2
+            local underPos = mRoot.Position - Vector3.new(0, depth, 0)
+            local holdCF = CFrame.new(underPos) * CFrame.Angles(math.rad(90), 0, 0)
+            underSet(holdCF)
+
+            -- Auto-equip weapon if configured (checks WeaponInHand + cooldown)
+            if S.story.autoEquipWeapon or S.farm.autoEquipWeapon then
+                S._ensureWeaponEquipped(char)
+            end
+
+            -- Combat rotation (ensure M1 & Execute are active for story combat)
+            local prevM1 = S.farm.autoM1
+            local prevExec = S.farm.autoExecute
+            local prevCrit = S.farm.autoCritical
+            local prevSkills = S.farm.autoSkills
+            S.farm.autoM1 = true
+            S.farm.autoExecute = true
+            if S.story.autoCritical then S.farm.autoCritical = true end
+            if S.story.autoSkills or forceSkills then S.farm.autoSkills = true end
+            executeCombatRotation(char, forceSkills or S.story.autoSkills)
+            S.farm.autoM1 = prevM1
+            S.farm.autoExecute = prevExec
+            S.farm.autoCritical = prevCrit
+            S.farm.autoSkills = prevSkills
+            task.wait(0.08)
+        else
+            underRelease(nil)
+            local activeMob = mob
+            followTargetGetter(function()
+                if not keepGoing() or not activeMob or not activeMob.Parent then return nil end
+                return computeFarmTargetCF(activeMob)
+            end)
+            local tPos = getModelPosition(mob)
+            if tPos and (hrp.Position - tPos).Magnitude <= ((S.farm.distance or 4.5) + 8) then
+                executeCombatRotation(char, forceSkills or S.story.autoSkills)
+            end
+            task.wait(0.10)
+        end
+    end
+
+    -- 4-Stage Anti-Stuck Watchdog
+    local function handleAntiStuck(qName, qData, arc, activeTask, prog, sumProg, markerPos, hintText, targetInst, keepGoing)
+        local sig = tostring(qName) .. "|" .. tostring(activeTask) .. "|" .. tostring(prog) .. "|" .. tostring(sumProg)
+        local now = os.clock()
+        if sig ~= lastProgressSig then
+            lastProgressSig = sig
+            lastProgressAt = now
+            lastStage1At = 0
+            lastStage2At = 0
+            S.story.stuckSeconds = 0
+            return false
+        end
+
+        local elapsed = now - lastProgressAt
+        S.story.stuckSeconds = math.floor(elapsed)
+        local qe = Remotes:FindFirstChild("QuestEvent")
+        local qft = Remotes:FindFirstChild("QuestFastTravel")
+
+        -- Stage 1 (8s): Re-sync reach locations, re-track, widen nearby prompt scan
+        if elapsed >= 8 and (now - lastStage1At >= 5) then
+            lastStage1At = now
+            S.story.status = "Anti-Stuck S1: Resync & wide scan..."
+            if qe then
+                pcall(function() qe:FireServer("RequestReachLocationSync") end)
+                pcall(function() qe:FireServer("Track", qName, true) end)
+            end
+            local hrp = getHRP()
+            local widePP = findBestNearbyPrompt(markerPos or (hrp and hrp.Position), 80, hintText, targetInst)
+            if widePP then
+                triggerPromptSmart(widePP, keepGoing)
+            end
+        end
+
+        -- Stage 2 (16s): Close hung dialogue, fire native QuestFastTravel, QuickAction rows, ReachedLocation/Claim
+        if elapsed >= 16 and (now - lastStage2At >= 6) then
+            lastStage2At = now
+            S.story.status = "Anti-Stuck S2: FastTravel & Unstick..."
+            closeActiveDialogue()
+            if qft and qft:IsA("RemoteEvent") and activeTask then
+                pcall(function() qft:FireServer("RequestObjectiveTravel", qName, activeTask) end)
+            end
+            if qe and activeTask then
+                pcall(function() qe:FireServer("ReachedLocation", qName, activeTask) end)
+                pcall(function() qe:FireServer("Claim", qName) end)
+            end
+            if MenuQuests and type(MenuQuests.GetQuickActionMenuRows) == "function" then
+                local okRows, rows = pcall(MenuQuests.GetQuickActionMenuRows, qName)
+                if okRows and type(rows) == "table" then
+                    for _, row in ipairs(rows) do
+                        if type(row) == "table" then
+                            local cb = row.OnClick or row.Callback or row.Action
+                            if type(cb) == "function" then
+                                pcall(cb)
+                                break
+                            end
+                        end
+                    end
+                end
+            end
+            -- Slight position nudge around marker in case prompt requires repositioning
+            if markerPos then
+                local angle = (now * 1.7) % (math.pi * 2)
+                local offset = Vector3.new(math.cos(angle) * 5, 2.5, math.sin(angle) * 5)
+                safeStoryMoveTo(markerPos + offset, keepGoing)
+            end
+        end
+
+        -- Stage 3 (28s): Put stuck quest on temporary 75s cooldown & rotate cleanly!
+        if elapsed >= 28 and S.story.antiStuckSkip then
+            stuckCooldowns[qName] = now + 75
+            S.story.skipCount = (S.story.skipCount or 0) + 1
+            S.story.status = "Skipped stuck: " .. tostring(qName) .. " (75s CD)"
+            underRelease(nil)
+            closeActiveDialogue()
+            lastProgressSig = ""
+            lastProgressAt = now
+            S.story.stuckSeconds = 0
+            return true
+        end
+
+        return false
+    end
+
+    local function runStoryStepOnce()
+        local keepGoing = function() return S.live and not S.unloading and S.story.enabled end
+        local char = getChar()
+        local hrp = getHRP(char)
+        local hum = getHum(char)
+        if not char or not hrp or not hum or hum.Health <= 0 then
+            underRelease(nil)
+            S.story.status = "Waiting for character..."
+            task.wait(0.5)
+            return
+        end
+
+        -- Pause story loop cleanly while auto-completing an active minigame
+        if activeMinigameName and os.clock() < activeMinigameUntil then
+            underRelease(nil)
+            lastProgressAt = os.clock()
+            S.story.stuckSeconds = 0
+            task.wait(0.3)
+            return
+        end
+
+        -- Handle active cutscenes cleanly without fighting character CFrame
+        if isInCutscene(char) then
+            underRelease(nil)
+            S.story.status = "In Cutscene (Auto-Skipping)..."
+            trySkipCutscene()
+            task.wait(0.35)
+            return
+        end
+        trySkipCutscene()
+
+        local qName, qData, arc, isActive = resolveActiveOrNextStoryQuest(false)
+        if not qName then
+            underRelease(nil)
+            S.story.currentQuest = "All Done"
+            S.story.currentTask = "-"
+            S.story.status = "All quests done in selected arc!"
+            task.wait(1.0)
+            return
+        end
+
+        S.story.currentQuest = qName
+        local qe = Remotes:FindFirstChild("QuestEvent")
+        local proxAction = Remotes:FindFirstChild("ProximityAction")
+
+        -- Request initial ReachLocation sync once per quest
+        if not syncedReachKeys[qName] and qe then
+            syncedReachKeys[qName] = true
+            pcall(function() qe:FireServer("RequestReachLocationSync") end)
+        end
+
+        -- ====================================================================
+        -- CASE A: Quest not started yet -> start directly or glide to giver
+        -- ====================================================================
+        if not isActive then
+            underRelease(nil)
+            S.story.currentTask = "Starting quest"
+            S.story.status = "Starting: " .. qName
+
+            if handleAntiStuck(qName, nil, arc, "Start", 0, 0, nil, qName, nil, keepGoing) then
+                return
+            end
+
+            if MenuQuests and type(MenuQuests.QuestStart) == "function" then
+                pcall(MenuQuests.QuestStart, qName)
+            end
+            if qe then
+                pcall(function() qe:FireServer("Start", qName) end)
+            end
+            task.wait(0.5)
+
+            local sdAfter = getServerData()
+            if not (sdAfter.Quests and sdAfter.Quests[qName]) then
+                local npc, pp = resolveQuestNPCAndPrompt(qName, nil, arc, nil)
+                local giverPos = (npc and getModelPosition(npc))
+                    or (arc and arc.data and arc.data.Island and getRegionPosition(arc.data.Island))
+                if giverPos then
+                    S.story.status = "Gliding -> Giver (" .. tostring(npc and npc.Name or qName) .. ")"
+                    if safeStoryMoveTo(giverPos + Vector3.new(0, 0, 3), keepGoing) then
+                        task.wait(0.2)
+                        npc, pp = resolveQuestNPCAndPrompt(qName, nil, arc, nil)
+                        if not pp then
+                            pp = findBestNearbyPrompt(giverPos, 28, (npc and npc.Name or "") .. " " .. qName, npc)
+                        end
+                        if pp then
+                            triggerPromptSmart(pp, keepGoing)
+                        end
+                    end
+                end
+            end
+            task.wait(0.45)
+            return
+        end
+
+        seenActiveQuests[qName] = true
+
+        -- Ensure quest is tracked so server markers & reach targets stay synced
+        if qData.Tracked == false and qe then
+            pcall(function() qe:FireServer("Track", qName, true) end)
+        end
+
+        -- ====================================================================
+        -- CASE B: Quest is Claimable -> claim directly or glide to claim NPC
+        -- ====================================================================
+        local sum = qData.TaskSummary or {}
+        local isReady = qData.Claimable == true
+            or (tonumber(sum.Amount) and tonumber(sum.Amount) > 0 and (tonumber(sum.Progress) or 0) >= tonumber(sum.Amount))
+
+        if isReady then
+            underRelease(nil)
+            S.story.currentTask = "Ready to Claim"
+            S.story.status = "Claiming: " .. qName
+
+            if MenuQuests and type(MenuQuests.ClaimQuestFromNPC) == "function" then
+                pcall(MenuQuests.ClaimQuestFromNPC, qName)
+            end
+            if qe then
+                pcall(function() qe:FireServer("Claim", qName) end)
+            end
+            task.wait(0.4)
+
+            -- Check if already claimed
+            local sdCheck = getServerData()
+            if not (sdCheck.Quests and sdCheck.Quests[qName]) then
+                syncCompletedCounter(sdCheck.Quests or {})
+                return
+            end
+
+            local mPos, tInst = resolveQuestMarkerAndTarget(qName, qData, arc)
+            local npc, pp = resolveQuestNPCAndPrompt(qName, qData, arc, tInst)
+            local claimPos = (npc and getModelPosition(npc)) or mPos
+
+            if handleAntiStuck(qName, qData, arc, "Claim", 1, sum.Progress or 0, claimPos, qName, npc or tInst, keepGoing) then
+                return
+            end
+
+            if claimPos and (hrp.Position - claimPos).Magnitude > 12 then
+                S.story.status = "Gliding -> Claim NPC (" .. tostring(npc and npc.Name or qName) .. ")"
+                safeStoryMoveTo(claimPos + Vector3.new(0, 0, 3), keepGoing)
+                task.wait(0.2)
+                npc, pp = resolveQuestNPCAndPrompt(qName, qData, arc, tInst)
+            end
+            if not pp and claimPos then
+                pp = findBestNearbyPrompt(claimPos, 24, (npc and npc.Name or "") .. " " .. qName, npc or tInst)
+            end
+            if pp then
+                if proxAction then
+                    pcall(function()
+                        proxAction:FireServer("QuestlineReport", pp, {
+                            QuestName = qName,
+                            TaskName = qData.ActiveTask,
+                            ExpectedProgress = sum.Progress or 0,
+                        })
+                    end)
+                end
+                triggerPromptSmart(pp, keepGoing)
+            end
+            task.wait(0.45)
+            return
+        end
+
+        -- ====================================================================
+        -- CASE C: Active Task Execution
+        -- ====================================================================
+        local activeTask = qData.ActiveTask
+        local tData = (activeTask and type(qData.Tasks) == "table") and qData.Tasks[activeTask] or nil
+        if not tData and type(qData.Tasks) == "table" then
+            for tn, td in pairs(qData.Tasks) do
+                if type(td) == "table" and not td.Complete then
+                    activeTask, tData = tn, td
+                    break
+                end
+            end
+        end
+
+        if not tData then
+            S.story.currentTask = "Waiting..."
+            S.story.status = "Syncing task state..."
+            if handleAntiStuck(qName, qData, arc, "Sync", 0, sum.Progress or 0, nil, qName, nil, keepGoing) then
+                return
+            end
+            task.wait(0.45)
+            return
+        end
+
+        local tType = tostring(tData.Type or "")
+        local lowerType = tType:lower()
+        local qa = type(tData.QuickAction) == "table" and tData.QuickAction or {}
+        local verb = tostring(qa.Verb or "")
+        local prog = tonumber(tData.Progress) or 0
+        local amt = tonumber(tData.Amount) or 1
+        local desc = tostring(tData.DisplayDescription or tData.Description or "")
+        S.story.currentTask = string.format("%s (%d/%d) [%s]", tostring(activeTask), prog, amt, tType)
+
+        local markerPos, targetInst, markerTitle = resolveQuestMarkerAndTarget(qName, qData, arc)
+        local hintText = table.concat({
+            tostring(qName), tostring(activeTask), tostring(markerTitle or ""),
+            tostring(qa.Track or ""), verb, desc,
+        }, " ")
+
+        -- Run 4-stage anti-stuck monitor (skip anti-stuck nudges while actively fishing!)
+        local isFishTaskEarly = tType == "CaughtPull" or verb == "Fish" or lowerType:find("caught") or lowerType:find("fish")
+        local fishActivelyWorking = isFishTaskEarly and storyDrivingFish
+            and not tostring(S.fish.status or ""):find("Equip Fishing Rod", 1, true)
+            and not tostring(S.fish.status or ""):find("sold out", 1, true)
+        if not fishActivelyWorking then
+            if handleAntiStuck(qName, qData, arc, activeTask, prog, sum.Progress or 0, markerPos, hintText, targetInst, keepGoing) then
+                return
+            end
+        else
+            lastProgressAt = os.clock()
+            S.story.stuckSeconds = 0
+        end
+
+        -- --------------------------------------------------------------------
+        -- 1. ReachLocation / Voyage / Island Arrival Tasks
+        -- --------------------------------------------------------------------
+        local reachKey = tostring(qName) .. "::" .. tostring(activeTask)
+        local rt = S.quest.reachTargets[reachKey]
+        local isReachType = rt ~= nil
+            or lowerType:find("reach") or lowerType:find("location")
+            or lowerType:find("arrive") or lowerType:find("voyage") or lowerType:find("visit")
+
+        if isReachType then
+            local rPos = (rt and typeof(rt.Position) == "Vector3" and rt.Position) or markerPos
+            if rPos then
+                S.story.status = "Gliding -> Reach (" .. tostring(activeTask) .. ")"
+                if safeStoryMoveTo(rPos, keepGoing) then
+                    if qe then
+                        pcall(function() qe:FireServer("ReachedLocation", qName, activeTask) end)
+                    end
+                    -- Tiny movement step inside trigger zone in case server uses Touch/Magnitude polling
+                    local h2 = getHum()
+                    if h2 then pcall(function() h2:MoveTo(rPos + Vector3.new(2, 0, 0)) end) end
+                    task.wait(0.35)
+                end
+                return
+            end
+        end
+
+        -- --------------------------------------------------------------------
+        -- 1B. Wanted / Notice Board Poster Tasks (e.g. "Take the notice" -> StartWanted)
+        -- --------------------------------------------------------------------
+        local rawDesc = tostring(tData.Description or "")
+        local rawDescLow = rawDesc:lower()
+        local titleLow = tostring(markerTitle or ""):lower()
+        local matchedPoster = findMatchingWantedPoster(rawDesc .. " " .. tostring(activeTask) .. " " .. desc, arc and arc.data and arc.data.Island)
+        local isTakeNoticeTask = matchedPoster ~= nil and (
+            verb == "Take"
+            or tostring(activeTask):lower():find("take")
+            or rawDescLow:find("take ")
+            or rawDescLow:find("off the poster")
+            or rawDescLow:find("poster wall")
+            or titleLow:find("poster")
+            or titleLow:find("board")
+        )
+
+        if isTakeNoticeTask then
+            underRelease(nil)
+            if markerPos and (hrp.Position - markerPos).Magnitude > 18 then
+                S.story.status = "Gliding -> Poster Board (" .. tostring(matchedPoster.DisplayName or matchedPoster.Id) .. ")"
+                if not safeStoryMoveTo(markerPos, keepGoing) then return end
+                task.wait(0.2)
+            end
+            local be = Remotes:FindFirstChild("BountyEvent")
+            if be and be:IsA("RemoteEvent") then
+                S.story.status = "Taking Notice: " .. tostring(matchedPoster.DisplayName or matchedPoster.Id)
+                pcall(function()
+                    be:FireServer("StartWanted", matchedPoster.Id)
+                end)
+                task.wait(0.6)
+                return
+            end
+        end
+
+        -- --------------------------------------------------------------------
+        -- 2. Carry / Heavy Object / QuestSense / Equip Tasks
+        -- --------------------------------------------------------------------
+        local carrying = char:GetAttribute("CarryingObject") == true or char:GetAttribute("Carrying") == true
+        if carrying and markerPos then
+            S.story.status = "Delivering object -> " .. tostring(activeTask)
+            if safeStoryMoveTo(markerPos, keepGoing) then
+                local throwRem = Remotes:FindFirstChild("ThrowHeavyObject")
+                if throwRem and throwRem:IsA("RemoteEvent") then
+                    pcall(function() throwRem:FireServer() end)
+                end
+                local pp = findBestNearbyPrompt(markerPos, 24, hintText, targetInst)
+                if pp then triggerPromptSmart(pp, keepGoing) end
+            end
+            task.wait(0.35)
+            return
+        end
+
+        if lowerType:find("sense") or desc:lower():find("quest sense") then
+            local qse = Remotes:FindFirstChild("QuestSenseEvent")
+            if qse and qse:IsA("RemoteEvent") then
+                S.story.status = "Triggering Quest Sense..."
+                pcall(function() qse:FireServer("Toggle") end)
+                task.wait(0.5)
+            end
+        end
+
+        if lowerType:find("equip") and char:GetAttribute("WeaponInHand") ~= true then
+            S.story.status = "Equipping weapon..."
+            S._ensureWeaponEquipped(char)
+            task.wait(0.35)
+        end
+
+        -- --------------------------------------------------------------------
+        -- 2B. Escort Tasks (e.g. Verb == "Escort" — clear Patrols + guide NPC to EscortGoal!)
+        -- --------------------------------------------------------------------
+        if verb == "Escort" or rawDescLow:find("escort") or rawDescLow:find("walk .* home") then
+            -- 1. Clear any hostile patrol/enemy markers in Workspace.Entities first!
+            local escortGoalPos = nil
+            local patrolMob = nil
+            if type(tData.Markers) == "table" then
+                for _, mk in ipairs(tData.Markers) do
+                    if type(mk) == "table" then
+                        local inst = resolveInstanceByPath(mk.TargetInstance) or resolveInstanceByPath(mk.TargetPath)
+                        local tp = tostring(mk.TargetPath or "")
+                        local mt = tostring(mk.Title or ""):lower()
+                        if tp:find("EscortGoal", 1, true) or mt:find("diner") or mt:find("goal") or mt:find("home") or mt:find("safe") then
+                            escortGoalPos = (inst and getModelPosition(inst)) or parseVector3(mk.Position)
+                        elseif inst then
+                            local mobMdl = inst:IsA("Model") and inst or inst:FindFirstAncestorOfClass("Model")
+                            if mobMdl and isMobEntity(mobMdl) and isEntityAlive(mobMdl) then
+                                patrolMob = mobMdl
+                            end
+                        end
+                    end
+                end
+            end
+
+            if patrolMob and S.story.autoCombat then
+                fightStoryMobStep(patrolMob, false, keepGoing)
+                return
+            end
+
+            -- 2. Walk smoothly toward EscortGoal so escorted NPC follows us cleanly!
+            local goal = escortGoalPos or markerPos
+            if goal then
+                underRelease(nil)
+                local distGoal = (hrp.Position - goal).Magnitude
+                if distGoal > 8 then
+                    S.story.status = string.format("Escorting -> %s (%.0fm)", tostring(markerTitle or "Goal"), distGoal)
+                    -- Step along the ground smoothly (max 14 studs per step) so follower NPC never loses tether
+                    local dir = goal - hrp.Position
+                    local stepPos = (distGoal <= 14) and goal or (hrp.Position + dir.Unit * 12)
+                    local ground = raycastSolidGround(stepPos.X, stepPos.Y + 20, stepPos.Z)
+                    if ground then stepPos = Vector3.new(stepPos.X, ground.Y + 3.2, stepPos.Z) end
+                    tpToCFrame(CFrame.new(stepPos), true)
+                    local h2 = getHum()
+                    if h2 then pcall(function() h2:MoveTo(goal) end) end
+                    task.wait(0.45)
+                else
+                    if qe then pcall(function() qe:FireServer("ReachedLocation", qName, activeTask) end) end
+                    task.wait(0.4)
+                end
+                return
+            end
+        end
+
+        -- --------------------------------------------------------------------
+        -- 2C. Fishing Tasks (e.g. Type == "CaughtPull", Verb == "Fish" -> reuse AutoFish!)
+        -- --------------------------------------------------------------------
+        local isFishTask = tType == "CaughtPull" or verb == "Fish" or lowerType:find("caught") or lowerType:find("fish")
+        if isFishTask then
+            underRelease(nil)
+            if markerPos and (hrp.Position - markerPos).Magnitude > 10 then
+                if storyDrivingFish then
+                    storyDrivingFish = false
+                    S.fish.enabled = false
+                end
+                S.story.status = "Gliding -> Fishing Spot (" .. tostring(markerTitle or activeTask) .. ")"
+                if not safeStoryMoveTo(markerPos, keepGoing) then return end
+                task.wait(0.25)
+            end
+            if not storyDrivingFish then
+                storyDrivingFish = true
+                lastStoryFishCaught = S.fish.caught or 0
+                S.fish.autoEquipRod = true
+                S.fish.autoFaceWater = true
+                S.fish.autoBuyBait = true
+                S.fish.enabled = true
+            end
+            if (S.fish.caught or 0) ~= lastStoryFishCaught then
+                lastStoryFishCaught = S.fish.caught or 0
+                lastProgressAt = os.clock()
+                S.story.stuckSeconds = 0
+            end
+            S.story.status = "Fishing: " .. tostring(S.fish.status)
+            task.wait(0.4)
+            return
+        elseif storyDrivingFish then
+            storyDrivingFish = false
+            S.fish.enabled = false
+        end
+
+        -- --------------------------------------------------------------------
+        -- 3. Party / Mission Tasks
+        -- --------------------------------------------------------------------
+        if S.story.autoMission and (tType == "PartyCreated" or tType == "MissionDispatched" or tType == "MissionFinished" or verb == "Dispatch" or verb == "Form") then
+            local now = os.clock()
+            if now - lastStoryMissionAt >= 3.0 then
+                lastStoryMissionAt = now
+                local pr = Remotes:FindFirstChild("PartyRequest")
+                local mr = Remotes:FindFirstChild("MissionRequest")
+                if tType == "PartyCreated" or verb == "Form" then
+                    S.story.status = "Creating solo party..."
+                    if pr and pr:IsA("RemoteFunction") then
+                        pcall(function() pr:InvokeServer("Create") end)
+                    end
+                else
+                    S.story.status = "Dispatching mission..."
+                    if mr and mr:IsA("RemoteFunction") then
+                        pcall(function() mr:InvokeServer("Dispatch") end)
+                    end
+                end
+            end
+            local mob = findStoryMobTarget(markerPos, hintText, 240)
+            if mob and S.story.autoCombat then
+                fightStoryMobStep(mob, false, keepGoing)
+                return
+            end
+            task.wait(0.4)
+            return
+        end
+
+        -- --------------------------------------------------------------------
+        -- 4. Combat / Boss / Duel / StyleMove / Technique / Wanted Notice Kill Tasks
+        -- --------------------------------------------------------------------
+        local descLow = desc:lower()
+        local posterMobType = (matchedPoster and not isTakeNoticeTask and type(matchedPoster.MobType) == "string") and matchedPoster.MobType or nil
+        local isCombatTask = verb == "Fight"
+            or posterMobType ~= nil
+            or lowerType:find("kill") or lowerType:find("defeat") or lowerType:find("beat")
+            or lowerType:find("wanted") or lowerType:find("bounty") or lowerType:find("notice")
+            or lowerType:find("style") or lowerType:find("technique") or lowerType:find("boss")
+            or lowerType:find("combat") or lowerType:find("duel")
+            or rawDescLow:find("defeat ") or rawDescLow:find("beat ") or rawDescLow:find("kill ")
+
+        -- StyleMoveTaught ("Learn the technique" after duel) is a talk-to-trainer task unless a private duel mob is alive
+        if lowerType == "stylemovetaught" then
+            isCombatTask = false
+        end
+
+        local mobTarget = findStoryMobTarget(markerPos, hintText, isCombatTask and 240 or 90, posterMobType)
+        -- Only fight ambient non-private mobs if it's actually a combat task!
+        local mobPriv = mobTarget and mobTarget:GetAttribute("QuestPrivateOwnerId")
+        if mobTarget and not isCombatTask and (not mobPriv or mobPriv == 0 or isForeignPrivateMob(mobTarget)) then
+            mobTarget = nil
+        end
+
+        if (isCombatTask or mobTarget) and S.story.autoCombat then
+            if mobTarget then
+                local forceSkills = lowerType:find("technique") ~= nil or lowerType:find("style") ~= nil
+                fightStoryMobStep(mobTarget, forceSkills, keepGoing)
+                return
+            end
+
+            -- Combat task, but mob/duel hasn't spawned yet -> glide to marker & trigger NPC / Sigil
+            underRelease(nil)
+            if markerPos then
+                if (hrp.Position - markerPos).Magnitude > 16 then
+                    S.story.status = "Gliding -> Combat Area (" .. tostring(activeTask) .. ")"
+                    safeStoryMoveTo(markerPos, keepGoing)
+                    task.wait(0.25)
+                else
+                    S.story.status = "Waiting/Triggering target (" .. tostring(posterMobType or activeTask) .. ")..."
+                    if not posterMobType and os.clock() - lastStoryInteractAt >= 2.0 then
+                        lastStoryInteractAt = os.clock()
+                        local npc, pp = resolveQuestNPCAndPrompt(qName, qData, arc, targetInst)
+                        if not pp then
+                            pp = findBestNearbyPrompt(markerPos, 28, hintText, targetInst)
+                        end
+                        if pp then
+                            if proxAction then
+                                pcall(function()
+                                    proxAction:FireServer("QuestlineReport", pp, {
+                                        QuestName = qName,
+                                        TaskName = activeTask,
+                                        ExpectedProgress = prog,
+                                    })
+                                end)
+                            end
+                            triggerPromptSmart(pp, keepGoing)
+                        end
+                    end
+                    task.wait(0.35)
+                end
+                return
+            end
+        end
+
+        -- --------------------------------------------------------------------
+        -- 5. Universal Interact / Take / Poster / Prop / NPC Talk / Report
+        -- --------------------------------------------------------------------
+        underRelease(nil)
+        local npc, pp = resolveQuestNPCAndPrompt(qName, qData, arc, targetInst, markerPos)
+        local destPos = (pp and getModelPosition(pp.Parent)) or markerPos or (npc and getModelPosition(npc))
+
+        if destPos then
+            if (hrp.Position - destPos).Magnitude > 9 then
+                S.story.status = "Gliding -> " .. tostring(markerTitle or (npc and npc.Name) or activeTask)
+                if not safeStoryMoveTo(destPos, keepGoing) then return end
+                task.wait(0.2)
+                -- Re-resolve targetInst/NPC/prompt now that the area has streamed in!
+                markerPos, targetInst, markerTitle = resolveQuestMarkerAndTarget(qName, qData, arc)
+                npc, pp = resolveQuestNPCAndPrompt(qName, qData, arc, targetInst, markerPos)
+                destPos = (pp and getModelPosition(pp.Parent)) or markerPos or (npc and getModelPosition(npc)) or destPos
+            end
+
+            if os.clock() - lastStoryInteractAt >= 1.15 then
+                lastStoryInteractAt = os.clock()
+                S.story.status = "Interacting: " .. tostring(markerTitle or (npc and npc.Name) or activeTask)
+
+                if not pp then
+                    pp = findBestNearbyPrompt(destPos, 18, hintText, targetInst or npc)
+                end
+
+                if pp then
+                    if proxAction then
+                        pcall(function()
+                            proxAction:FireServer("QuestlineReport", pp, {
+                                QuestName = qName,
+                                TaskName = activeTask,
+                                ExpectedProgress = prog,
+                            })
+                        end)
+                    end
+                    triggerPromptSmart(pp, keepGoing)
+                else
+                    -- Fallback: fire ReachedLocation in case this QuestStep is location-triggered
+                    if qe then
+                        pcall(function() qe:FireServer("ReachedLocation", qName, activeTask) end)
+                    end
+                end
+            end
+        else
+            S.story.status = "No marker yet for: " .. tostring(activeTask)
+        end
+
+        task.wait(0.32)
+    end
+
+    S._story = {
+        reset = function(clearSkips)
+            underRelease(nil)
+            closeActiveDialogue()
+            if storyDrivingFish then
+                storyDrivingFish = false
+                S.fish.enabled = false
+            end
+            activeMinigameName = nil
+            activeMinigameUntil = 0
+            lockedStoryMob = nil
+            lastCombatMobRef = nil
+            lastCombatMobHP = nil
+            lastProgressSig = ""
+            lastProgressAt = os.clock()
+            S.story.stuckSeconds = 0
+            if clearSkips then
+                table.clear(stuckCooldowns)
+                S.story.skipCount = 0
+            end
+            if not S.story.enabled then
+                S.story.status = "Idle"
+            end
+        end,
+        clearSkips = function()
+            table.clear(stuckCooldowns)
+            S.story.skipCount = 0
+            lastProgressSig = ""
+            lastProgressAt = os.clock()
+        end,
+        getSkippedCount = function()
+            local n = 0
+            local now = os.clock()
+            for _, exp in pairs(stuckCooldowns) do
+                if exp > now then n = n + 1 end
+            end
+            return n
+        end,
+    }
+
+    spawnLoop("AutoStory", function()
+        if not S.story.enabled then
+            if storyHoldingUnder then underRelease(nil) end
+            if S.story.status ~= "Idle" then
+                S.story.status = "Idle"
+                S.story.stuckSeconds = 0
+            end
+            task.wait(0.35)
+            return
+        end
+        runStoryStepOnce()
+    end)
+end)()
+
+-- ============================================================================
+-- AUTO FARM MISSION ENGINE (MISSIONQUEUE + MARKED TARGETS + SHARED COMBAT)
+-- ============================================================================
+local MissionQueue
+pcall(function()
+    MissionQueue = require(ReplicatedStorage:WaitForChild("Modules"):WaitForChild("Client"):WaitForChild("MissionQueue"))
+end)
+
+local function clearMissionTargets()
+    table.clear(S.mission.enemies)
+    table.clear(S.mission.objects)
+    table.clear(S.mission.zones)
+    S.mission.escort = nil
+end
+
+local missionRemote = Remotes:FindFirstChild("Mission")
+if missionRemote and missionRemote:IsA("RemoteEvent") then
+    addConn(missionRemote.OnClientEvent:Connect(function(action, a1, a2, a3)
+        if not S.live or S.unloading then return end
+        if action == "Receive" then
+            if type(a1) == "string" and a1 ~= "" then
+                S.mission.activeName = a1
+            elseif S.mission.activeName == "-" then
+                S.mission.activeName = "Active Mission"
+            end
+        elseif action == "Mark" or action == "Billboard" then
+            if typeof(a1) == "Instance" and a1.Parent then
+                local kind = tostring(a2 or "Enemy")
+                if kind == "Enemy" then
+                    S.mission.enemies[a1] = true
+                elseif kind == "Object" then
+                    S.mission.objects[a1] = true
+                end
+            end
+        elseif action == "Text" then
+            if typeof(a1) == "Instance" and a1.Parent then
+                local model = a1:IsA("Model") and a1 or a1:FindFirstAncestorOfClass("Model")
+                if model and isMobEntity(model) then
+                    S.mission.enemies[model] = true
+                else
+                    S.mission.objects[a1] = true
+                end
+            end
+        elseif action == "EscortRoyalty" then
+            if typeof(a1) == "Instance" and a1.Parent then
+                S.mission.escort = a1
+            end
+        elseif action == "Zone" then
+            if type(a1) == "string" and (typeof(a2) == "Vector3" or typeof(a2) == "Instance") then
+                S.mission.zones[a1] = a2
+            end
+        elseif action == "ZoneClear" then
+            if type(a1) == "string" then S.mission.zones[a1] = nil end
+        elseif action == "Cleanup" then
+            if S.mission.activeName ~= "-" then
+                S.mission.completed = S.mission.completed + 1
+            end
+            S.mission.activeName = "-"
+            clearMissionTargets()
+        end
+    end))
+end
+
+local function getActivePartyMissionFolder()
+    local mf = Workspace:FindFirstChild("Missions")
+    if not mf then return nil end
+    local myMissionId = LocalPlayer:GetAttribute("MissionId")
+    if myMissionId ~= nil then
+        local direct = mf:FindFirstChild(tostring(myMissionId))
+        if direct and direct:GetAttribute("Alive") ~= false then
+            return direct
+        end
+    end
+    local myPartyId = LocalPlayer:GetAttribute("PartyId")
+    if not myPartyId then return nil end
+    for _, folder in ipairs(mf:GetChildren()) do
+        if tostring(folder:GetAttribute("PartyId")) == tostring(myPartyId) and folder:GetAttribute("Alive") ~= false then
+            return folder
+        end
+    end
+    return nil
+end
+
+local function findMissionEnemyTarget(missionPos)
+    local hrp = getHRP()
+    if not hrp then return nil, false end
+
+    local best, bestDist, isDowned = nil, math.huge, false
+
+    local function consider(inst)
+        if not inst or not inst.Parent then return end
+        local model = inst:IsA("Model") and inst or inst:FindFirstAncestorOfClass("Model")
+        if not model or model == getChar() or Players:GetPlayerFromCharacter(model) then return end
+        local hum = model:FindFirstChildOfClass("Humanoid")
+        local state = model:GetAttribute("ServerState")
+        if state == "Dying" then return end
+        local downed = isEntityDowned(model)
+        if hum and hum.Health <= 0 and not downed then return end
+        local pos = getModelPosition(model)
+        if not pos then return end
+        local d = (pos - hrp.Position).Magnitude
+        -- Prioritize downed mission enemies for Execute/Plunder completion!
+        local score = downed and (d - 5000) or d
+        if score < bestDist then
+            bestDist = score
+            best = model
+            isDowned = downed
+        end
+    end
+
+    -- 1. Server-marked mission enemies
+    for inst in pairs(S.mission.enemies) do
+        if inst and inst.Parent then
+            consider(inst)
+        else
+            S.mission.enemies[inst] = nil
+        end
+    end
+    if best then return best, isDowned end
+
+    -- 2. Any entity with MissionBillboard attached or near mission position
+    local ent = Workspace:FindFirstChild("Entities")
+    if ent then
+        for _, m in ipairs(ent:GetChildren()) do
+            if isMobEntity(m) then
+                local hasBill = m:FindFirstChild("MissionBillboard", true) ~= nil
+                if hasBill then
+                    consider(m)
+                elseif missionPos then
+                    if not isForeignPrivateMob(m) then
+                        local pos = getModelPosition(m)
+                        if pos and (pos - missionPos).Magnitude <= 160 then
+                            consider(m)
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return best, isDowned
+end
+
+local function findMissionObjectTarget(missionPos)
+    local hrp = getHRP()
+    if not hrp then return nil, nil end
+
+    for inst in pairs(S.mission.objects) do
+        if inst and inst.Parent then
+            local pos = getModelPosition(inst)
+            if pos then
+                local pp = inst:FindFirstChildWhichIsA("ProximityPrompt", true)
+                return inst, pp
+            end
+        else
+            S.mission.objects[inst] = nil
+        end
+    end
+
+    if missionPos then
+        for _, folder in ipairs({ Workspace:FindFirstChild("Missions"), Workspace:FindFirstChild("QuestProps") }) do
+            if folder then
+                for _, pp in ipairs(folder:GetDescendants()) do
+                    if pp:IsA("ProximityPrompt") and pp.Enabled then
+                        local pPos = getModelPosition(pp.Parent)
+                        if pPos and (pPos - missionPos).Magnitude <= 120 then
+                            return pp.Parent, pp
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return nil, nil
+end
+
+local lastMissionDispatchAt = 0
+local lastMissionInteractAt = 0
+local lastMissionRequeueAt = 0
+local currentMissionTarget = nil
+
+function API.DispatchMissionNow()
+    local mode = (S.mission.mode == "PvP") and "PvP" or "PvE"
+    if MissionQueue then
+        if not LocalPlayer:GetAttribute("PartyId") and type(MissionQueue.ToggleParty) == "function" then
+            pcall(MissionQueue.ToggleParty)
+            task.wait(0.55)
+        end
+        local st = type(MissionQueue.Get) == "function" and MissionQueue.Get() or nil
+        if st and (st.Busy or st.Phase == "Queued" or st.Phase == "Deployed") then
+            return true
+        end
+        if type(MissionQueue.CanPress) == "function" then
+            local can, why = MissionQueue.CanPress()
+            if not can then
+                S.mission.status = tostring(why or "Cannot dispatch")
+                return false
+            end
+        end
+        if type(MissionQueue.SetPosting) == "function" then
+            pcall(MissionQueue.SetPosting, nil)
+        end
+        if type(MissionQueue.Press) == "function" then
+            local ok = pcall(MissionQueue.Press, mode)
+            if ok then return true end
+        end
+    end
+    local mr = Remotes:FindFirstChild("MissionRequest")
+    if mr and mr:IsA("RemoteFunction") then
+        local ok, res = pcall(function() return mr:InvokeServer("Dispatch", mode, nil) end)
+        return ok and res == true
+    end
+    return false
+end
+
+spawnLoop("AutoMission", function()
+    if not S.mission.enabled or S.story.enabled or S.outpost.enabled or S.ship.enabled or S.islandBoss.enabled then
+        currentMissionTarget = nil
+        if S.mission.status ~= "Idle" then
+            S.mission.status = "Idle"
+            if not S.farm.enabled and not S.farm.autoBoss and not S.story.enabled and not S.outpost.enabled and not S.ship.enabled and not S.islandBoss.enabled then
+                cancelMove()
+            end
+        end
+        task.wait(0.35)
+        return
+    end
+
+    local char = getChar()
+    local hrp = getHRP(char)
+    local hum = getHum(char)
+    if not char or not hrp or not hum or hum.Health <= 0 then
+        currentMissionTarget = nil
+        S.mission.status = "Waiting for character..."
+        task.wait(0.5)
+        return
+    end
+
+    -- 0. Auto-Requeue if Mission Success summary screen is visible
+    local objGui = LocalPlayer.PlayerGui:FindFirstChild("Objective")
+    local succFrame = objGui and objGui:FindFirstChild("Success")
+    if succFrame and succFrame.Visible then
+        currentMissionTarget = nil
+        cancelMove()
+        S.mission.status = "Mission Complete -> Requeueing..."
+        if os.clock() - lastMissionRequeueAt >= 2.5 then
+            lastMissionRequeueAt = os.clock()
+            local objRem = Remotes:FindFirstChild("Objective")
+            if objRem and objRem:IsA("RemoteEvent") then
+                pcall(function() objRem:FireServer("Requeue") end)
+            end
+        end
+        task.wait(0.5)
+        return
+    end
+
+    -- 1. Ensure solo party exists
+    if not LocalPlayer:GetAttribute("PartyId") then
+        currentMissionTarget = nil
+        S.mission.status = "Creating party..."
+        if MissionQueue and type(MissionQueue.ToggleParty) == "function" then
+            pcall(MissionQueue.ToggleParty)
+        end
+        task.wait(0.8)
+        return
+    end
+
+    -- 2. Check MissionQueue phase & active mission state
+    local mFolder = getActivePartyMissionFolder()
+    local mGui = LocalPlayer.PlayerGui:FindFirstChild("Mission")
+    local qState = (MissionQueue and type(MissionQueue.Get) == "function") and MissionQueue.Get() or nil
+    local hasMissionId = LocalPlayer:GetAttribute("MissionId") ~= nil
+    local isActive = (mFolder ~= nil)
+        or hasMissionId
+        or (mGui and mGui.Enabled == true)
+        or (qState and qState.Phase == "Deployed")
+
+    if not isActive then
+        currentMissionTarget = nil
+        cancelMove()
+        S.mission.activeName = "-"
+
+        if qState and (qState.Phase == "Queued" or qState.Busy) then
+            local sTxt = (MissionQueue and type(MissionQueue.GetSearchText) == "function")
+                and select(2, pcall(MissionQueue.GetSearchText))
+                or nil
+            S.mission.status = (type(sTxt) == "string" and sTxt ~= "") and sTxt or "Queued / Setting out..."
+            task.wait(0.5)
+            return
+        end
+
+        if MissionQueue and type(MissionQueue.GetCombat) == "function" then
+            local combatTxt = MissionQueue.GetCombat()
+            if combatTxt then
+                S.mission.status = "Waiting: " .. tostring(combatTxt)
+                task.wait(0.8)
+                return
+            end
+        end
+
+        if qState and type(qState.Notice) == "table" and qState.Notice.Tone == "Refused" and qState.Notice.Text then
+            S.mission.status = tostring(qState.Notice.Text)
+            if os.clock() - lastMissionDispatchAt < 5.0 then
+                task.wait(0.6)
+                return
+            end
+        end
+
+        if os.clock() - lastMissionDispatchAt >= 3.0 then
+            lastMissionDispatchAt = os.clock()
+            S.mission.status = "Dispatching " .. tostring(S.mission.mode) .. " job..."
+            API.DispatchMissionNow()
+        end
+        task.wait(0.5)
+        return
+    end
+
+    -- Active Mission Name & Position
+    local mName = (mFolder and mFolder:GetAttribute("MissionName"))
+        or (objGui and objGui:FindFirstChild("Root") and objGui.Root:FindFirstChild("Header") and objGui.Root.Header:FindFirstChild("Header") and objGui.Root.Header.Header.Text ~= "" and objGui.Root.Header.Header.Text)
+        or (mGui and mGui:FindFirstChild("TitleLabel", true) and mGui:FindFirstChild("TitleLabel", true).Text ~= "" and mGui:FindFirstChild("TitleLabel", true).Text)
+        or (S.mission.activeName ~= "-" and S.mission.activeName)
+        or "Active Mission"
+    S.mission.activeName = tostring(mName)
+
+    local missionPos = mFolder and parseVector3(mFolder:GetAttribute("Position")) or nil
+    if not missionPos then
+        for _, z in pairs(S.mission.zones) do
+            if typeof(z) == "Vector3" then missionPos = z break
+            elseif typeof(z) == "Instance" then missionPos = getModelPosition(z) if missionPos then break end end
+        end
+    end
+    if not missionPos and S.mission.escort and S.mission.escort.Parent then
+        missionPos = getModelPosition(S.mission.escort)
+    end
+
+    -- Priority 1: Fight / Execute mission enemies (uses shared Position & Combat + Hybrid TP/Tween)
+    local enemy, isDowned = findMissionEnemyTarget(missionPos)
+    if enemy then
+        local eName = enemy:GetAttribute("IngameName") or enemy:GetAttribute("MobType") or enemy.Name
+        if isDowned then
+            currentMissionTarget = nil
+            S.mission.status = "Executing: " .. tostring(eName)
+            local ePos = getModelPosition(enemy)
+            if ePos then
+                moveToCFrame(CFrame.new(ePos + Vector3.new(0, 2, 2)))
+                if (hrp.Position - ePos).Magnitude <= 10 then
+                    fireCharRemote("Execute")
+                end
+            end
+            task.wait(0.25)
+            return
+        end
+
+        S.mission.status = "Fighting: " .. tostring(eName)
+        if currentMissionTarget ~= enemy or not moveState.active or not moveState.continuous then
+            currentMissionTarget = enemy
+            local targetMob = enemy
+            followTargetGetter(function()
+                if not S.mission.enabled or S.story.enabled or S.outpost.enabled or S.ship.enabled or not targetMob or not targetMob.Parent then return nil end
+                return computeFarmTargetCF(targetMob)
+            end)
+        end
+        local ePos = getModelPosition(enemy)
+        if ePos and (hrp.Position - ePos).Magnitude <= ((S.farm.distance or 8) + 8) then
+            executeCombatRotation(char, false)
+        end
+        task.wait(0.12)
+        return
+    end
+    currentMissionTarget = nil
+
+    -- Priority 2: Mission Object / Repair / Briefcase / Plunder prompt
+    local obj, pp = findMissionObjectTarget(missionPos)
+    if obj then
+        local oPos = getModelPosition(obj)
+        if oPos then
+            S.mission.status = "Objective: " .. tostring(obj.Name)
+            if (hrp.Position - oPos).Magnitude > 8 then
+                moveToCFrame(CFrame.new(oPos + Vector3.new(0, 3, 2)))
+            else
+                if pp and pp.Enabled and (os.clock() - lastMissionInteractAt >= 0.6) then
+                    lastMissionInteractAt = os.clock()
+                    if type(fireproximityprompt) == "function" then
+                        pcall(fireproximityprompt, pp)
+                    end
+                elseif not pp then
+                    executeCombatRotation(char, false)
+                end
+            end
+            task.wait(0.25)
+            return
+        end
+    end
+
+    -- Priority 3: Travel to Mission Zone / Escort NPC
+    if missionPos then
+        if (hrp.Position - missionPos).Magnitude > 14 then
+            S.mission.status = "Moving -> " .. tostring(mName)
+            moveToCFrame(CFrame.new(missionPos + Vector3.new(0, 6, 0)))
+        else
+            S.mission.status = "Holding at " .. tostring(mName)
+        end
+    else
+        S.mission.status = "Waiting for mission marker..."
+    end
+
+    task.wait(0.3)
+end)
+
+-- ============================================================================
+-- AUTO QUEST & REACH LOCATION LISTENER
+-- ============================================================================
+local qeRemote = Remotes:FindFirstChild("QuestEvent")
+if qeRemote and qeRemote:IsA("RemoteEvent") then
+    addConn(qeRemote.OnClientEvent:Connect(function(action, payload)
+        if not S.live or S.unloading then return end
+        if action == "SetReachLocation" and type(payload) == "table" then
+            local key = tostring(payload.QuestName) .. "::" .. tostring(payload.TaskName)
+            if payload.Active == false then
+                S.quest.reachTargets[key] = nil
+            elseif typeof(payload.Position) == "Vector3" then
+                S.quest.reachTargets[key] = {
+                    QuestName = payload.QuestName,
+                    TaskName = payload.TaskName,
+                    Position = payload.Position,
+                    Radius = type(payload.Radius) == "number" and payload.Radius or 8,
+                }
+            end
+        end
+    end))
+end
+
+spawnLoop("AutoQuest", function()
+    if not S.quest.autoQuest then
+        task.wait(0.4)
+        return
+    end
+
+    local sd = getServerData()
+    local quests = sd.Quests
+    local qe = Remotes:FindFirstChild("QuestEvent")
+    local hrp = getHRP()
+
+    if type(quests) == "table" and qe then
+        for qName, qData in pairs(quests) do
+            if type(qData) == "table" and qName ~= "CompletedQuests" and qName ~= "RepeatableCooldowns" then
+                if S.quest.autoClaim and qData.Claimable then
+                    pcall(function() qe:FireServer("Claim", qName) end)
+                    task.wait(0.25)
+                end
+            end
+        end
+    end
+
+    if S.quest.autoReach and qe and hrp then
+        for _, rt in pairs(S.quest.reachTargets) do
+            if not S.quest.autoQuest then break end
+            if (hrp.Position - rt.Position).Magnitude > (rt.Radius - 1) then
+                moveToCFrame(CFrame.new(rt.Position + Vector3.new(0, 3, 0)))
+            else
+                pcall(function() qe:FireServer("ReachedLocation", rt.QuestName, rt.TaskName) end)
+            end
+            break
+        end
+    end
+
+    if S.quest.autoInteract and hrp and type(fireproximityprompt) == "function" then
+        local mapRegions = Workspace:FindFirstChild("Map") and Workspace.Map:FindFirstChild("Regions")
+        if mapRegions then
+            for _, pp in ipairs(mapRegions:GetDescendants()) do
+                if pp:IsA("ProximityPrompt") and pp.Enabled then
+                    local pPos = getModelPosition(pp.Parent)
+                    if pPos and (pPos - hrp.Position).Magnitude <= (pp.MaxActivationDistance + 4) then
+                        pcall(fireproximityprompt, pp)
+                    end
+                end
+            end
+        end
+    end
+
+    task.wait(0.45)
+end)
+
+-- ============================================================================
+-- WORLD COLLECT (FRUITS, CHESTS, FINDS) & BOAT BOOST
+-- ============================================================================
+local function getManagedChests()
+    local list, seen = {}, {}
+    for _, c in ipairs(CollectionService:GetTagged("ManagedLootChest")) do
+        if c and c.Parent and not seen[c] then
+            seen[c] = true
+            table.insert(list, c)
+        end
+    end
+    local regions = Workspace:FindFirstChild("Map") and Workspace.Map:FindFirstChild("Regions")
+    if regions then
+        for _, r in ipairs(regions:GetChildren()) do
+            local pp = r:FindFirstChild("ProximityPrompts")
+            local lc = pp and pp:FindFirstChild("LootChests")
+            if lc then
+                for _, c in ipairs(lc:GetChildren()) do
+                    if not seen[c] then
+                        seen[c] = true
+                        table.insert(list, c)
+                    end
+                end
+            end
+        end
+    end
+    return list
+end
+
+local function getActiveFinds()
+    local finds = {}
+    local fcMod = LocalPlayer.PlayerScripts:FindFirstChild("MainPlayer")
+        and LocalPlayer.PlayerScripts.MainPlayer:FindFirstChild("FindsClient")
+    if fcMod then
+        local ok, FC = pcall(require, fcMod)
+        if ok and type(FC) == "table" and type(FC.Start) == "function" then
+            for _, uv in ipairs(debug.getupvalues(FC.Start)) do
+                if type(uv) == "table" then
+                    for id, entry in pairs(uv) do
+                        if type(entry) == "table" and type(entry.Item) == "table" and typeof(entry.Item.Position) == "Vector3" then
+                            table.insert(finds, { id = id, item = entry.Item, prompt = entry.Prompt })
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return finds
+end
+
+-- ============================================================================
+-- WORLD COLLECT: UNIFIED ISLAND-HOP UNDERGROUND STEALTH CHEST & FRUIT FARM
+-- ============================================================================
+local underHoldCF = nil
+
+local HOP_ISLANDS = {
+    { name = "Goa Kingdom",        pos = Vector3.new(-1380, 19, -1561) },
+    { name = "Goa Kingdom (Mid)",  pos = Vector3.new(-1750, 35, -750) },
+    { name = "Goa Kingdom (Dock)", pos = Vector3.new(-2350, 17, 680) },
+    { name = "Goa Forest",         pos = Vector3.new(-1394, 122, 884) },
+    { name = "Shells Town",        pos = Vector3.new(-7746, 14, 738) },
+    { name = "Arlong Park",        pos = Vector3.new(-5490, 3, -4449) },
+    { name = "Loguetown",          pos = Vector3.new(5764, 28, 1008) },
+    { name = "Alabasta",           pos = Vector3.new(-4978, 30, 5728) },
+    { name = "Alabasta (North)",   pos = Vector3.new(-5013, 30, 6326) },
+    { name = "Marine Outpost",     pos = Vector3.new(-2634, 20, 4130) },
+    { name = "Marrow Island",      pos = Vector3.new(-10173, 16, 5818) },
+    { name = "Armament Island",    pos = Vector3.new(-5250, 14, 10645) },
+    { name = "Observation Island", pos = Vector3.new(1773, 41, 6424) },
+    { name = "Skypiea",            pos = Vector3.new(-5363, 4690, -3735) },
+    { name = "Thriller Bark",      pos = Vector3.new(3574, 17, -4215) },
+}
+
+local function setUnderHold(cf)
+    underHoldCF = cf
+    if cf then
+        cancelMove()
+        local hrp = getHRP()
+        if hrp then
+            setCharNoclip()
+            hrp.AssemblyLinearVelocity = Vector3.zero
+            hrp.AssemblyAngularVelocity = Vector3.zero
+            hrp.CFrame = cf
+        end
+    else
+        restoreCollisions()
+    end
+end
+
+local function releaseUnderHoldSafely(returnCF)
+    local prev = underHoldCF
+    underHoldCF = nil
+    cleanupFarmGyro(false)
+    local hrp = getHRP()
+    if hrp then
+        hrp.AssemblyLinearVelocity = Vector3.zero
+        hrp.AssemblyAngularVelocity = Vector3.zero
+        if returnCF then
+            hrp.CFrame = returnCF
+        elseif prev then
+            hrp.CFrame = CFrame.new(prev.Position + Vector3.new(0, 8, 0))
+        end
+    end
+    restoreCollisions()
+end
+
+S._under = {
+    set = setUnderHold,
+    release = releaseUnderHoldSafely,
+    isActive = function() return underHoldCF ~= nil end,
+}
+
+local function getChestLootItems(chest)
+    local items = {}
+    if not chest or not chest.Parent then return items end
+    for _, ch in ipairs(chest:GetChildren()) do
+        if ch:IsA("Folder") then
+            table.insert(items, ch)
+        end
+    end
+    return items
+end
+
+local function getChestAnchorPos(chest, pp)
+    local root = chest and chest:FindFirstChild("RootPart")
+    if root and root:IsA("BasePart") then return root.Position end
+    if pp and pp.Parent then
+        if pp.Parent:IsA("Attachment") then return pp.Parent.WorldPosition end
+        if pp.Parent:IsA("BasePart") then return pp.Parent.Position end
+    end
+    return getModelPosition(chest)
+end
+
+-- Auto Insta-Loot Opened Chests (fires LootAll + per-item fallback & hides modal)
+local lootChestRemote = Remotes:FindFirstChild("LootChest")
+local lootChestUIMod
+pcall(function()
+    lootChestUIMod = require(LocalPlayer.PlayerGui:WaitForChild("MainGui"):WaitForChild("LootChest"))
+end)
+
+local openedChestStamps = setmetatable({}, { __mode = "k" })
+
+if lootChestRemote and lootChestRemote:IsA("RemoteEvent") then
+    addConn(lootChestRemote.OnClientEvent:Connect(function(chestObj)
+        if not S.live or S.unloading then return end
+        if chestObj then
+            openedChestStamps[chestObj] = os.clock()
+        end
+        if (S.world.instaLootOpened or S.world.autoHopLoot) and chestObj then
+            task.spawn(function()
+                for attempt = 1, 5 do
+                    if not S.live or S.unloading or not chestObj.Parent then break end
+                    local items = getChestLootItems(chestObj)
+                    if #items == 0 then break end
+                    pcall(function()
+                        lootChestRemote:FireServer(chestObj, "LootAll")
+                    end)
+                    for _, itemFolder in ipairs(items) do
+                        if itemFolder.Parent == chestObj then
+                            pcall(function()
+                                lootChestRemote:FireServer(chestObj, itemFolder)
+                            end)
+                        end
+                    end
+                    task.wait(0.18)
+                end
+                if lootChestUIMod and type(lootChestUIMod.HideLootChest) == "function" then
+                    pcall(lootChestUIMod.HideLootChest)
+                end
+            end)
+        end
+    end))
+end
+
+local function stealthUnderLootChest(chest, shouldContinueFn)
+    local hrp = getHRP()
+    if not hrp or not chest or not chest.Parent then return false end
+    local pp = chest:FindFirstChildWhichIsA("ProximityPrompt", true)
+    local pos = getChestAnchorPos(chest, pp)
+    if not pos then return false end
+
+    local initialItems = getChestLootItems(chest)
+    if #initialItems == 0 and (not pp or not pp.Enabled) then
+        return false
+    end
+
+    -- Anchor safely underground right below RootPart (within MaxActivationDistance = 5)
+    local depth = math.clamp(S.world.underDepth or 3.2, 2.0, 4.2)
+    setUnderHold(CFrame.new(pos - Vector3.new(0, depth, 0)))
+
+    -- Wait for server to replicate our new CFrame position before triggering prompt
+    task.wait(0.28)
+
+    local deadline = os.clock() + 3.5
+    local lootedConfirmed = false
+    local promptFired = false
+
+    while os.clock() < deadline do
+        if not S.live or S.unloading or (shouldContinueFn and not shouldContinueFn()) then
+            break
+        end
+        if not chest.Parent then
+            lootedConfirmed = true
+            break
+        end
+
+        -- Refresh anchor in case chest parts just streamed in
+        local curPos = getChestAnchorPos(chest, pp)
+        if curPos then
+            setUnderHold(CFrame.new(curPos - Vector3.new(0, depth, 0)))
+        end
+
+        -- 1. ALWAYS trigger prompt first until OnClientEvent confirms open (or prompt disables)
+        if not openedChestStamps[chest] and pp and pp.Parent and pp.Enabled then
+            promptFired = true
+            if type(fireproximityprompt) == "function" then
+                pcall(fireproximityprompt, pp)
+            else
+                pcall(function() pp:InputHoldBegin() task.wait(0.05) pp:InputHoldEnd() end)
+            end
+            task.wait(0.22)
+        end
+
+        local remaining = getChestLootItems(chest)
+        local isOpened = openedChestStamps[chest] ~= nil
+        local promptClosed = (not pp) or (not pp.Parent) or (not pp.Enabled)
+
+        -- Only declare empty AFTER chest actually opened (with short grace) or prompt closed
+        if #remaining == 0 and (isOpened or promptClosed or (promptFired and #initialItems > 0)) then
+            if isOpened and (os.clock() - openedChestStamps[chest]) < 0.16 then
+                task.wait(0.16)
+                remaining = getChestLootItems(chest)
+            end
+            if #remaining == 0 then
+                lootedConfirmed = true
+                break
+            end
+        end
+
+        -- 2. Fire LootAll AND individual folder pickups (handles TakeAllDelay / partial loot)
+        if lootChestRemote and chest.Parent then
+            pcall(function()
+                lootChestRemote:FireServer(chest, "LootAll")
+            end)
+            for _, itemFolder in ipairs(remaining) do
+                if itemFolder.Parent == chest then
+                    pcall(function()
+                        lootChestRemote:FireServer(chest, itemFolder)
+                    end)
+                end
+            end
+        end
+
+        if lootChestUIMod and type(lootChestUIMod.HideLootChest) == "function" then
+            pcall(lootChestUIMod.HideLootChest)
+        end
+
+        task.wait(0.24)
+    end
+
+    if lootChestUIMod and type(lootChestUIMod.HideLootChest) == "function" then
+        pcall(lootChestUIMod.HideLootChest)
+    end
+
+    if lootedConfirmed or #getChestLootItems(chest) < #initialItems then
+        S.world.chestsLooted = S.world.chestsLooted + 1
+        return true
+    end
+    return false
+end
+
+local function stealthUnderCollectFruit(fruit, shouldContinueFn)
+    local hrp = getHRP()
+    if not hrp or not fruit or not fruit.Parent then return false end
+    local pp = fruit:FindFirstChild("FruitPickPrompt", true) or fruit:FindFirstChildWhichIsA("ProximityPrompt", true)
+    local pos = getChestAnchorPos(fruit, pp)
+    if not pos or not pp or not pp.Enabled then return false end
+
+    local depth = math.clamp(S.world.underDepth or 3.2, 2.0, 4.2)
+    setUnderHold(CFrame.new(pos - Vector3.new(0, depth, 0)))
+    task.wait(0.24)
+
+    local deadline = os.clock() + 2.5
+    local picked = false
+    while os.clock() < deadline do
+        if not S.live or S.unloading or (shouldContinueFn and not shouldContinueFn()) then
+            break
+        end
+        if not fruit.Parent or not pp.Parent or not pp.Enabled then
+            picked = true
+            break
+        end
+        if type(fireproximityprompt) == "function" then
+            pcall(fireproximityprompt, pp)
+        end
+        task.wait(0.22)
+    end
+
+    if picked or not fruit.Parent then
+        S.world.fruitsCollected = S.world.fruitsCollected + 1
+        return true
+    end
+    return false
+end
+
+local CHEST_RARITY_RANK = {
+    Common = 1,
+    Uncommon = 2,
+    Rare = 3,
+    Epic = 4,
+    Mythic = 5,
+    Legendary = 6,
+}
+
+local CHEST_RARITY_COLORS = {
+    Common = Color3.fromRGB(205, 205, 215),
+    Uncommon = Color3.fromRGB(115, 225, 130),
+    Rare = Color3.fromRGB(85, 175, 255),
+    Epic = Color3.fromRGB(190, 110, 255),
+    Mythic = Color3.fromRGB(255, 85, 115),
+    Legendary = Color3.fromRGB(255, 195, 65),
+}
+
+local function chestPassesRarityFilter(chest)
+    local minSel = S.world.chestMinRarity or "All"
+    if minSel == "All" then return true end
+    local minRank = 1
+    if minSel == "Rare+" then minRank = 3
+    elseif minSel == "Epic+" then minRank = 4
+    elseif minSel == "Mythic+" or minSel == "Legendary+" then minRank = 5
+    elseif minSel == "Legendary Only" or minSel == "Mythic Only" then minRank = 6 end
+    local r = tostring(chest:GetAttribute("ChestRarity") or "Common")
+    return (CHEST_RARITY_RANK[r] or 1) >= minRank
+end
+
+local function scanAndLootCurrentIsland(shouldContinueFn)
+    local lootedChests, lootedFruits = 0, 0
+    local visited = {}
+    for pass = 1, 4 do
+        if shouldContinueFn and not shouldContinueFn() then break end
+        local foundThisPass = false
+
+        -- 1. Fruits first (highest value!)
+        if S.world.includeFruits then
+            local wf = Workspace:FindFirstChild("WorldFruits")
+            if wf then
+                for _, fruit in ipairs(wf:GetChildren()) do
+                    if shouldContinueFn and not shouldContinueFn() then break end
+                    if not visited[fruit] then
+                        visited[fruit] = true
+                        S.world.hopStatus = "Under-Looting Fruit: " .. fruit.Name
+                        if stealthUnderCollectFruit(fruit, shouldContinueFn) then
+                            lootedFruits = lootedFruits + 1
+                            foundThisPass = true
+                        end
+                    end
+                end
+            end
+        end
+
+        -- 2. ManagedLootChests (stealth underground, verified empty before moving!)
+        if S.world.includeChests then
+            for _, chest in ipairs(getManagedChests()) do
+                if shouldContinueFn and not shouldContinueFn() then break end
+                if not visited[chest] and chestPassesRarityFilter(chest) then
+                    local pp = chest:FindFirstChildWhichIsA("ProximityPrompt", true)
+                    local items = getChestLootItems(chest)
+                    if (pp and pp.Enabled) or #items > 0 then
+                        visited[chest] = true
+                        local rarity = tostring(chest:GetAttribute("ChestRarity") or "Chest")
+                        S.world.hopStatus = "Under-Looting [" .. rarity .. "] (" .. #items .. " items)"
+                        if stealthUnderLootChest(chest, shouldContinueFn) then
+                            lootedChests = lootedChests + 1
+                            foundThisPass = true
+                        end
+                    end
+                end
+            end
+        end
+
+        -- 3. Optional Finds
+        if S.world.includeFinds then
+            local findEvent = Remotes:FindFirstChild("FindEvent")
+            for _, f in ipairs(getActiveFinds()) do
+                if shouldContinueFn and not shouldContinueFn() then break end
+                if not visited[f.id] then
+                    visited[f.id] = true
+                    local depth = math.clamp(S.world.underDepth or 3.8, 2.2, 4.7)
+                    setUnderHold(CFrame.new(f.item.Position - Vector3.new(0, depth, 0)))
+                    task.wait(0.08)
+                    if f.prompt and f.prompt.Parent and type(fireproximityprompt) == "function" then
+                        pcall(fireproximityprompt, f.prompt)
+                    elseif findEvent then
+                        pcall(function() findEvent:FireServer("Claim", f.id) end)
+                    end
+                    foundThisPass = true
+                    task.wait(0.15)
+                end
+            end
+        end
+
+        if not foundThisPass then break end
+        task.wait(0.25)
+    end
+    return lootedChests, lootedFruits
+end
+
+function API.RunFullIslandSweep()
+    local hrp = getHRP()
+    if not hrp then return 0, 0 end
+    local origCF = hrp.CFrame
+    local totalC, totalF = 0, 0
+    local aliveFn = function() return S.live and not S.unloading end
+
+    for _, isl in ipairs(HOP_ISLANDS) do
+        if not aliveFn() then break end
+        S.world.hopStatus = "Hopping -> " .. isl.name
+        local anchor = getRegionPosition(isl.name) or isl.pos
+        setUnderHold(CFrame.new(anchor - Vector3.new(0, 6, 0)))
+        task.wait(math.clamp(S.world.islandStreamWait or 1.6, 0.5, 5))
+        local c, f = scanAndLootCurrentIsland(aliveFn)
+        totalC = totalC + c
+        totalF = totalF + f
+    end
+
+    releaseUnderHoldSafely(origCF)
+    S.world.hopStatus = string.format("Sweep done (%d chests, %d fruits)", totalC, totalF)
+    return totalC, totalF
+end
+
+local hopIslandIndex = 1
+local hopSavedReturnCF = nil
+local hopEmptyStreak = 0
+local hopLootServerRequested = false
+
+spawnLoop("WorldCollect", function()
+    local hrp = getHRP()
+    if S.world.autoHopLoot and not S.outpost.enabled and not S.ship.enabled and not S.islandBoss.enabled and hrp then
+        if not hopSavedReturnCF then
+            hopSavedReturnCF = hrp.CFrame
+            hopEmptyStreak = 0
+            hopLootServerRequested = false
+        end
+        local keepGoing = function() return S.live and not S.unloading and S.world.autoHopLoot and not S.outpost.enabled and not S.ship.enabled and not S.islandBoss.enabled end
+
+        -- Loot everything currently streamed in first
+        local cNow, fNow = scanAndLootCurrentIsland(keepGoing)
+        if cNow > 0 or fNow > 0 then
+            hopEmptyStreak = 0
+        end
+        if not keepGoing() then
+            if not S.outpost.enabled and not S.ship.enabled and not S.islandBoss.enabled then
+                releaseUnderHoldSafely(hopSavedReturnCF)
+            end
+            hopSavedReturnCF = nil
+            hopEmptyStreak = 0
+            S.world.hopStatus = "Idle"
+            return
+        end
+
+        -- Nothing left here -> hop underground to the next island!
+        if cNow == 0 and fNow == 0 then
+            local isl = HOP_ISLANDS[hopIslandIndex]
+            hopIslandIndex = (hopIslandIndex % #HOP_ISLANDS) + 1
+            if isl then
+                S.world.hopStatus = "Scanning " .. isl.name .. "..."
+                local anchor = getRegionPosition(isl.name) or isl.pos
+                setUnderHold(CFrame.new(anchor - Vector3.new(0, 6, 0)))
+                local waitLeft = math.clamp(S.world.islandStreamWait or 1.6, 0.5, 5)
+                while waitLeft > 0 and keepGoing() do
+                    task.wait(0.2)
+                    waitLeft = waitLeft - 0.2
+                end
+                if keepGoing() then
+                    local cNext, fNext = scanAndLootCurrentIsland(keepGoing)
+                    if cNext > 0 or fNext > 0 then
+                        hopEmptyStreak = 0
+                    else
+                        hopEmptyStreak = hopEmptyStreak + 1
+                        if S.world.autoHopServerEmpty and hopEmptyStreak >= #HOP_ISLANDS and not hopLootServerRequested then
+                            hopLootServerRequested = true
+                            S.world.hopStatus = "Server empty — hopping..."
+                            hopToPublicServer()
+                        end
+                    end
+                end
+            end
+        end
+    else
+        if hopSavedReturnCF or (underHoldCF and not S.outpost.enabled and not S.ship.enabled and not S.islandBoss.enabled and not S.story.enabled and not S.world.dealerScanning) then
+            if not S.outpost.enabled and not S.ship.enabled and not S.islandBoss.enabled and not S.story.enabled and not S.world.dealerScanning then
+                releaseUnderHoldSafely(hopSavedReturnCF)
+            end
+            hopSavedReturnCF = nil
+            hopEmptyStreak = 0
+            S.world.hopStatus = "Idle"
+        end
+    end
+
+    if S.world.boatBoost then
+        local be = Remotes:FindFirstChild("BoatEvent")
+        if be then
+            pcall(function() be:FireServer("Boost", true) end)
+        end
+    end
+
+    task.wait(0.3)
+end)
+
+-- ============================================================================
+-- AUTO CAPTURE OUTPOST (UNDERGROUND 9m STEALTH HANG + SPOILS AUTO-LOOT)
+-- ============================================================================
+local outpostSavedReturnCF = nil
+local lastOutpostCapturedName = nil
+local lastOutpostCapturedAt = 0
+
+local territoryRemote = Remotes:FindFirstChild("TerritoryEvent")
+if territoryRemote and territoryRemote:IsA("RemoteEvent") then
+    addConn(territoryRemote.OnClientEvent:Connect(function(action, payload)
+        if not S.live or S.unloading or type(payload) ~= "table" then return end
+        local myFaction = LocalPlayer:GetAttribute("Faction")
+        if action == "Captured" and payload.Faction == myFaction then
+            lastOutpostCapturedName = tostring(payload.Territory or "")
+            lastOutpostCapturedAt = os.clock()
+        elseif action == "PurseWon" then
+            local b = tonumber(payload.Beli) or 0
+            local r = payload.Rarity and tostring(payload.Rarity) or ""
+            S.outpost.lastPurse = string.format("+%dB %s", math.floor(b), r)
+            lastOutpostCapturedAt = os.clock()
+        end
+    end))
+end
+
+local function getTerritoryEntries()
+    local list = {}
+    local terrFolder = ReplicatedStorage:FindFirstChild("Territories")
+    if not terrFolder then return list end
+    for _, folder in ipairs(terrFolder:GetChildren()) do
+        local pos = parseVector3(folder:GetAttribute("Position"))
+        if pos then
+            table.insert(list, {
+                name = folder.Name,
+                folder = folder,
+                pos = pos,
+                owner = folder:GetAttribute("OwnerFaction"),
+                hoistFaction = folder:GetAttribute("HoistFaction"),
+                hoist = tonumber(folder:GetAttribute("Hoist")) or 0,
+                contested = folder:GetAttribute("Contested") == true,
+                purseBeli = tonumber(folder:GetAttribute("PurseBeli")) or 0,
+                garrison = tonumber(folder:GetAttribute("Garrison")) or 0,
+                disabled = folder:GetAttribute("TerritoryDisabled") == true,
+            })
+        end
+    end
+    table.sort(list, function(a, b) return a.name < b.name end)
+    return list
+end
+
+local function getOutpostDropdownList()
+    local list = { "Auto (Best Purse)" }
+    local seen = {}
+    for _, e in ipairs(getTerritoryEntries()) do
+        if not seen[e.name] then
+            seen[e.name] = true
+            table.insert(list, e.name)
+        end
+    end
+    if #list == 1 then
+        for _, nm in ipairs({ "Goa Kingdom", "Shells Town", "Arlong Park", "Loguetown", "Alabasta", "Skypiea" }) do
+            table.insert(list, nm)
+        end
+    end
+    return list
+end
+
+local function getLiveFlagPosAndSabotage(regionName, fallbackPos)
+    local regions = Workspace:FindFirstChild("Map") and Workspace.Map:FindFirstChild("Regions")
+    local reg = regions and regions:FindFirstChild(regionName)
+    local tf = reg and reg:FindFirstChild("TerritoryFlag")
+    if tf then
+        local sabPP = tf:FindFirstChild("TerritorySabotage", true)
+        if sabPP and not sabPP:IsA("ProximityPrompt") then sabPP = nil end
+        local pole = tf:FindFirstChild("Pole", true)
+        local p = (pole and pole:IsA("BasePart") and pole.Position) or getModelPosition(tf) or fallbackPos
+        return p, sabPP
+    end
+    return fallbackPos, nil
+end
+
+local function findNearestOutpostGuard(flagPos, myFaction)
+    local ent = Workspace:FindFirstChild("Entities")
+    if not ent or not flagPos then return nil end
+    local best, bestD = nil, 70
+    for _, m in ipairs(ent:GetChildren()) do
+        if isMobEntity(m) and isEntityAlive(m) then
+            local mFac = m:GetAttribute("Faction")
+            if myFaction and mFac == myFaction then
+                continue
+            end
+            local pos = getModelPosition(m)
+            if pos then
+                local d = (pos - flagPos).Magnitude
+                if d < bestD then
+                    local mt = tostring(m:GetAttribute("MobType") or ""):lower()
+                    if mt ~= "civilian" and mt ~= "wildhare" and mt ~= "wilddeer" and mt ~= "shorecrab" then
+                        bestD = d
+                        best = m
+                    end
+                end
+            end
+        end
+    end
+    return best
+end
+
+local function lootOutpostSpoilsAround(flagPos, keepGoingFn)
+    local looted = 0
+    local visited = {}
+    for pass = 1, 3 do
+        if keepGoingFn and not keepGoingFn() then break end
+        local foundAny = false
+        for _, chest in ipairs(getManagedChests()) do
+            if keepGoingFn and not keepGoingFn() then break end
+            if not visited[chest] then
+                local cPos = getModelPosition(chest)
+                if cPos and (cPos - flagPos).Magnitude <= 95 then
+                    local pp = chest:FindFirstChildWhichIsA("ProximityPrompt", true)
+                    local items = getChestLootItems(chest)
+                    if (pp and pp.Enabled) or #items > 0 then
+                        visited[chest] = true
+                        S.outpost.status = "Looting Outpost Chest..."
+                        if stealthUnderLootChest(chest, keepGoingFn) then
+                            looted = looted + 1
+                            foundAny = true
+                        end
+                    end
+                end
+            end
+        end
+        local wf = Workspace:FindFirstChild("WorldFruits")
+        if wf then
+            for _, fruit in ipairs(wf:GetChildren()) do
+                if keepGoingFn and not keepGoingFn() then break end
+                local fPos = getModelPosition(fruit)
+                if fPos and (fPos - flagPos).Magnitude <= 95 then
+                    stealthUnderCollectFruit(fruit, keepGoingFn)
+                end
+            end
+        end
+        if not foundAny and pass >= 2 then break end
+        task.wait(0.65)
+    end
+    return looted
+end
+
+local function pickTargetOutpost(myFaction)
+    local entries = getTerritoryEntries()
+    if S.outpost.target and S.outpost.target ~= "Auto (Best Purse)" then
+        for _, e in ipairs(entries) do
+            if e.name == S.outpost.target and not e.disabled then
+                if e.owner ~= myFaction or e.hoist < 0.99 or e.hoistFaction ~= myFaction then
+                    return e
+                end
+                return nil
+            end
+        end
+        return nil
+    end
+
+    local best, bestScore = nil, -math.huge
+    for _, e in ipairs(entries) do
+        if not e.disabled and (e.owner ~= myFaction or e.hoist < 0.99 or e.hoistFaction ~= myFaction) then
+            local score = (e.purseBeli or 0) - (e.contested and 800 or 0) - ((e.garrison or 0) * 150)
+            if score > bestScore then
+                bestScore = score
+                best = e
+            end
+        end
+    end
+    return best
+end
+
+spawnLoop("AutoOutpost", function()
+    if not S.outpost.enabled then
+        if outpostSavedReturnCF then
+            releaseUnderHoldSafely(outpostSavedReturnCF)
+            outpostSavedReturnCF = nil
+        end
+        if S.outpost.status ~= "Idle" then
+            S.outpost.status = "Idle"
+        end
+        task.wait(0.35)
+        return
+    end
+
+    local char = getChar()
+    local hrp = getHRP(char)
+    local hum = getHum(char)
+    if not char or not hrp or not hum or hum.Health <= 0 then
+        S.outpost.status = "Waiting for character..."
+        task.wait(0.5)
+        return
+    end
+
+    local myFaction = LocalPlayer:GetAttribute("Faction")
+    if myFaction ~= "Pirate" and myFaction ~= "Marine" then
+        S.outpost.status = "Need Pirate/Marine faction"
+        task.wait(1.0)
+        return
+    end
+
+    if not outpostSavedReturnCF then
+        outpostSavedReturnCF = hrp.CFrame
+    end
+
+    local target = pickTargetOutpost(myFaction)
+    if not target then
+        S.outpost.status = "All target outposts held (" .. myFaction .. ")"
+        if underHoldCF then
+            releaseUnderHoldSafely(outpostSavedReturnCF)
+        end
+        task.wait(1.5)
+        return
+    end
+
+    local keepGoing = function() return S.live and not S.unloading and S.outpost.enabled end
+    local depth = math.clamp(S.outpost.hangDepth or 9, 4, 24)
+    local folder = target.folder
+    local flagPos = target.pos
+
+    -- 1. TP directly underneath the outpost flag (9 studs underground = hidden, still inside ZoneHeight 30 & Sabotage 12)
+    S.outpost.status = string.format("TP -> %s (%dB)", target.name, target.purseBeli)
+    setUnderHold(CFrame.new(flagPos - Vector3.new(0, depth, 0)))
+    task.wait(0.85)
+
+    local lastSabAt = 0
+    local captureStart = os.clock()
+    local captured = false
+
+    while keepGoing() and folder and folder.Parent do
+        char = getChar()
+        hrp = getHRP(char)
+        hum = getHum(char)
+        if not char or not hrp or not hum or hum.Health <= 0 then
+            break
+        end
+
+        local curOwner = folder:GetAttribute("OwnerFaction")
+        local curHoistFac = folder:GetAttribute("HoistFaction")
+        local curHoist = tonumber(folder:GetAttribute("Hoist")) or 0
+        local curContested = folder:GetAttribute("Contested") == true
+        local curGarrison = tonumber(folder:GetAttribute("Garrison")) or 0
+        local curPurse = tonumber(folder:GetAttribute("PurseBeli")) or 0
+
+        if curOwner == myFaction and curHoistFac == myFaction and curHoist >= 0.99 then
+            captured = true
+            break
+        end
+        if lastOutpostCapturedName == target.name and (os.clock() - lastOutpostCapturedAt) <= 4 and curOwner == myFaction then
+            captured = true
+            break
+        end
+
+        local livePos, sabPP = getLiveFlagPosAndSabotage(target.name, flagPos)
+        flagPos = livePos or flagPos
+
+        -- Fire TerritorySabotage prompt from underground if enabled (9m <= 12m range)
+        if sabPP and sabPP.Enabled and (os.clock() - lastSabAt >= 2.5) then
+            lastSabAt = os.clock()
+            if type(fireproximityprompt) == "function" then
+                pcall(fireproximityprompt, sabPP)
+            end
+        end
+
+        -- If contested by Garrison NPC guards, eliminate them from Below (9 studs) then snap back under the flag
+        local guard = (curContested or curGarrison > 0) and findNearestOutpostGuard(flagPos, myFaction) or nil
+        if guard and (curContested or (os.clock() - captureStart > 3.5 and curHoistFac ~= myFaction and curHoist >= 0.99)) then
+            local gPos = getModelPosition(guard)
+            if gPos then
+                S.outpost.status = string.format("Clearing guard @ %s", target.name)
+                setUnderHold(CFrame.lookAt(gPos - Vector3.new(0, depth, 0), gPos, -Vector3.zAxis))
+                if (hrp.Position - gPos).Magnitude <= (depth + 9) then
+                    executeCombatRotation(char, false)
+                end
+                task.wait(0.14)
+                continue
+            end
+        end
+
+        -- Stealth hang 9 studs right beneath the flag
+        setUnderHold(CFrame.new(flagPos - Vector3.new(0, depth, 0)))
+        local pct = math.floor(math.clamp(curHoist, 0, 1) * 100)
+        local phaseTag = (curHoistFac == myFaction) and ("Raising " .. pct .. "%") or ("Lowering " .. pct .. "%")
+        local rewardTag = (myFaction == "Marine") and (curPurse .. "B +750 Merit") or (curPurse .. "B")
+        S.outpost.status = string.format("%s: %s (%s)", target.name, phaseTag, rewardTag)
+        task.wait(0.25)
+    end
+
+    if captured and keepGoing() then
+        S.outpost.captured = S.outpost.captured + 1
+        S.outpost.status = string.format("Captured %s! Looting spoils...", target.name)
+        setUnderHold(CFrame.new(flagPos - Vector3.new(0, depth, 0)))
+        task.wait(1.25)
+        local chests = lootOutpostSpoilsAround(flagPos, keepGoing)
+        S.outpost.status = string.format("Done %s (%d chest) %s", target.name, chests, S.outpost.lastPurse)
+        task.wait(0.6)
+    end
+end)
+
+-- ============================================================================
+-- AUTO SHIP FARM ENGINE (RECALL/SPAWN -> HUNT ORDER -> SAIL -> BOARD -> UNDER-FARM -> LOOT -> 10s LOOP)
+-- ============================================================================
+;(function()
+local SHIP_HARBOUR_DOCK_POS = Vector3.new(6546, 17, 1092)
+local SHIP_HARBOUR_SAFESPOT_POS = Vector3.new(6546, 48, 1092)   -- 32 studs above Dock Sailor & HuntOrderBoard (in range, unreachable by mobs/events)
+local SHIP_HARBOUR_SKYWAIT_POS = Vector3.new(6546, 125, 1092)   -- High sky hold while waiting for cooldowns
+local boatEventRemote = Remotes:FindFirstChild("BoatEvent")
+local bountyEventRemote = Remotes:FindFirstChild("BountyEvent")
+
+local ClientBoatMod, BoardingRulesMod, HuntOrdersMod
+pcall(function()
+    ClientBoatMod = require(LocalPlayer.PlayerGui:WaitForChild("MainGui"):WaitForChild("ClientBoat"))
+end)
+pcall(function()
+    local sharedMods = ReplicatedStorage:WaitForChild("Modules"):WaitForChild("Shared")
+    BoardingRulesMod = require(sharedMods:WaitForChild("BoardingRules"))
+    HuntOrdersMod = require(sharedMods:WaitForChild("HuntOrders"))
+end)
+
+local shipLastSteer, shipLastThrottle = nil, nil
+
+local function shipResetHelm()
+    shipLastSteer = 0
+    shipLastThrottle = 0
+    if boatEventRemote then
+        pcall(function()
+            boatEventRemote:FireServer("Helm", 0, 0)
+        end)
+    end
+end
+
+local function shipSendHelm(steer, throttle)
+    if not boatEventRemote then return end
+    if steer ~= nil and steer ~= shipLastSteer then
+        shipLastSteer = steer
+        pcall(function()
+            boatEventRemote:FireServer("Helm", steer, nil)
+        end)
+    end
+    if throttle ~= nil and throttle ~= shipLastThrottle then
+        shipLastThrottle = throttle
+        pcall(function()
+            boatEventRemote:FireServer("Helm", nil, throttle)
+        end)
+    end
+end
+
+if bountyEventRemote and bountyEventRemote:IsA("RemoteEvent") then
+    addConn(bountyEventRemote.OnClientEvent:Connect(function(kind, arg1, arg2)
+        if not S.live or S.unloading then return end
+        if kind == "OrderBoard" and type(arg1) == "table" then
+            S.ship.lastBoard = arg1
+            S.ship.lastBoardAt = os.clock()
+        elseif kind == "OrderState" then
+            local list = (type(arg2) == "table") and arg2 or ((type(arg1) == "table" and arg1.EndsAt) and { arg1 } or arg1)
+            local found = nil
+            if type(list) == "table" then
+                if type(list.EndsAt) == "number" then
+                    found = list
+                else
+                    for _, entry in ipairs(list) do
+                        if type(entry) == "table" and type(entry.EndsAt) == "number" then
+                            found = entry
+                            break
+                        end
+                    end
+                end
+            end
+            S.ship.activeOrder = found
+        end
+    end))
+end
+
+local function getOwnedBoatsTable()
+    if ClientBoatMod and type(ClientBoatMod.GetOwnedBoats) == "function" then
+        local ok, res = pcall(ClientBoatMod.GetOwnedBoats)
+        if ok and type(res) == "table" then
+            return res
+        end
+    end
+    return {}
+end
+
+local function getShipBoatDropdownValues()
+    local vals = { "Auto (Best Owned)" }
+    local entries = {}
+    for boatId, info in pairs(getOwnedBoatsTable()) do
+        if type(boatId) == "string" and type(info) == "table" then
+            table.insert(entries, { id = boatId, price = tonumber(info.PaidPrice) or 0 })
+        end
+    end
+    table.sort(entries, function(a, b)
+        if a.price ~= b.price then return a.price > b.price end
+        return a.id < b.id
+    end)
+    for _, e in ipairs(entries) do
+        table.insert(vals, e.id)
+    end
+    return vals
+end
+
+local function resolveChosenShipBoatId()
+    local owned = getOwnedBoatsTable()
+    if S.ship.boatId and S.ship.boatId ~= "Auto (Best Owned)" and owned[S.ship.boatId] then
+        return S.ship.boatId
+    end
+    local bestId, bestPrice = nil, -1
+    for boatId, info in pairs(owned) do
+        if type(boatId) == "string" and type(info) == "table" then
+            local price = tonumber(info.PaidPrice) or 0
+            if price > bestPrice then
+                bestPrice = price
+                bestId = boatId
+            end
+        end
+    end
+    if bestId then return bestId end
+    local active = LocalPlayer:GetAttribute("ActiveBoatId")
+    if type(active) == "string" and active ~= "" then return active end
+    return nil
+end
+
+local function findOwnedSpawnedBoat()
+    local activeId = LocalPlayer:GetAttribute("ActiveBoatId")
+    for _, b in ipairs(CollectionService:GetTagged("Boat")) do
+        if b:IsA("Model") and b.Parent and b:GetAttribute("NpcShip") ~= true then
+            local owner = b:GetAttribute("OwnerUserId") or b:GetAttribute("OwnerId") or b:GetAttribute("Owner")
+            local bid = b:GetAttribute("BoatId") or b.Name
+            if owner == LocalPlayer.UserId or (type(activeId) == "string" and activeId ~= "" and bid == activeId) then
+                return b
+            end
+        end
+    end
+    return nil
+end
+
+local completedEnemyBoatIds = {}
+
+local function findEnemyShipBoat(preferredBoatId, myBoatId)
+    local fallback, fallbackDist = nil, math.huge
+    local hrp = getHRP()
+    local refPos = hrp and hrp.Position or Vector3.zero
+    local now = os.clock()
+    for _, b in ipairs(CollectionService:GetTagged("Boat")) do
+        if b:IsA("Model") and b.Parent and b:GetAttribute("NpcShip") == true then
+            local bid = b:GetAttribute("BoatId") or b.Name
+            local doneAt = completedEnemyBoatIds[bid]
+            if doneAt and (now - doneAt) < 180 then
+                continue
+            end
+            if type(preferredBoatId) == "string" and preferredBoatId ~= "" and bid == preferredBoatId then
+                return b
+            end
+            if type(myBoatId) == "string" and myBoatId ~= "" and b:GetAttribute("LashedTo") == myBoatId and b:GetAttribute("Sinking") ~= true then
+                return b
+            end
+            if b:GetAttribute("Sinking") ~= true and b:GetAttribute("BoardingState") ~= "Taken" then
+                local shipType = tostring(b:GetAttribute("ShipType") or b:GetAttribute("EnemyType") or b:GetAttribute("EncounterFaction") or b.Name):lower()
+                local skipFriendlyShip = S._faction.isMarine() and S.faction.skipFriendlyMarineMobs
+                    and (shipType:find("marine", 1, true) ~= nil)
+                if not skipFriendlyShip then
+                    local bp = getModelPosition(b)
+                    local d = bp and (bp - refPos).Magnitude or math.huge
+                    if d < fallbackDist then
+                        fallbackDist = d
+                        fallback = b
+                    end
+                end
+            end
+        end
+    end
+    return fallback
+end
+
+local function safeGlideToHarbourDock(keepGoing)
+    local char = getChar()
+    local hrp = getHRP(char)
+    if not hrp then return false end
+
+    if char and char:GetAttribute("ServerState") == "Boat" and boatEventRemote then
+        shipResetHelm()
+        pcall(function() boatEventRemote:FireServer("BoatDismount") end)
+        task.wait(0.35)
+    end
+    if underHoldCF then
+        releaseUnderHoldSafely(nil)
+    end
+    cancelMove()
+
+    local startPos = hrp.Position
+    local target = SHIP_HARBOUR_DOCK_POS
+    local dist = (target - startPos).Magnitude
+    if dist > 18 then
+        local dur = math.clamp(dist / 340, 0.35, 3.0)
+        local t0 = os.clock()
+        while true do
+            if keepGoing and not keepGoing() then return false end
+            hrp = getHRP()
+            if not hrp then return false end
+            local a = math.clamp((os.clock() - t0) / dur, 0, 1)
+            hrp.AssemblyLinearVelocity = Vector3.zero
+            hrp.AssemblyAngularVelocity = Vector3.zero
+            hrp.CFrame = CFrame.new(startPos:Lerp(target, a))
+            if a >= 1 then break end
+            RunService.Heartbeat:Wait()
+        end
+    end
+
+    -- Hold briefly so Loguetown Harbour pier streams in solid and snap onto planks
+    local t1 = os.clock()
+    local rp = RaycastParams.new()
+    rp.FilterType = Enum.RaycastFilterType.Exclude
+    rp.FilterDescendantsInstances = { getChar() }
+    while os.clock() - t1 < 1.1 do
+        if keepGoing and not keepGoing() then return false end
+        hrp = getHRP()
+        if not hrp then return false end
+        hrp.AssemblyLinearVelocity = Vector3.zero
+        hrp.AssemblyAngularVelocity = Vector3.zero
+        local hit = Workspace:Raycast(target + Vector3.new(0, 12, 0), Vector3.new(0, -30, 0), rp)
+        if hit and hit.Material ~= Enum.Material.Water and hit.Position.Y > 4 then
+            hrp.CFrame = CFrame.new(hit.Position + Vector3.new(0, 3.2, 0))
+            return true
+        end
+        hrp.CFrame = CFrame.new(target)
+        RunService.Heartbeat:Wait()
+    end
+    return true
+end
+
+local function safeHoldAtHarbourSafespot(keepGoing, highSky)
+    local char = getChar()
+    local hrp = getHRP(char)
+    if not hrp then return false end
+
+    if char and char:GetAttribute("ServerState") == "Boat" and boatEventRemote then
+        shipResetHelm()
+        pcall(function() boatEventRemote:FireServer("BoatDismount") end)
+        task.wait(0.35)
+    end
+    cancelMove()
+
+    local target = highSky and SHIP_HARBOUR_SKYWAIT_POS or SHIP_HARBOUR_SAFESPOT_POS
+    local startPos = hrp.Position
+    local dist = (target - startPos).Magnitude
+    if dist > 25 then
+        local dur = math.clamp(dist / 360, 0.25, 2.8)
+        local t0 = os.clock()
+        while true do
+            if keepGoing and not keepGoing() then return false end
+            hrp = getHRP()
+            if not hrp then return false end
+            local a = math.clamp((os.clock() - t0) / dur, 0, 1)
+            local p = startPos:Lerp(target, a)
+            setUnderHold(CFrame.new(p.X, math.max(p.Y, 48), p.Z))
+            if a >= 1 then break end
+            RunService.Heartbeat:Wait()
+        end
+    end
+
+    setUnderHold(CFrame.new(target))
+    task.wait(0.35)
+    return true
+end
+
+local function findNearestDockSailor(refPos)
+    local best, bestD = nil, math.huge
+    for _, shop in ipairs(CollectionService:GetTagged("BoatShop")) do
+        if shop and shop.Parent then
+            local p = getModelPosition(shop)
+            if p then
+                local d = (p - refPos).Magnitude
+                if d < bestD then
+                    bestD = d
+                    best = shop
+                end
+            end
+        end
+    end
+    return best
+end
+
+local function shipRecallAndSpawnAtDock(keepGoing)
+    if not boatEventRemote then return nil end
+    local hrp = getHRP()
+    if not hrp then return nil end
+
+    local dockNpc = findNearestDockSailor(SHIP_HARBOUR_DOCK_POS)
+    if not dockNpc or (hrp.Position - SHIP_HARBOUR_SAFESPOT_POS).Magnitude > 45 then
+        safeHoldAtHarbourSafespot(keepGoing, false)
+        hrp = getHRP()
+        if not hrp then return nil end
+        dockNpc = findNearestDockSailor(SHIP_HARBOUR_DOCK_POS)
+    end
+    if not dockNpc then return findOwnedSpawnedBoat() end
+
+    local boatId = resolveChosenShipBoatId()
+    if not boatId then return findOwnedSpawnedBoat() end
+
+    local existing = findOwnedSpawnedBoat()
+    local existingBid = existing and (existing:GetAttribute("BoatId") or existing.Name) or nil
+    local existingPos = existing and getModelPosition(existing) or nil
+    local existingHull = existing and tonumber(existing:GetAttribute("Hull")) or 0
+    local existingMaxHull = existing and tonumber(existing:GetAttribute("MaxHull")) or 1
+    local existingHealthy = existingMaxHull > 0 and (existingHull / existingMaxHull) >= 0.75
+    local existingInHarbour = existing and (existing:GetAttribute("InSafeHarbour") == true or (existingPos and (existingPos - SHIP_HARBOUR_DOCK_POS).Magnitude <= 260))
+
+    -- Reuse ship right away if it is already the chosen ship, healthy, and parked inside this harbour
+    if existing and existingBid == boatId and existingInHarbour and existingHealthy then
+        return existing
+    end
+
+    if existing then
+        S.ship.status = "Recalling ship..."
+        pcall(function() boatEventRemote:FireServer("Recall", dockNpc) end)
+        local t0 = os.clock()
+        while os.clock() - t0 < 3.0 do
+            if keepGoing and not keepGoing() then return nil end
+            if not findOwnedSpawnedBoat() then break end
+            task.wait(0.2)
+        end
+        task.wait(0.45)
+    end
+
+    -- Wait cleanly if BoatSpawnCooldownEnds (or BoatCooldown) is still active
+    local function getSpawnCdEnd()
+        return math.max(
+            tonumber(LocalPlayer:GetAttribute("BoatSpawnCooldownEnds")) or 0,
+            tonumber(LocalPlayer:GetAttribute("BoatCooldown")) or 0
+        )
+    end
+    local cdEnd = getSpawnCdEnd()
+    local nowSrv = Workspace:GetServerTimeNow()
+    if cdEnd > nowSrv and (cdEnd - nowSrv) < 120 then
+        setUnderHold(CFrame.new(SHIP_HARBOUR_SKYWAIT_POS))
+        while Workspace:GetServerTimeNow() < cdEnd + 0.5 do
+            if keepGoing and not keepGoing() then return nil end
+            local rem = math.max(0, cdEnd - Workspace:GetServerTimeNow())
+            S.ship.status = string.format("Sky Safe Wait — Ship CD: %.0fs", rem)
+            cdEnd = getSpawnCdEnd()
+            task.wait(0.3)
+        end
+        setUnderHold(CFrame.new(SHIP_HARBOUR_SAFESPOT_POS))
+        task.wait(0.25)
+    end
+
+    for spawnTry = 1, 2 do
+        if keepGoing and not keepGoing() then return nil end
+        setUnderHold(CFrame.new(SHIP_HARBOUR_SAFESPOT_POS))
+        S.ship.status = "Spawning " .. tostring(boatId) .. "..."
+        pcall(function() boatEventRemote:FireServer("Spawn", boatId, dockNpc) end)
+        local t1 = os.clock()
+        while os.clock() - t1 < 5.5 do
+            if keepGoing and not keepGoing() then return nil end
+            local spawned = findOwnedSpawnedBoat()
+            if spawned then
+                -- Wait for server to register InSafeHarbour = true so StartOrder succeeds on 1st try
+                local tHarb = os.clock()
+                while os.clock() - tHarb < 4.5 do
+                    if keepGoing and not keepGoing() then return spawned end
+                    if not spawned.Parent then break end
+                    if spawned:GetAttribute("InSafeHarbour") == true then
+                        break
+                    end
+                    S.ship.status = "Waiting for harbour dock sync..."
+                    task.wait(0.25)
+                end
+                return spawned
+            end
+            task.wait(0.25)
+        end
+        -- Check if cooldown just appeared
+        local retryCd = getSpawnCdEnd()
+        if retryCd > Workspace:GetServerTimeNow() then
+            while Workspace:GetServerTimeNow() < retryCd + 0.5 do
+                if keepGoing and not keepGoing() then return nil end
+                S.ship.status = string.format("Ship Spawn CD: %.0fs", math.max(0, retryCd - Workspace:GetServerTimeNow()))
+                task.wait(0.3)
+            end
+        end
+    end
+    return findOwnedSpawnedBoat()
+end
+
+local function pickShipHuntOrderId(board)
+    if type(board) ~= "table" or type(board.Orders) ~= "table" or #board.Orders == 0 then
+        return nil
+    end
+    local wantTier = nil
+    if S.ship.orderTier == "Tier 1" then wantTier = 1
+    elseif S.ship.orderTier == "Tier 2" then wantTier = 2
+    elseif S.ship.orderTier == "Tier 3" then wantTier = 3
+    elseif S.ship.orderTier == "Tier 4" then wantTier = 4
+    end
+
+    local ranked = {}
+    for idx, id in ipairs(board.Orders) do
+        local tier = idx
+        local beli = idx * 1000
+        if HuntOrdersMod and type(HuntOrdersMod.Get) == "function" then
+            local ok, def = pcall(HuntOrdersMod.Get, id)
+            if ok and type(def) == "table" then
+                if type(def.Tier) == "number" then tier = def.Tier end
+                if type(def.Beli) == "number" then beli = def.Beli end
+            end
+        end
+        table.insert(ranked, { id = id, tier = tier, beli = beli })
+    end
+    table.sort(ranked, function(a, b)
+        if a.beli ~= b.beli then return a.beli > b.beli end
+        return a.tier > b.tier
+    end)
+
+    if wantTier then
+        for _, r in ipairs(ranked) do
+            if r.tier == wantTier then return r.id end
+        end
+    end
+    return ranked[1] and ranked[1].id or board.Orders[1]
+end
+
+local function takeShipHuntOrderAtDock(keepGoing)
+    if not bountyEventRemote then return nil end
+    if S.ship.activeOrder and type(S.ship.activeOrder.EndsAt) == "number" and S.ship.activeOrder.EndsAt > Workspace:GetServerTimeNow() then
+        return S.ship.activeOrder
+    end
+
+    local unlockedTier, lockReason = S._faction.getUnlockedShipOrderTier()
+    if unlockedTier <= 0 then
+        S.ship.status = "Locked: " .. tostring(lockReason)
+        task.wait(2.5)
+        return nil
+    end
+
+    S.ship.status = string.format("Requesting %s Hunt Board...", S._faction.getActiveMode())
+    local reqAt = os.clock()
+    pcall(function() bountyEventRemote:FireServer("OrderBoard") end)
+    while os.clock() - reqAt < 2.2 do
+        if keepGoing and not keepGoing() then return nil end
+        if S.ship.lastBoardAt >= reqAt and S.ship.lastBoard then break end
+        task.wait(0.15)
+    end
+
+    local board = S.ship.lastBoard
+    if not board then return nil end
+
+    local cdEnds = tonumber(board.CooldownEnds) or 0
+    local nowSrv = Workspace:GetServerTimeNow()
+    if cdEnds > nowSrv then
+        setUnderHold(CFrame.new(SHIP_HARBOUR_SKYWAIT_POS))
+        while Workspace:GetServerTimeNow() < cdEnds + 0.4 do
+            if keepGoing and not keepGoing() then return nil end
+            local rem = math.max(0, cdEnds - Workspace:GetServerTimeNow())
+            S.ship.status = string.format("Sky Safe Wait — Order CD: %.0fs", rem)
+            task.wait(0.35)
+        end
+        setUnderHold(CFrame.new(SHIP_HARBOUR_SAFESPOT_POS))
+        task.wait(0.25)
+    end
+
+    local orderId = pickShipHuntOrderId(board)
+    if not orderId then
+        S.ship.status = "No open hunt orders"
+        return nil
+    end
+
+    setUnderHold(CFrame.new(SHIP_HARBOUR_SAFESPOT_POS))
+    S.ship.status = "Taking order: " .. tostring(orderId)
+    for attempt = 1, 2 do
+        if keepGoing and not keepGoing() then return nil end
+        local myB = findOwnedSpawnedBoat()
+        if myB and myB:GetAttribute("InSafeHarbour") ~= true then
+            local tH = os.clock()
+            while os.clock() - tH < 3.5 and myB.Parent and myB:GetAttribute("InSafeHarbour") ~= true do
+                if keepGoing and not keepGoing() then return nil end
+                task.wait(0.25)
+            end
+        end
+        pcall(function() bountyEventRemote:FireServer("StartOrder", orderId) end)
+        local t0 = os.clock()
+        while os.clock() - t0 < 2.8 do
+            if keepGoing and not keepGoing() then return nil end
+            if S.ship.activeOrder and type(S.ship.activeOrder.EndsAt) == "number" then
+                return S.ship.activeOrder
+            end
+            task.wait(0.15)
+        end
+        task.wait(0.6)
+    end
+    return S.ship.activeOrder
+end
+
+local function mountOwnBoatHelm(boat, keepGoing)
+    if not boat or not boat.Parent then return false end
+    local vs = boat:FindFirstChildWhichIsA("VehicleSeat", true)
+    local capPrompt = vs and vs:FindFirstChild("BoatCaptain")
+    if not vs or not capPrompt then return false end
+
+    for attempt = 1, 5 do
+        if keepGoing and not keepGoing() then return false end
+        local char = getChar()
+        local hrp = getHRP(char)
+        if not char or not hrp then return false end
+        if char:GetAttribute("ServerState") == "Boat" or vs.Occupant ~= nil then
+            if boat:GetAttribute("Anchored") == true and boatEventRemote then
+                pcall(function() boatEventRemote:FireServer("ToggleAnchor") end)
+                task.wait(0.2)
+            end
+            return true
+        end
+
+        S.ship.status = "Boarding own ship..."
+        if underHoldCF then releaseUnderHoldSafely(nil) end
+        hrp.AssemblyLinearVelocity = Vector3.zero
+        hrp.AssemblyAngularVelocity = Vector3.zero
+        hrp.CFrame = vs.CFrame + Vector3.new(0, 3.5, 0)
+        task.wait(0.32)
+        if type(fireproximityprompt) == "function" then
+            pcall(fireproximityprompt, capPrompt)
+        else
+            pcall(function() capPrompt:InputHoldBegin() task.wait(0.05) capPrompt:InputHoldEnd() end)
+        end
+        task.wait(0.55)
+    end
+
+    local char = getChar()
+    if char and (char:GetAttribute("ServerState") == "Boat" or vs.Occupant ~= nil) then
+        if boat:GetAttribute("Anchored") == true and boatEventRemote then
+            pcall(function() boatEventRemote:FireServer("ToggleAnchor") end)
+            task.wait(0.2)
+        end
+        return true
+    end
+    return false
+end
+
+local function findDeckEnemiesForBoat(enemyBoat, enemyBoatId)
+    local list = {}
+    local ents = Workspace:FindFirstChild("Entities")
+    if not ents then return list end
+    local ePos = enemyBoat and enemyBoat.Parent and getModelPosition(enemyBoat) or nil
+    local char = getChar()
+
+    for _, m in ipairs(ents:GetChildren()) do
+        if m ~= char and m:IsA("Model") and not Players:GetPlayerFromCharacter(m) then
+            local deckId = m:GetAttribute("DeckBoatId")
+            local h = m:FindFirstChildOfClass("Humanoid")
+            local r = m:FindFirstChild("HumanoidRootPart")
+            if h and h.Health > 0 and r and m:GetAttribute("ServerState") ~= "Dead" then
+                if deckId == enemyBoatId then
+                    table.insert(list, m)
+                elseif deckId == nil and ePos and (r.Position - ePos).Magnitude <= 90 and isMobEntity(m) then
+                    table.insert(list, m)
+                end
+            end
+        end
+    end
+    return list
+end
+
+local function findNearestDeckEnemy(enemyBoat, enemyBoatId)
+    local hrp = getHRP()
+    local refPos = hrp and hrp.Position or (enemyBoat and getModelPosition(enemyBoat)) or Vector3.zero
+    local best, bestD = nil, math.huge
+    for _, m in ipairs(findDeckEnemiesForBoat(enemyBoat, enemyBoatId)) do
+        local r = m:FindFirstChild("HumanoidRootPart")
+        if r then
+            local d = (r.Position - refPos).Magnitude
+            if d < bestD then
+                bestD = d
+                best = m
+            end
+        end
+    end
+    return best
+end
+
+local function resolveBoardingChoicePick(myBoat)
+    local availStr = tostring(LocalPlayer:GetAttribute("BoardingChoices") or "Repair,Renown,Spoils")
+    local avail = {}
+    for tok in availStr:gmatch("[^,]+") do
+        avail[tok:match("^%s*(.-)%s*$")] = true
+    end
+    local pref = S.ship.boardingChoice or "Renown"
+    if pref == "Auto (Repair <70%)" then
+        local hull = myBoat and myBoat.Parent and tonumber(myBoat:GetAttribute("Hull")) or 100
+        local maxHull = myBoat and myBoat.Parent and tonumber(myBoat:GetAttribute("MaxHull")) or 100
+        if maxHull > 0 and (hull / maxHull) < 0.70 and avail.Repair then
+            return "Repair"
+        end
+        return avail.Renown and "Renown" or (avail.Spoils and "Spoils" or "Repair")
+    end
+    if avail[pref] then return pref end
+    return avail.Renown and "Renown" or (avail.Spoils and "Spoils" or "Repair")
+end
+
+local function getAllShipCandidateChests(myBoat)
+    local list, seen = {}, {}
+    local function addC(c)
+        if c and c.Parent and not seen[c] then
+            seen[c] = true
+            table.insert(list, c)
+        end
+    end
+    for _, c in ipairs(getManagedChests()) do
+        addC(c)
+    end
+    local wsPP = Workspace:FindFirstChild("ProximityPrompts")
+    local wsLC = wsPP and wsPP:FindFirstChild("LootChests")
+    if wsLC then
+        for _, c in ipairs(wsLC:GetChildren()) do
+            addC(c)
+        end
+    end
+    if myBoat and myBoat.Parent then
+        for _, d in ipairs(myBoat:GetDescendants()) do
+            if d:IsA("Model") and (d:GetAttribute("ManagedLootChest") == true or d:GetAttribute("LootSource") ~= nil or d.Name:lower():find("chest", 1, true)) then
+                if #getChestLootItems(d) > 0 then
+                    addC(d)
+                end
+            end
+        end
+    end
+    return list
+end
+
+local function shipStandOnOwnBoat(myBoat)
+    local safeCF = nil
+    if myBoat and myBoat.Parent then
+        local vs = myBoat:FindFirstChildWhichIsA("VehicleSeat", true)
+        if vs then
+            safeCF = vs.CFrame + Vector3.new(0, 5, 0)
+        else
+            local bp = getModelPosition(myBoat)
+            if bp then safeCF = CFrame.new(bp + Vector3.new(0, 18, 0)) end
+        end
+    end
+    if underHoldCF then
+        releaseUnderHoldSafely(safeCF)
+    elseif safeCF then
+        local hrp = getHRP()
+        if hrp and (hrp.Position - safeCF.Position).Magnitude > 45 then
+            hrp.AssemblyLinearVelocity = Vector3.zero
+            hrp.AssemblyAngularVelocity = Vector3.zero
+            hrp.CFrame = safeCF
+        end
+    end
+end
+
+local function shipLootRewards(enemyBoat, enemyBoatId, orderId, myBoat, cycleStartServerTime, keepGoing)
+    local lootedHere = 0
+    local huntOrderChestLooted = 0
+    local lootedSet = {}
+    local lastEnemyPos = (enemyBoat and enemyBoat.Parent and getModelPosition(enemyBoat)) or (getHRP() and getHRP().Position)
+    local wantSrc = type(orderId) == "string" and ("HuntOrder:" .. orderId) or nil
+
+    local function isEligibleShipChest(chest, includeSeaWide)
+        if not chest or not chest.Parent or lootedSet[chest] then return false end
+        if #getChestLootItems(chest) == 0 then return false end
+        local heldFor = chest:GetAttribute("HeldForUserId")
+        if type(heldFor) == "number" and heldFor ~= 0 and heldFor ~= LocalPlayer.UserId then
+            return false
+        end
+        local src = tostring(chest:GetAttribute("LootSource") or "")
+        local ground = tostring(chest:GetAttribute("ChestGround") or "")
+        local spawnT = tonumber(chest:GetAttribute("ChestSpawnTime")) or 0
+        local cPos = getChestAnchorPos(chest, chest:FindFirstChildWhichIsA("ProximityPrompt", true))
+        local refPos = (enemyBoat and enemyBoat.Parent and getModelPosition(enemyBoat)) or lastEnemyPos
+        local boatPos = (myBoat and myBoat.Parent and getModelPosition(myBoat)) or (getHRP() and getHRP().Position)
+        local nearEnemy = cPos and refPos and (cPos - refPos).Magnitude <= (includeSeaWide and 950 or 220)
+        local nearBoat = cPos and boatPos and (cPos - boatPos).Magnitude <= (includeSeaWide and 950 or 260)
+
+        -- Exact match by enemyBoatId, HeldForUserId == us, or EnemyShip/HuntOrder source
+        if type(enemyBoatId) == "string" and enemyBoatId ~= "" and chest.Name:find(enemyBoatId, 1, true) ~= nil then
+            return true, false
+        end
+        if heldFor == LocalPlayer.UserId and spawnT >= (cycleStartServerTime - 15) then
+            return true, (src:sub(1, 10) == "HuntOrder:")
+        end
+        if src:find("EnemyShip", 1, true) ~= nil and (nearEnemy or nearBoat) then
+            return true, false
+        end
+        if includeSeaWide then
+            if (wantSrc and src == wantSrc and spawnT >= (cycleStartServerTime - 15))
+                or (src:sub(1, 10) == "HuntOrder:" and spawnT >= (cycleStartServerTime - 15) and (nearEnemy or nearBoat or not cPos)) then
+                return true, true
+            end
+            if (nearEnemy or nearBoat) and spawnT >= (cycleStartServerTime - 10) and (ground == "Sea" or ground == "Boat") then
+                return true, true
+            end
+        else
+            if nearEnemy and (ground == "Boat" or ground == "Sea" or spawnT >= (cycleStartServerTime - 10)) then
+                return true, false
+            end
+        end
+        return false, false
+    end
+
+    local function sweepChestsOnce(includeSeaWide, statusLabel, returnToBoatAfter)
+        local foundThisPass = 0
+        for _, chest in ipairs(getAllShipCandidateChests(myBoat)) do
+            if keepGoing and not keepGoing() then break end
+            local ok, isOrderChest = isEligibleShipChest(chest, includeSeaWide)
+            if ok then
+                lootedSet[chest] = true
+                local rar = tostring(chest:GetAttribute("ChestRarity") or "")
+                S.ship.status = string.format("%s [%s #%d]...", statusLabel, rar ~= "" and rar or "Chest", lootedHere + 1)
+                if stealthUnderLootChest(chest, keepGoing) then
+                    lootedHere = lootedHere + 1
+                    S.ship.chestsLooted = S.ship.chestsLooted + 1
+                    foundThisPass = foundThisPass + 1
+                    if isOrderChest then huntOrderChestLooted = huntOrderChestLooted + 1 end
+                elseif chest.Parent and #getChestLootItems(chest) > 0 then
+                    lootedSet[chest] = nil
+                end
+                if returnToBoatAfter then
+                    shipStandOnOwnBoat(myBoat)
+                end
+            end
+        end
+        return foundThisPass
+    end
+
+    -- 1. Sweep ALL deck / boss / enemy-ship chests until none remain for 1.6s (max 6s)
+    S.ship.status = "Looting deck chests..."
+    local tDeckStart = os.clock()
+    local lastDeckFindAt = tDeckStart
+    while os.clock() - tDeckStart < 6.0 do
+        if keepGoing and not keepGoing() then break end
+        if enemyBoat and enemyBoat.Parent then
+            local ep = getModelPosition(enemyBoat)
+            if ep then lastEnemyPos = ep end
+        end
+        local got = sweepChestsOnce(false, "Looting deck chest", false)
+        if got > 0 then
+            lastDeckFindAt = os.clock()
+        elseif lootedHere > 0 and (os.clock() - lastDeckFindAt) >= 1.6 then
+            break
+        elseif lootedHere == 0 and (os.clock() - tDeckStart) >= 3.2 then
+            break
+        end
+        task.wait(0.25)
+    end
+
+    -- 2. Submit BoardingChoice (Renown / Spoils / Repair) so enemy ship begins sinking & order completes
+    local choiceId = LocalPlayer:GetAttribute("BoardingChoice")
+    if type(choiceId) == "string" and choiceId ~= "" and boatEventRemote then
+        local pick = resolveBoardingChoicePick(myBoat)
+        S.ship.status = "Boarding choice: " .. pick
+        pcall(function() boatEventRemote:FireServer("BoardingChoice", choiceId, pick) end)
+        task.wait(0.6)
+    end
+
+    -- 3. Stand safely ON OUR OWN SHIP and wait for enemy ship to finish sinking + Hunt Order mission to complete!
+    shipStandOnOwnBoat(myBoat)
+    if S.ship.lootSeaChest and keepGoing() then
+        local tSinkStart = os.clock()
+        local missionDoneAt = nil
+        local lastRewardFindAt = tSinkStart
+        while keepGoing() and (os.clock() - tSinkStart) < 42.0 do
+            local shipStillExists = enemyBoat ~= nil and enemyBoat.Parent ~= nil
+            local orderStillActive = type(orderId) == "string" and S.ship.activeOrder ~= nil and S.ship.activeOrder.Id == orderId
+
+            if shipStillExists then
+                local ep = getModelPosition(enemyBoat)
+                if ep then lastEnemyPos = ep end
+            end
+
+            -- Continuously sweep for the Mythic/Epic HuntOrder reward chest while waiting on our ship!
+            local got = sweepChestsOnce(true, "Looting Hunt Order chest", true)
+            if got > 0 then
+                lastRewardFindAt = os.clock()
+            end
+
+            if not shipStillExists and not orderStillActive then
+                if not missionDoneAt then
+                    missionDoneAt = os.clock()
+                end
+                local afterDone = os.clock() - missionDoneAt
+                local quiet = os.clock() - lastRewardFindAt
+                -- Once enemy ship sunk & mission cleared: wait at least 6.5s for Mythic/HuntOrder chest (or 2.5s quiet after looting it!)
+                if huntOrderChestLooted > 0 and quiet >= 2.5 then
+                    break
+                elseif afterDone >= 8.0 and quiet >= 2.5 then
+                    break
+                end
+                S.ship.status = string.format("Order done! Waiting reward chest (%.0fs | +%d)", math.max(0, 8.0 - afterDone), lootedHere)
+            else
+                local waitState = shipStillExists and "Waiting enemy ship sink" or "Waiting order clear"
+                S.ship.status = string.format("On ship — %s (%.0fs | +%d)", waitState, os.clock() - tSinkStart, lootedHere)
+            end
+
+            -- Keep standing safely on our own ship while waiting
+            shipStandOnOwnBoat(myBoat)
+            task.wait(0.4)
+        end
+    end
+
+    if type(enemyBoatId) == "string" and enemyBoatId ~= "" then
+        completedEnemyBoatIds[enemyBoatId] = os.clock()
+    end
+
+    shipStandOnOwnBoat(myBoat)
+    return lootedHere
+end
+
+spawnLoop("AutoShipFarm", function()
+    if not S.ship.enabled then
+        if S.ship.status ~= "Idle" then
+            S.ship.status = "Idle"
+            S.ship.phase = "Idle"
+            shipResetHelm()
+            if underHoldCF and not S.outpost.enabled and not S.world.autoHopLoot and not S.story.enabled then
+                releaseUnderHoldSafely(nil)
+            end
+        end
+        task.wait(0.3)
+        return
+    end
+
+    local keepGoing = function() return S.live and not S.unloading and S.ship.enabled end
+    local char = getChar()
+    local hrp = getHRP(char)
+    local hum = getHum(char)
+    if not char or not hrp or not hum or hum.Health <= 0 then
+        S.ship.status = "Waiting for respawn..."
+        task.wait(0.6)
+        return
+    end
+
+    local cycleStartServerTime = Workspace:GetServerTimeNow()
+
+    -- Check if we already have an active enemy ship / active hunt order (e.g. mid-hunt toggle)
+    local myBoat = findOwnedSpawnedBoat()
+    local myBoatId = myBoat and (myBoat:GetAttribute("BoatId") or myBoat.Name) or nil
+    local activeOrder = S.ship.activeOrder
+    if activeOrder and (tonumber(activeOrder.EndsAt) or 0) <= Workspace:GetServerTimeNow() then
+        activeOrder = nil
+        S.ship.activeOrder = nil
+    end
+
+    local existingEnemy = findEnemyShipBoat(activeOrder and activeOrder.ShipBoatId, myBoatId)
+    local alreadyLashed = existingEnemy and existingEnemy.Parent
+        and (existingEnemy:GetAttribute("BoardingState") == "Lashed" or existingEnemy:GetAttribute("BoardingState") == "Taken")
+
+    -- PHASE 1 & 2: Sky Safespot above Harbour -> Recall & Spawn Ship -> Take Highest-Reward Hunt Quest
+    if not alreadyLashed and not activeOrder then
+        S.ship.phase = "Dock"
+        S.ship.status = "Gliding to Harbour Sky Safespot..."
+        if not safeHoldAtHarbourSafespot(keepGoing, false) then return end
+
+        S.ship.phase = "Spawn"
+        myBoat = shipRecallAndSpawnAtDock(keepGoing)
+        if not keepGoing() then return end
+        if not myBoat then
+            S.ship.status = "Ship spawn failed — retrying..."
+            task.wait(2.0)
+            return
+        end
+        myBoatId = myBoat:GetAttribute("BoatId") or myBoat.Name
+
+        S.ship.phase = "Quest"
+        activeOrder = takeShipHuntOrderAtDock(keepGoing)
+        if not keepGoing() then return end
+        if not activeOrder then
+            task.wait(1.2)
+            return
+        end
+    elseif not myBoat then
+        S.ship.phase = "Spawn"
+        myBoat = shipRecallAndSpawnAtDock(keepGoing)
+        if not keepGoing() or not myBoat then
+            task.wait(1.5)
+            return
+        end
+        myBoatId = myBoat:GetAttribute("BoatId") or myBoat.Name
+    end
+
+    local orderId = activeOrder and activeOrder.Id or nil
+    local enemyBoat = findEnemyShipBoat(activeOrder and activeOrder.ShipBoatId, myBoatId)
+
+    -- PHASE 3, 4 & 5: Board Own Ship -> Sail to Sighting / Enemy Ship -> Board (Lash & Swing)
+    if not (enemyBoat and enemyBoat.Parent and (enemyBoat:GetAttribute("BoardingState") == "Lashed" or enemyBoat:GetAttribute("BoardingState") == "Taken")) then
+        S.ship.phase = "Mount"
+        if not mountOwnBoatHelm(myBoat, keepGoing) then
+            S.ship.status = "Could not take helm — retrying..."
+            task.wait(1.2)
+            return
+        end
+
+        S.ship.phase = "Sail"
+        local sailDeadline = os.clock() + 210
+        local lastBoostAt = 0
+        local lastBoardTryAt = 0
+        local lastProgressPos = (myBoat.PrimaryPart and myBoat.PrimaryPart.Position) or Vector3.zero
+        local lastProgressAt = os.clock()
+        local reverseUntil = 0
+        local lashed = false
+
+        while keepGoing() and os.clock() < sailDeadline do
+            if not myBoat or not myBoat.Parent then break end
+            char = getChar()
+            hum = getHum(char)
+            if not char or not hum or hum.Health <= 0 then break end
+
+            -- Re-take helm if dismounted unexpectedly
+            if char:GetAttribute("ServerState") ~= "Boat" then
+                if not mountOwnBoatHelm(myBoat, keepGoing) then
+                    task.wait(0.4)
+                    continue
+                end
+            end
+            if myBoat:GetAttribute("Anchored") == true and boatEventRemote then
+                pcall(function() boatEventRemote:FireServer("ToggleAnchor") end)
+            end
+
+            activeOrder = S.ship.activeOrder
+            enemyBoat = findEnemyShipBoat(activeOrder and activeOrder.ShipBoatId, myBoatId)
+            local myBase = myBoat.PrimaryPart or myBoat:FindFirstChild("Base")
+            if not myBase then break end
+            local mp = myBase.Position
+
+            -- Check if enemy ship already lashed or taken
+            if enemyBoat and enemyBoat.Parent then
+                local bState = enemyBoat:GetAttribute("BoardingState")
+                if bState == "Lashed" or bState == "Taken" then
+                    lashed = true
+                    break
+                end
+                if bState == "Lashing" then
+                    S.ship.phase = "Boarding"
+                    S.ship.status = "Lashing onto enemy ship..."
+                    shipResetHelm()
+                    task.wait(0.2)
+                    continue
+                end
+            end
+
+            -- Pick destination: live enemy ship if spawned, else SightX/SightZ
+            local targetPos = nil
+            local enemyBase = enemyBoat and enemyBoat.Parent and (enemyBoat.PrimaryPart or enemyBoat:FindFirstChild("Base")) or nil
+            if enemyBase then
+                local ep = enemyBase.Position
+                local distNow = Vector3.new(ep.X - mp.X, 0, ep.Z - mp.Z).Magnitude
+                local eFwd = Vector3.new(enemyBase.CFrame.LookVector.X, 0, enemyBase.CFrame.LookVector.Z)
+                eFwd = eFwd.Magnitude > 0.01 and eFwd.Unit or Vector3.zAxis
+                targetPos = ep + eFwd * math.clamp(distNow * 0.22, 0, 75)
+            elseif activeOrder and type(activeOrder.SightX) == "number" and type(activeOrder.SightZ) == "number" then
+                targetPos = Vector3.new(activeOrder.SightX, 0, activeOrder.SightZ)
+            else
+                -- Order disappeared and no enemy ship -> abort sail cleanly
+                break
+            end
+
+            local flatDiff = Vector3.new(targetPos.X - mp.X, 0, targetPos.Z - mp.Z)
+            local dist = flatDiff.Magnitude
+
+            -- Stuck detector while cruising
+            if (mp - lastProgressPos).Magnitude >= 14 then
+                lastProgressPos = mp
+                lastProgressAt = os.clock()
+            elseif dist > 165 and os.clock() - lastProgressAt > 4.5 and os.clock() > reverseUntil then
+                reverseUntil = os.clock() + 1.8
+                lastProgressAt = os.clock()
+            end
+
+            local cf = myBase.CFrame
+            local fwd = Vector3.new(cf.LookVector.X, 0, cf.LookVector.Z)
+            local right = Vector3.new(cf.RightVector.X, 0, cf.RightVector.Z)
+            fwd = fwd.Magnitude > 0.01 and fwd.Unit or Vector3.zAxis
+            right = right.Magnitude > 0.01 and right.Unit or Vector3.xAxis
+
+            local steer, throttle = 0, 1
+            if os.clock() < reverseUntil then
+                S.ship.status = "Unsticking ship..."
+                steer, throttle = 1, -1
+            elseif enemyBase and dist <= 165 then
+                S.ship.phase = "Boarding"
+                local ep = enemyBase.Position
+                local rawDist = Vector3.new(ep.X - mp.X, 0, ep.Z - mp.Z).Magnitude
+                local eFwd = Vector3.new(enemyBase.CFrame.LookVector.X, 0, enemyBase.CFrame.LookVector.Z)
+                eFwd = eFwd.Magnitude > 0.01 and eFwd.Unit or fwd
+                local relVel = (myBase.AssemblyLinearVelocity - enemyBase.AssemblyLinearVelocity).Magnitude
+                local toEn = Vector3.new(ep.X - mp.X, 0, ep.Z - mp.Z)
+                local toEnDir = toEn.Magnitude > 0.1 and toEn.Unit or fwd
+
+                if rawDist < 120 then
+                    -- Match heading alongside enemy ship for clean BoardingRules.Verdict!
+                    local alignR = right:Dot(eFwd)
+                    if alignR > 0.10 then steer = 1 elseif alignR < -0.10 then steer = -1 else steer = 0 end
+                    throttle = (relVel > 55 and fwd:Dot(toEnDir) > 0) and 0 or ((rawDist < 95 and relVel < 58) and 0 or 1)
+                else
+                    local rDot = right:Dot(toEnDir)
+                    local fDot = fwd:Dot(toEnDir)
+                    if rDot > 0.08 or (fDot < 0 and rDot >= 0) then steer = 1
+                    elseif rDot < -0.08 or (fDot < 0 and rDot < 0) then steer = -1 end
+                    throttle = 1
+                end
+
+                local eBid = enemyBoat:GetAttribute("BoatId") or enemyBoat.Name
+                S.ship.status = string.format("Boarding %s (%dm)", tostring(enemyBoat:GetAttribute("ShipName") or eBid), math.floor(rawDist))
+                if rawDist < 190 and (os.clock() - lastBoardTryAt) >= 0.6 then
+                    lastBoardTryAt = os.clock()
+                    if boatEventRemote then
+                        pcall(function() boatEventRemote:FireServer("Board", eBid) end)
+                    end
+                end
+            else
+                S.ship.phase = "Sail"
+                local dir = flatDiff.Magnitude > 0.1 and flatDiff.Unit or fwd
+                local rDot = right:Dot(dir)
+                local fDot = fwd:Dot(dir)
+                if rDot > 0.08 or (fDot < 0 and rDot >= 0) then steer = 1
+                elseif rDot < -0.08 or (fDot < 0 and rDot < 0) then steer = -1 end
+                throttle = 1
+                S.ship.status = string.format("Sailing to %s (%dm)", enemyBase and "Enemy Ship" or "Sighting", math.floor(dist))
+                if S.ship.useBoost and dist > 165 and (os.clock() - lastBoostAt) >= 1.0 and boatEventRemote then
+                    lastBoostAt = os.clock()
+                    pcall(function() boatEventRemote:FireServer("Boost", true) end)
+                end
+            end
+
+            shipSendHelm(steer, throttle)
+            task.wait(0.14)
+        end
+
+        shipResetHelm()
+        if not keepGoing() then return end
+
+        if not lashed or not enemyBoat or not enemyBoat.Parent then
+            -- Enemy ship may have sunk; loot any order chest & restart cycle
+            shipLootRewards(enemyBoat, enemyBoat and enemyBoat:GetAttribute("BoatId"), orderId, myBoat, cycleStartServerTime, keepGoing)
+            task.wait(2.0)
+            return
+        end
+    end
+
+    -- PHASE 5b: Dismount Helm & Swing Across onto Enemy Ship
+    local enemyBoatId = enemyBoat:GetAttribute("BoatId") or enemyBoat.Name
+    if enemyBoat:GetAttribute("BoardingState") ~= "Taken" then
+        S.ship.phase = "Swing"
+        S.ship.status = "Swinging onto enemy ship..."
+        char = getChar()
+        if char and char:GetAttribute("ServerState") == "Boat" and boatEventRemote then
+            shipResetHelm()
+            pcall(function() boatEventRemote:FireServer("BoatDismount") end)
+            task.wait(0.35)
+        end
+        if boatEventRemote then
+            pcall(function() boatEventRemote:FireServer("Swing", enemyBoatId) end)
+        end
+        task.wait(1.35)
+    end
+
+    -- PHASE 6: Auto Farm All Enemy Crew & Captain From Underneath
+    if keepGoing() and enemyBoat and enemyBoat.Parent and enemyBoat:GetAttribute("BoardingState") ~= "Taken" then
+        S.ship.phase = "Combat"
+        char = getChar()
+        if char and S.ship.autoEquipWeapon then
+            S._ensureWeaponEquipped(char)
+        end
+
+        local combatDeadline = os.clock() + 180
+        local lastAttackAt = 0
+        local lastShipSkillAt = 0
+        local noTargetSince = nil
+
+        while keepGoing() and os.clock() < combatDeadline do
+            if not enemyBoat or not enemyBoat.Parent then break end
+            char = getChar()
+            hrp = getHRP(char)
+            hum = getHum(char)
+            if not char or not hrp or not hum or hum.Health <= 0 then break end
+
+            local bState = enemyBoat:GetAttribute("BoardingState")
+            local choiceAttr = LocalPlayer:GetAttribute("BoardingChoice")
+            local target = findNearestDeckEnemy(enemyBoat, enemyBoatId)
+
+            if (bState == "Taken" or (type(choiceAttr) == "string" and choiceAttr ~= "")) and not target then
+                break
+            end
+            if enemyBoat:GetAttribute("Sinking") == true and not target then
+                break
+            end
+
+            -- Optional Heal In Sky if HP drops low
+            if S.farm.healInSky and hum.MaxHealth > 0 then
+                local hpPct = (hum.Health / hum.MaxHealth) * 100
+                if hpPct <= (S.farm.healThreshold or 35) then
+                    S.farm.healingNow = true
+                elseif S.farm.healingNow and hpPct >= 85 then
+                    S.farm.healingNow = false
+                end
+                if S.farm.healingNow then
+                    S.ship.status = string.format("Sky Heal (%.0f%%)...", hpPct)
+                    setUnderHold(CFrame.new(hrp.Position.X, math.max(hrp.Position.Y, 240), hrp.Position.Z))
+                    task.wait(0.25)
+                    continue
+                end
+            else
+                S.farm.healingNow = false
+            end
+
+            if target then
+                noTargetSince = nil
+                local tHrp = target:FindFirstChild("HumanoidRootPart")
+                local tHum = target:FindFirstChildOfClass("Humanoid")
+                if tHrp then
+                    local depth = math.clamp(S.ship.underDepth or 8.2, 5.0, 14.0)
+                    local lookDir = tHrp.CFrame.LookVector
+                    local horiz = Vector3.new(lookDir.X, 0, lookDir.Z)
+                    local upDir = horiz.Magnitude > 0.01 and -horiz.Unit or -Vector3.zAxis
+                    local holdPos = tHrp.Position + Vector3.new(0, -depth, 0)
+                    setUnderHold(CFrame.lookAt(holdPos, tHrp.Position, upDir))
+
+                    local mobLabel = tostring(target:GetAttribute("IngameName") or target.Name)
+                    local hpVal = tHum and math.floor(tHum.Health) or 0
+                    S.ship.status = string.format("Under-Farming: %s (%d HP)", mobLabel, hpVal)
+
+                    if (os.clock() - lastAttackAt) >= 0.15 then
+                        lastAttackAt = os.clock()
+                        if isEntityDowned(target) then
+                            fireCharRemote("Execute")
+                        else
+                            local equipped = char:GetAttribute("Equipped") == true
+                            if equipped then
+                                fireCharRemote("Toolbar", "Attack", true, false, false)
+                                task.wait(0.035)
+                                fireCharRemote("Toolbar", "M1", false)
+                            else
+                                fireCharRemote("Attack", true, false, false, nil, false, nil, nil)
+                                task.wait(0.035)
+                                fireCharRemote("Attack", false)
+                            end
+                            if S.farm.autoCritical then
+                                fireCharRemote("Critical", true)
+                                task.wait(0.03)
+                                fireCharRemote("Critical", false)
+                            end
+                            if S.ship.useSkills and (os.clock() - lastShipSkillAt) >= (S.farm.skillInterval or 1.4) then
+                                lastShipSkillAt = os.clock()
+                                useToolbarSkills()
+                            end
+                        end
+                    end
+                end
+            else
+                -- Wait safely under deck for captain wave or BoardingState == "Taken"
+                noTargetSince = noTargetSince or os.clock()
+                local eBase = enemyBoat.PrimaryPart or enemyBoat:FindFirstChild("Base")
+                if eBase then
+                    setUnderHold(CFrame.new(eBase.Position + Vector3.new(0, 10, 0)))
+                end
+                S.ship.status = "Waiting for next crew / Taken..."
+                if os.clock() - noTargetSince > 8.0 then
+                    break
+                end
+                task.wait(0.2)
+            end
+            RunService.Heartbeat:Wait()
+        end
+        S.farm.healingNow = false
+    end
+
+    if not keepGoing() then
+        releaseUnderHoldSafely(nil)
+        return
+    end
+
+    -- PHASE 7: Loot Deck Chest + Pick Boarding Choice + Loot Sea HuntOrder Chest
+    S.ship.phase = "Loot"
+    local gotChests = shipLootRewards(enemyBoat, enemyBoatId, orderId, myBoat, cycleStartServerTime, keepGoing)
+    S.ship.cycles = S.ship.cycles + 1
+    S.ship.activeOrder = nil
+
+    if not keepGoing() then return end
+
+    -- PHASE 8: Wait Loop Delay (Default 10s), Then Repeat Full Loop!
+    S.ship.phase = "Wait"
+    local waitSecs = math.max(1, tonumber(S.ship.loopDelay) or 10)
+    local waitEnd = os.clock() + waitSecs
+    while os.clock() < waitEnd do
+        if not keepGoing() then return end
+        local rem = math.max(0, waitEnd - os.clock())
+        S.ship.status = string.format("Done (+%d chest)! Next in %.1fs", gotChests, rem)
+        task.wait(0.25)
+    end
+end)
+
+S._ship = {
+    resetHelm = shipResetHelm,
+    getBoatValues = getShipBoatDropdownValues,
+    glideToDock = safeGlideToHarbourDock,
+    recallAndSpawn = shipRecallAndSpawnAtDock,
+}
+end)()
+
+-- ============================================================================
+-- AUTO ISLAND BOSS ENGINE (MULTI-ISLAND STREAM HOP -> UNDER-FARM BOSS -> LOOT WAR CHEST -> LOOP/HOP)
+-- ============================================================================
+;(function()
+local ISLAND_BOSS_DEFS = {
+    {
+        name = "Bandit King",
+        island = "Goa Kingdom",
+        mobTypes = { BanditKing = true },
+        sigilTypes = { ["Bandit King"] = true, BanditKing = true },
+        spots = { Vector3.new(-1380, 19, -1561), Vector3.new(-1750, 35, -750) },
+    },
+    {
+        name = "Incidious",
+        island = "Goa Kingdom",
+        mobTypes = { IncidiousBoss = true, Incidious = true },
+        sigilTypes = { Incidious = true, IncidiousBoss = true },
+        spots = { Vector3.new(-1141, 74, -150), Vector3.new(-1106, 40, -878) },
+    },
+    {
+        name = "Axe-Hand Morgan",
+        island = "Shells Town",
+        mobTypes = { ["Axe Hand"] = true, MorganStory = true, AxeHandMorgan = true },
+        sigilTypes = { ["Axe Hand"] = true, ["Axe-Hand Morgan"] = true },
+        spots = { Vector3.new(-8359, 161, 273), Vector3.new(-8190, 160, 78), Vector3.new(-8633, 149, -345) },
+    },
+    {
+        name = "Saw-Tooth Arlong",
+        island = "Arlong Park",
+        mobTypes = { Arlong = true, SawToothArlong = true, ArlongBoss = true },
+        sigilTypes = { Arlong = true, ["Saw-Tooth Arlong"] = true, SawToothArlong = true },
+        spots = { Vector3.new(-5655, 12, -5815), Vector3.new(-5800, 20, -5400), Vector3.new(-5490, 3, -4449) },
+    },
+    {
+        name = "Captain Smoker",
+        island = "Loguetown",
+        mobTypes = { Smoker = true, CaptainSmoker = true, WhiteHunter = true },
+        sigilTypes = { Smoker = true, ["Captain Smoker"] = true, ["The White Hunter"] = true },
+        spots = { Vector3.new(6039, 28, 950), Vector3.new(5903, 28, 851), Vector3.new(5679, 58, 19), Vector3.new(4991, 154, -189) },
+    },
+    {
+        name = "Hassan",
+        island = "Alabasta",
+        mobTypes = { AlabastaWarlordBoss = true, Hassan = true, HassanBoss = true },
+        sigilTypes = { Hassan = true, AlabastaWarlordBoss = true, ["Hassan Dune"] = true },
+        spots = { Vector3.new(-5044, 53, 7070), Vector3.new(-6036, 38, 7422) },
+    },
+    {
+        name = "Crocodile",
+        island = "Alabasta",
+        mobTypes = { Crocodile = true, SirCrocodile = true, CrocodileBoss = true },
+        sigilTypes = { Crocodile = true, ["Sir Crocodile"] = true, ["The Last Blade"] = true },
+        spots = { Vector3.new(-7204, 35, 6398), Vector3.new(-7188, 18, 5438), Vector3.new(-5013, 30, 6326) },
+    },
+    {
+        name = "Priest Velis",
+        island = "Skypiea",
+        mobTypes = { SkypieaPriestVelis = true },
+        sigilTypes = { ["Priest Velis"] = true, SkypieaPriestVelis = true },
+        spots = { Vector3.new(-6220, 4669, -3772) },
+    },
+    {
+        name = "Priest Harrow",
+        island = "Skypiea",
+        mobTypes = { SkypieaPriestHarrow = true },
+        sigilTypes = { ["Priest Harrow"] = true, SkypieaPriestHarrow = true },
+        spots = { Vector3.new(-7774, 4687, -3958) },
+    },
+}
+
+local ALL_STRICT_BOSS_MOBTYPES = {}
+for _, d in ipairs(ISLAND_BOSS_DEFS) do
+    for mt in pairs(d.mobTypes) do
+        ALL_STRICT_BOSS_MOBTYPES[mt] = true
+    end
+end
+
+local function matchesBossDef(m, def)
+    if not m or not isMobEntity(m) or not isEntityAlive(m) then return false end
+    if S.farm.ignoreOthersPrivate and isForeignPrivateMob(m) then
+        return false
+    end
+    -- STRICT exact MobType match ONLY (never substring IngameName -> zero civilians, zero kroco thugs!)
+    local mt = tostring(m:GetAttribute("MobType") or "")
+    if mt == "" then return false end
+    if def then
+        return def.mobTypes[mt] == true
+    end
+    return ALL_STRICT_BOSS_MOBTYPES[mt] == true
+end
+
+local findAliveIslandBoss
+
+local function findAndActivateBossSigil(def, keepGoing)
+    if not S.islandBoss.autoActivateSigil or not def then return nil end
+    local regions = Workspace:FindFirstChild("Map") and Workspace.Map:FindFirstChild("Regions")
+    local region = regions and regions:FindFirstChild(def.island)
+    local ppFolder = region and region:FindFirstChild("ProximityPrompts")
+    local sigilsFolder = ppFolder and ppFolder:FindFirstChild("Sigils")
+    if not sigilsFolder then return nil end
+
+    local targetSigil = nil
+    for _, c in ipairs(sigilsFolder:GetChildren()) do
+        local st = tostring(c:GetAttribute("SigilType") or c.Name)
+        if def.sigilTypes[st] or def.sigilTypes[c.Name] or st:lower() == def.name:lower() then
+            targetSigil = c
+            break
+        end
+    end
+    -- In "All Island Bosses" mode (or if island only has 1 Sigil), activate any enabled Sigil in this island's Sigils folder!
+    if not targetSigil and (S.islandBoss.target == "All Island Bosses" or #sigilsFolder:GetChildren() == 1) then
+        for _, c in ipairs(sigilsFolder:GetChildren()) do
+            local pTest = c:FindFirstChild("SigilActivate", true) or c:FindFirstChildWhichIsA("ProximityPrompt", true)
+            if pTest and pTest.Enabled then
+                targetSigil = c
+                break
+            end
+        end
+    end
+    if not targetSigil then return nil end
+
+    local pp = targetSigil:FindFirstChild("SigilActivate", true) or targetSigil:FindFirstChildWhichIsA("ProximityPrompt", true)
+    if not pp or not pp.Enabled then return nil end
+
+    local pos = getModelPosition(targetSigil)
+    if not pos then return nil end
+
+    local sigLabel = tostring(targetSigil:GetAttribute("SigilType") or targetSigil.Name)
+    S.islandBoss.status = string.format("Activating Sigil: %s...", sigLabel)
+    -- Listen for newly summoned boss entity near the sigil in case its MobType isn't in static table yet
+    local summonedBoss = nil
+    local entsFolder = Workspace:FindFirstChild("Entities")
+    local addC = entsFolder and entsFolder.ChildAdded:Connect(function(ch)
+        if not Players:GetPlayerFromCharacter(ch) then
+            task.defer(function()
+                task.wait(0.2)
+                if ch and ch.Parent and isMobEntity(ch) and isEntityAlive(ch) then
+                    local p = getModelPosition(ch)
+                    if p and (p - pos).Magnitude <= 260 and (ch:GetAttribute("BossFatigueMax") ~= nil or matchesBossDef(ch, def)) then
+                        summonedBoss = ch
+                    end
+                end
+            end)
+        end
+    end)
+
+    -- Hold safely 3.2 studs right under the Sigil (within MaxActivationDistance=8, hidden from mobs)
+    setUnderHold(CFrame.new(pos - Vector3.new(0, 3.2, 0)))
+    task.wait(0.35)
+
+    local holdSec = math.max(0.2, tonumber(pp.HoldDuration) or 0)
+    if type(fireproximityprompt) == "function" then
+        pcall(fireproximityprompt, pp)
+    end
+    if holdSec >= 0.5 and pp.Parent and pp.Enabled then
+        pcall(function() pp:InputHoldBegin() end)
+        local tEnd = os.clock() + holdSec + 0.35
+        while os.clock() < tEnd do
+            if keepGoing and not keepGoing() then break end
+            if not pp.Parent or not pp.Enabled then break end
+            setUnderHold(CFrame.new(pos - Vector3.new(0, 3.2, 0)))
+            task.wait(0.15)
+        end
+        pcall(function() pp:InputHoldEnd() end)
+    end
+
+    -- Wait up to 4.0s for the summoned boss to appear in Workspace.Entities
+    local tWait = os.clock()
+    while os.clock() - tWait < 4.0 do
+        if keepGoing and not keepGoing() then break end
+        local live = findAliveIslandBoss(def) or (summonedBoss and summonedBoss.Parent and isEntityAlive(summonedBoss) and summonedBoss) or nil
+        if live then
+            if addC then addC:Disconnect() end
+            return live
+        end
+        task.wait(0.25)
+    end
+    if addC then addC:Disconnect() end
+    return findAliveIslandBoss(def) or (summonedBoss and summonedBoss.Parent and isEntityAlive(summonedBoss) and summonedBoss) or nil
+end
+
+findAliveIslandBoss = function(def)
+    local ents = Workspace:FindFirstChild("Entities")
+    if not ents then return nil end
+    local hrp = getHRP()
+    local refPos = hrp and hrp.Position or Vector3.zero
+    local best, bestD = nil, math.huge
+    for _, m in ipairs(ents:GetChildren()) do
+        if matchesBossDef(m, def) then
+            local p = getModelPosition(m)
+            local d = p and (p - refPos).Magnitude or math.huge
+            if d < bestD then
+                bestD = d
+                best = m
+            end
+        end
+    end
+    return best
+end
+
+local function lootBossChestsAround(refPos, killTimeSrv, keepGoing)
+    if not refPos then return 0 end
+    local minWait = math.max(1, tonumber(S.islandBoss.postKillWait) or 5)
+    local maxWait = math.max(minWait + 5, 12)
+    local looted = 0
+    local seen = {}
+    local t0 = os.clock()
+    local lastFoundAt = t0
+
+    -- Hold safely right underneath boss death spot while waiting full postKillWait (5s default) for Boss Chest to spawn & looting all!
+    setUnderHold(CFrame.new(refPos - Vector3.new(0, 4.5, 0)))
+
+    while os.clock() - t0 < maxWait do
+        if keepGoing and not keepGoing() then break end
+        local gotPass = 0
+        if S.islandBoss.lootChest then
+            for _, chest in ipairs(getManagedChests()) do
+                if keepGoing and not keepGoing() then break end
+                if chest and chest.Parent and not seen[chest] and #getChestLootItems(chest) > 0 then
+                    local heldFor = chest:GetAttribute("HeldForUserId")
+                    if not (type(heldFor) == "number" and heldFor ~= 0 and heldFor ~= LocalPlayer.UserId) then
+                        local cPos = getChestAnchorPos(chest, chest:FindFirstChildWhichIsA("ProximityPrompt", true))
+                        local isBossC = chest:GetAttribute("BossLootChest") == true
+                        local spawnT = tonumber(chest:GetAttribute("ChestSpawnTime")) or 0
+                        local near = cPos and (cPos - refPos).Magnitude <= 260
+                        if near and (isBossC or heldFor == LocalPlayer.UserId or spawnT >= (killTimeSrv - 10)) then
+                            seen[chest] = true
+                            S.islandBoss.status = string.format("Looting Boss Chest (#%d)...", looted + 1)
+                            if stealthUnderLootChest(chest, keepGoing) then
+                                looted = looted + 1
+                                gotPass = gotPass + 1
+                                S.islandBoss.chestsLooted = S.islandBoss.chestsLooted + 1
+                            elseif chest.Parent and #getChestLootItems(chest) > 0 then
+                                seen[chest] = nil
+                            end
+                        end
+                    end
+                end
+            end
+        end
+
+        local elapsed = os.clock() - t0
+        if gotPass > 0 then
+            lastFoundAt = os.clock()
+        else
+            setUnderHold(CFrame.new(refPos - Vector3.new(0, 4.5, 0)))
+            local rem = math.max(0, minWait - elapsed)
+            if rem > 0 then
+                S.islandBoss.status = string.format("Waiting Boss Chest (%.1fs | +%d)", rem, looted)
+            elseif (os.clock() - lastFoundAt) >= 1.8 then
+                break
+            else
+                S.islandBoss.status = string.format("Checking extra chest (+%d)...", looted)
+            end
+        end
+        task.wait(0.25)
+    end
+    return looted
+end
+
+local function fightIslandBossUnder(boss, bossLabel, keepGoing)
+    local char = getChar()
+    if char and S.islandBoss.autoEquipWeapon then
+        S._ensureWeaponEquipped(char)
+    end
+
+    local lastBossPos = getModelPosition(boss)
+    local lastHitAt = 0
+    local lastSkillAt = 0
+    local deadline = os.clock() + 240
+    local killed = false
+
+    local unconsciousSince = nil
+    while keepGoing() and os.clock() < deadline do
+        char = getChar()
+        local hrp = getHRP(char)
+        local hum = getHum(char)
+        if not char or not hrp or not hum or hum.Health <= 0 then break end
+
+        local bState = boss and boss.Parent and boss:GetAttribute("ServerState") or nil
+        if bState == "Unconscious" then
+            unconsciousSince = unconsciousSince or os.clock()
+            local mPos = getModelPosition(boss)
+            if mPos then
+                lastBossPos = mPos
+                setUnderHold(CFrame.new(mPos + Vector3.new(0, 2.2, 2.0)))
+                S.islandBoss.status = string.format("Executing %s...", bossLabel)
+                fireCharRemote("Execute")
+            end
+            if (os.clock() - unconsciousSince) >= 3.0 then
+                killed = true
+                break
+            end
+            task.wait(0.2)
+            continue
+        end
+        unconsciousSince = nil
+
+        if not boss or not boss.Parent or not isEntityAlive(boss) then
+            killed = true
+            break
+        end
+
+        local tHrp = boss:FindFirstChild("HumanoidRootPart")
+        local tHum = boss:FindFirstChildOfClass("Humanoid")
+        if tHrp then lastBossPos = tHrp.Position end
+
+        -- Sky Heal protection if HP drops below threshold
+        if S.farm.healInSky and hum.MaxHealth > 0 then
+            local hpPct = (hum.Health / hum.MaxHealth) * 100
+            if hpPct <= (S.farm.healThreshold or 35) then
+                S.farm.healingNow = true
+            elseif S.farm.healingNow and hpPct >= 85 then
+                S.farm.healingNow = false
+            end
+            if S.farm.healingNow then
+                S.islandBoss.status = string.format("Sky Heal (%.0f%%)...", hpPct)
+                setUnderHold(CFrame.new(hrp.Position.X, math.max(hrp.Position.Y, 240), hrp.Position.Z))
+                task.wait(0.25)
+                continue
+            end
+        else
+            S.farm.healingNow = false
+        end
+
+        if tHrp then
+            local depth = math.clamp(S.islandBoss.underDepth or 8.5, 5.0, 15.0)
+            local lookDir = tHrp.CFrame.LookVector
+            local horiz = Vector3.new(lookDir.X, 0, lookDir.Z)
+            local upDir = horiz.Magnitude > 0.01 and -horiz.Unit or -Vector3.zAxis
+            local holdPos = tHrp.Position + Vector3.new(0, -depth, 0)
+            setUnderHold(CFrame.lookAt(holdPos, tHrp.Position, upDir))
+
+            local hpCur = tHum and math.floor(tHum.Health) or 0
+            local hpMax = tHum and math.floor(tHum.MaxHealth) or 0
+            S.islandBoss.status = string.format("Fighting %s (%d/%d HP)", bossLabel, hpCur, hpMax)
+
+            if (os.clock() - lastHitAt) >= 0.14 then
+                lastHitAt = os.clock()
+                if boss:GetAttribute("ServerState") == "Unconscious" then
+                    fireCharRemote("Execute")
+                else
+                    local equipped = char:GetAttribute("Equipped") == true
+                    if equipped then
+                        fireCharRemote("Toolbar", "Attack", true, false, false)
+                        task.wait(0.035)
+                        fireCharRemote("Toolbar", "M1", false)
+                    else
+                        fireCharRemote("Attack", true, false, false, nil, false, nil, nil)
+                        task.wait(0.035)
+                        fireCharRemote("Attack", false)
+                    end
+                    if S.farm.autoCritical then
+                        fireCharRemote("Critical", true)
+                        task.wait(0.03)
+                        fireCharRemote("Critical", false)
+                    end
+                    if S.islandBoss.useSkills and (os.clock() - lastSkillAt) >= (S.farm.skillInterval or 1.4) then
+                        lastSkillAt = os.clock()
+                        useToolbarSkills()
+                    end
+                end
+            end
+        end
+        RunService.Heartbeat:Wait()
+    end
+
+    S.farm.healingNow = false
+    return killed, lastBossPos
+end
+
+local ibHopRequested = false
+
+spawnLoop("AutoIslandBoss", function()
+    if not S.islandBoss.enabled or S.ship.enabled or S.outpost.enabled or S.story.enabled then
+        if S.islandBoss.status ~= "Idle" then
+            S.islandBoss.status = "Idle"
+            ibHopRequested = false
+            if underHoldCF and not S.outpost.enabled and not S.world.autoHopLoot and not S.ship.enabled and not S.story.enabled then
+                releaseUnderHoldSafely(nil)
+            end
+        end
+        task.wait(0.3)
+        return
+    end
+
+    local keepGoing = function()
+        return S.live and not S.unloading and S.islandBoss.enabled and not S.ship.enabled and not S.outpost.enabled and not S.story.enabled
+    end
+    local char = getChar()
+    local hrp = getHRP(char)
+    local hum = getHum(char)
+    if not char or not hrp or not hum or hum.Health <= 0 then
+        S.islandBoss.status = "Waiting for respawn..."
+        task.wait(0.6)
+        return
+    end
+
+    -- Build target list for this pass
+    local targets = {}
+    if S.islandBoss.target == "All Island Bosses" then
+        targets = ISLAND_BOSS_DEFS
+    else
+        for _, def in ipairs(ISLAND_BOSS_DEFS) do
+            if def.name == S.islandBoss.target then
+                table.insert(targets, def)
+                break
+            end
+        end
+        if #targets == 0 then targets = ISLAND_BOSS_DEFS end
+    end
+
+    local killedThisPass = 0
+    for _, def in ipairs(targets) do
+        if not keepGoing() then return end
+
+        -- Check if target boss is already streamed in right now
+        local boss = findAliveIslandBoss(def)
+        if not boss then
+            for _, spot in ipairs(def.spots) do
+                if not keepGoing() then return end
+                S.islandBoss.status = string.format("Scanning %s (%s)...", def.name, def.island)
+                setUnderHold(CFrame.new(spot - Vector3.new(0, 8, 0)))
+                local streamWait = math.clamp(S.world.islandStreamWait or 1.6, 0.8, 3.5)
+                local t0 = os.clock()
+                while os.clock() - t0 < streamWait do
+                    if not keepGoing() then return end
+                    boss = findAliveIslandBoss(def)
+                    if not boss and S.islandBoss.target == "All Island Bosses" then
+                        boss = findAliveIslandBoss(nil)
+                    end
+                    if boss then break end
+                    task.wait(0.2)
+                end
+                if not boss and S.islandBoss.autoActivateSigil then
+                    boss = findAndActivateBossSigil(def, keepGoing) or findAliveIslandBoss(def)
+                end
+                if boss then break end
+            end
+        end
+
+        if boss and keepGoing() then
+            local label = tostring(boss:GetAttribute("IngameName") or def.name)
+            local killStartSrv = Workspace:GetServerTimeNow()
+            local died, diePos = fightIslandBossUnder(boss, label, keepGoing)
+            if died and keepGoing() then
+                killedThisPass = killedThisPass + 1
+                S.islandBoss.killed = S.islandBoss.killed + 1
+                local gotChests = lootBossChestsAround(diePos, killStartSrv, keepGoing)
+                S.islandBoss.status = string.format("Defeated %s (+%d chest)!", label, gotChests)
+                task.wait(0.5)
+            end
+        end
+    end
+
+    if not keepGoing() then return end
+
+    if killedThisPass == 0 then
+        if S.islandBoss.serverHopIfAllDead and not ibHopRequested then
+            ibHopRequested = true
+            S.islandBoss.status = "All bosses dead — hopping server..."
+            if S.library then S.library:Notify("All Island Bosses on cooldown — hopping server...", 3) end
+            hopToPublicServer()
+            task.wait(3.0)
+            return
+        end
+        local delaySec = math.max(2, tonumber(S.islandBoss.cycleDelay) or 5)
+        local endAt = os.clock() + delaySec
+        while os.clock() < endAt and keepGoing() do
+            S.islandBoss.status = string.format("All bosses on CD — rescan in %.0fs", math.max(0, endAt - os.clock()))
+            task.wait(0.35)
+        end
+    else
+        ibHopRequested = false
+    end
+end)
+
+S._islandBoss = {
+    getTargetValues = function()
+        local vals = { "All Island Bosses" }
+        for _, def in ipairs(ISLAND_BOSS_DEFS) do
+            table.insert(vals, def.name)
+        end
+        return vals
+    end,
+}
+end)()
+
+-- ============================================================================
+-- MOVEMENT, WALKSPEED LOCK, GEPPO, NO FALL DAMAGE, FLY, GLIDE STEPPER
+-- ============================================================================
+local flyBV, flyBG
+local function cleanupFly()
+    if flyBV then pcall(function() flyBV:Destroy() end) flyBV = nil end
+    if flyBG then pcall(function() flyBG:Destroy() end) flyBG = nil end
+end
+
+local function installNoFallHook()
+    if S.origNamecall or type(hookmetamethod) ~= "function" then return end
+    local ok, orig = pcall(function()
+        local old
+        old = hookmetamethod(game, "__namecall", function(self, ...)
+            local method = getnamecallmethod and getnamecallmethod() or ""
+            if S.live and not S.unloading and S.movement.noFallDamage and method == "FireServer" and typeof(self) == "Instance" and self.Name == "Fall" then
+                return nil
+            end
+            return old(self, ...)
+        end)
+        return old
+    end)
+    if ok and orig then
+        S.origNamecall = orig
+    end
+end
+
+local function hookHumanoidLocks(char)
+    if not char then return end
+    local hum = char:WaitForChild("Humanoid", 10)
+    if not hum then return end
+    addConn(hum:GetPropertyChangedSignal("WalkSpeed"):Connect(function()
+        if S.live and not S.unloading and S.movement.walkSpeedEnabled and hum.WalkSpeed ~= S.movement.walkSpeed then
+            hum.WalkSpeed = S.movement.walkSpeed
+        end
+    end))
+    addConn(hum:GetPropertyChangedSignal("JumpHeight"):Connect(function()
+        if S.live and not S.unloading and S.movement.jumpHeightEnabled and hum.JumpHeight ~= S.movement.jumpHeight then
+            hum.UseJumpPower = false
+            hum.JumpHeight = S.movement.jumpHeight
+        end
+    end))
+end
+
+if LocalPlayer.Character then
+    task.spawn(hookHumanoidLocks, LocalPlayer.Character)
+end
+addConn(LocalPlayer.CharacterAdded:Connect(function(char)
+    if S.live and not S.unloading then
+        task.spawn(hookHumanoidLocks, char)
+    end
+end))
+
+local savedLightingProps = nil
+
+local function setFullBrightState(enabled)
+    if enabled then
+        if not savedLightingProps then
+            savedLightingProps = {
+                Brightness = Lighting.Brightness,
+                ClockTime = Lighting.ClockTime,
+                FogEnd = Lighting.FogEnd,
+                GlobalShadows = Lighting.GlobalShadows,
+                Ambient = Lighting.Ambient,
+            }
+        end
+        Lighting.Brightness = 2
+        Lighting.ClockTime = 14
+        Lighting.FogEnd = 100000
+        Lighting.GlobalShadows = false
+        Lighting.Ambient = Color3.fromRGB(160, 160, 165)
+    elseif savedLightingProps then
+        pcall(function()
+            Lighting.Brightness = savedLightingProps.Brightness
+            Lighting.ClockTime = savedLightingProps.ClockTime
+            Lighting.FogEnd = savedLightingProps.FogEnd
+            Lighting.GlobalShadows = savedLightingProps.GlobalShadows
+            Lighting.Ambient = savedLightingProps.Ambient
+        end)
+        savedLightingProps = nil
+    end
+end
+
+addConn(RunService.RenderStepped:Connect(function()
+    if not S.live or S.unloading or E.FourBluesLoadEpoch ~= loadEpoch then return end
+    local hum = getHum()
+    if hum then
+        if S.movement.walkSpeedEnabled then
+            hum.WalkSpeed = S.movement.walkSpeed
+        end
+        if S.movement.jumpHeightEnabled then
+            hum.UseJumpPower = false
+            hum.JumpHeight = S.movement.jumpHeight
+        end
+    end
+    if S.movement.infZoom then
+        LocalPlayer.CameraMaxZoomDistance = 1500
+    end
+    local camNow = Workspace.CurrentCamera
+    if camNow and S.esp.customFov then
+        camNow.FieldOfView = S.esp.fovValue or 70
+    end
+    if S.esp.fullBright then
+        if not savedLightingProps then
+            setFullBrightState(true)
+        else
+            Lighting.Brightness = 2
+            Lighting.ClockTime = 14
+            Lighting.FogEnd = 100000
+            Lighting.GlobalShadows = false
+        end
+    end
+end))
+
+addConn(RunService.Heartbeat:Connect(function(dt)
+    if not S.live or S.unloading or E.FourBluesLoadEpoch ~= loadEpoch then return end
+    local char = getChar()
+    local hum = getHum(char)
+    local hrp = getHRP(char)
+    if not char or not hum or not hrp then
+        cleanupFly()
+        return
+    end
+
+    -- Infinite Geppo (updates actual CharacterProfile.Tags.Geppo via live EntityProfile)
+    if S.movement.infGeppo then
+        char:SetAttribute("GeppoMax", 99)
+        local cp = getMainClientModule("ClientProfile")
+        local ep = cp and cp.EntityProfile
+        if ep and type(ep.SetGeppo) == "function" then
+            pcall(ep.SetGeppo, ep, 99)
+        end
+    end
+
+    -- No Dash Cooldown
+    if S.movement.noDashCooldown then
+        char:SetAttribute("DashBonus", 99)
+        char:SetAttribute("Dash", 99)
+        local cp = getMainClientModule("ClientProfile")
+        local ep = cp and cp.EntityProfile
+        if ep and type(ep.ClearCooldown) == "function" then
+            pcall(ep.ClearCooldown, ep, "Dash")
+        end
+    end
+
+    -- No Slow
+    if S.movement.noSlow then
+        char:SetAttribute("ModifierWalkSpeed", 0)
+        char:SetAttribute("MultiplierWalkSpeed", 1)
+        char:SetAttribute("WaterMoveMultiplier", 1)
+    end
+
+    -- Oxygen Guard
+    if S.movement.oxygenGuard then
+        local maxOx = tonumber(char:GetAttribute("OxygenMax")) or 30
+        if (tonumber(char:GetAttribute("Oxygen")) or maxOx) < maxOx then
+            char:SetAttribute("Oxygen", maxOx)
+        end
+        char:SetAttribute("DrowningDeath", false)
+    end
+
+    -- Anti Burn (detects Status_Burn / Status_AzureBurn / Status_AsuraBurn -> auto-roll/dash extinguish + clear burn VFX)
+    if S.movement.antiBurn then
+        S._antiBurn = S._antiBurn or { lastRollAt = 0, lastVfxAt = 0 }
+        local isBurning = false
+        for attrName, attrVal in pairs(char:GetAttributes()) do
+            if type(attrName) == "string" then
+                local lowName = attrName:lower()
+                if attrName:sub(1, 7) == "Status_" and type(attrVal) == "string" then
+                    local lowVal = attrVal:lower()
+                    if lowName:find("burn", 1, true) or lowVal:find("|burn", 1, true) or lowVal:find("azureburn", 1, true) or lowVal:find("asuraburn", 1, true) then
+                        isBurning = true
+                        break
+                    end
+                elseif (lowName == "burn" or lowName == "burning" or lowName == "azureburn" or lowName == "asuraburn") and attrVal ~= nil and attrVal ~= false and attrVal ~= 0 then
+                    isBurning = true
+                    break
+                end
+            end
+        end
+        if isBurning then
+            local now = os.clock()
+            if now - S._antiBurn.lastRollAt >= 0.45 then
+                S._antiBurn.lastRollAt = now
+                local cp = getMainClientModule("ClientProfile")
+                local ep = cp and cp.EntityProfile
+                if ep and type(ep.ClearCooldown) == "function" then
+                    pcall(ep.ClearCooldown, ep, "Dash")
+                end
+                char:SetAttribute("Dash", math.max(tonumber(char:GetAttribute("Dash")) or 0, 1))
+                fireCharRemote("Dash", false)
+                if not S.farm.enabled and not S.story.enabled then
+                    fireCharRemote("Dodge", "S")
+                end
+            end
+            if now - S._antiBurn.lastVfxAt >= 0.25 then
+                S._antiBurn.lastVfxAt = now
+                for _, d in ipairs(char:GetDescendants()) do
+                    if d:IsA("Fire") then
+                        pcall(function() d.Enabled = false end)
+                    elseif d:IsA("ParticleEmitter") then
+                        local dn = d.Name:lower()
+                        if dn:find("burn", 1, true) or dn:find("flame", 1, true) or dn:find("fire", 1, true) or dn:find("ember", 1, true) then
+                            pcall(function() d.Enabled = false end)
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    -- No Screen Shake
+    if S.movement.noScreenShake then
+        char:SetAttribute("ReduceScreenShake", true)
+        char:SetAttribute("ReduceMotion", true)
+    end
+
+    -- No Fall Damage
+    if S.movement.noFallDamage then
+        local fh = getMainClientModule("FallHandler")
+        if fh and type(fh.SetFallImmunity) == "function" then
+            pcall(fh.SetFallImmunity, fh, 5)
+        end
+    end
+
+    -- Noclip (explicit, Glide active, or Underground Stealth Hold active)
+    if S.movement.noclip or moveState.active or underHoldCF then
+        setCharNoclip()
+    end
+
+    -- Underground Stealth Hold (prevents void fall while insta-looting / outpost hanging / ship under-farm)
+    if underHoldCF then
+        local fh = getMainClientModule("FallHandler")
+        if fh and type(fh.SetFallImmunity) == "function" then
+            pcall(fh.SetFallImmunity, fh, 5)
+        end
+        hum.AutoRotate = false
+        if math.abs(underHoldCF.LookVector.Y) > 0.35 then
+            hum.PlatformStand = true
+            pcall(hum.SetStateEnabled, hum, Enum.HumanoidStateType.Swimming, false)
+        else
+            if hum.PlatformStand then hum.PlatformStand = false end
+        end
+        applyFarmGyro(hrp, underHoldCF)
+        hrp.AssemblyLinearVelocity = Vector3.zero
+        hrp.AssemblyAngularVelocity = Vector3.zero
+        hrp.CFrame = underHoldCF
+        return
+    end
+
+    -- Smooth CFrame Glide Stepper
+    if moveState.active then
+        local goalCF = moveState.getter and moveState.getter() or moveState.targetCF
+        if not goalCF then
+            if not moveState.continuous then
+                cancelMove()
+            else
+                cleanupFarmGyro(false)
+            end
+        else
+            local fh = getMainClientModule("FallHandler")
+            if fh and type(fh.SetFallImmunity) == "function" then
+                pcall(fh.SetFallImmunity, fh, 5)
+            end
+            hrp.AssemblyLinearVelocity = Vector3.zero
+            hrp.AssemblyAngularVelocity = Vector3.zero
+
+            local curPos = hrp.Position
+            local goalPos = goalCF.Position
+            local delta = goalPos - curPos
+            local dist = delta.Magnitude
+            local step = math.max(30, S.movement.tweenSpeed or 180) * math.min(dt, 0.05)
+
+            local appliedCF
+            -- Hybrid Smart Movement: Far (> tpThreshold) = Instant TP, Close (<= tpThreshold) = Smooth Tween
+            if S.movement.hybridTP and dist > (S.movement.tpThreshold or 60) then
+                appliedCF = goalCF
+                hrp.CFrame = goalCF
+                if not moveState.continuous then
+                    local cb = moveState.onArrived
+                    cancelMove()
+                    if cb then pcall(cb) end
+                end
+            elseif dist <= math.max(1.8, step) then
+                appliedCF = goalCF
+                hrp.CFrame = goalCF
+                if not moveState.continuous then
+                    local cb = moveState.onArrived
+                    cancelMove()
+                    if cb then pcall(cb) end
+                end
+            else
+                local nextPos = curPos + delta.Unit * step
+                if moveState.continuous then
+                    appliedCF = CFrame.new(nextPos) * (goalCF - goalCF.Position)
+                    hrp.CFrame = appliedCF
+                else
+                    appliedCF = CFrame.lookAt(nextPos, Vector3.new(goalPos.X, nextPos.Y, goalPos.Z))
+                    hrp.CFrame = appliedCF
+                end
+            end
+
+            -- Lock character facing straight at target (overrides Humanoid upright & underwater SwimAim solver in Above/Below!)
+            if moveState.continuous and appliedCF then
+                hum.AutoRotate = false
+                if S.farm.positionMode == "Below" or S.farm.positionMode == "Above" then
+                    hum.PlatformStand = true
+                    pcall(hum.SetStateEnabled, hum, Enum.HumanoidStateType.Swimming, false)
+                else
+                    hum.PlatformStand = false
+                    pcall(hum.SetStateEnabled, hum, Enum.HumanoidStateType.Swimming, true)
+                end
+                applyFarmGyro(hrp, appliedCF)
+            else
+                cleanupFarmGyro(false)
+            end
+        end
+    elseif farmGyro then
+        cleanupFarmGyro(false)
+    end
+
+    -- Fly
+    if S.movement.flyEnabled then
+        local fh = getMainClientModule("FallHandler")
+        if fh and type(fh.SetFallImmunity) == "function" then
+            pcall(fh.SetFallImmunity, fh, 5)
+        end
+        if not flyBV or flyBV.Parent ~= hrp then
+            cleanupFly()
+            flyBV = Instance.new("BodyVelocity")
+            flyBV.MaxForce = Vector3.new(1e5, 1e5, 1e5)
+            flyBV.Velocity = Vector3.zero
+            flyBV.Parent = hrp
+
+            flyBG = Instance.new("BodyGyro")
+            flyBG.MaxTorque = Vector3.new(1e5, 1e5, 1e5)
+            flyBG.P = 9e4
+            flyBG.CFrame = hrp.CFrame
+            flyBG.Parent = hrp
+        end
+        local cam = Workspace.CurrentCamera
+        local dir = Vector3.zero
+        if cam then
+            if UserInputService:IsKeyDown(Enum.KeyCode.W) then dir = dir + cam.CFrame.LookVector end
+            if UserInputService:IsKeyDown(Enum.KeyCode.S) then dir = dir - cam.CFrame.LookVector end
+            if UserInputService:IsKeyDown(Enum.KeyCode.D) then dir = dir + cam.CFrame.RightVector end
+            if UserInputService:IsKeyDown(Enum.KeyCode.A) then dir = dir - cam.CFrame.RightVector end
+            if UserInputService:IsKeyDown(Enum.KeyCode.Space) then dir = dir + Vector3.yAxis end
+            if UserInputService:IsKeyDown(Enum.KeyCode.LeftControl) then dir = dir - Vector3.yAxis end
+            flyBG.CFrame = cam.CFrame
+        end
+        if dir.Magnitude > 0 then
+            dir = dir.Unit * (S.movement.flySpeed or 200)
+        end
+        flyBV.Velocity = dir
+    else
+        cleanupFly()
+    end
+end))
+
+-- ============================================================================
+-- PLAYER PROXIMITY AUTO-DISABLE & AUTO-RESUME GUARD (DEFAULT 300 STUDS)
+-- ============================================================================
+-- Safe features (autoEmission, autoBuso, autoKen, autoStats, ESP, etc.) stay ON.
+do
+    local GUARDED_FEATURES = {
+        { tbl = S.farm,       key = "enabled",          toggle = "FBAutoFarm" },
+        { tbl = S.farm,       key = "autoBoss",         toggle = "FBAutoBoss" },
+        { tbl = S.islandBoss, key = "enabled",          toggle = "FBAutoIslandBoss" },
+        { tbl = S.story,      key = "enabled",          toggle = "FBAutoStory" },
+        { tbl = S.mission,    key = "enabled",          toggle = "FBAutoMission" },
+        { tbl = S.outpost,    key = "enabled",          toggle = "FBAutoOutpost" },
+        { tbl = S.ship,       key = "enabled",          toggle = "FBAutoShipFarm" },
+        { tbl = S.world,      key = "autoHopLoot",      toggle = "FBAutoHopLoot" },
+        { tbl = S.fish,       key = "enabled",          toggle = "FBAutoFish" },
+        { tbl = S.quest,      key = "autoQuest",        toggle = nil },
+        { tbl = S.parry,      key = "autoParry",        toggle = "FBAutoParry" },
+        { tbl = S.haki,       key = "autoObsTrial",     toggle = "FBAutoObsTrial" },
+        { tbl = S.movement,   key = "flyEnabled",       toggle = "FBFly" },
+        { tbl = S.movement,   key = "walkSpeedEnabled", toggle = "FBWalkSpeedOn" },
+        { tbl = S.movement,   key = "jumpHeightEnabled",toggle = "FBJumpOn" },
+        { tbl = S.movement,   key = "noclip",           toggle = "FBNoclip" },
+        { tbl = S.movement,   key = "clickTP",          toggle = "FBClickTP" },
+        { tbl = S.movement,   key = "infGeppo",         toggle = "FBInfGeppo" },
+        { tbl = S.movement,   key = "noDashCooldown",   toggle = "FBNoDashCD" },
+    }
+
+    local guardSavedSnapshot = nil
+
+    local function hasAnyGuardedFeature()
+        for _, f in ipairs(GUARDED_FEATURES) do
+            if f.tbl[f.key] == true then return true end
+        end
+        return moveState.active or (underHoldCF ~= nil)
+    end
+
+    local function setFeatureState(f, val)
+        f.tbl[f.key] = val
+        if f.toggle and S.library and S.library.Toggles then
+            local tog = S.library.Toggles[f.toggle]
+            if tog and tog.Value ~= val then
+                pcall(function() tog:SetValue(val) end)
+            end
+        end
+    end
+
+    local function pauseGuardedFeatures(saveSnapshot)
+        if saveSnapshot then
+            guardSavedSnapshot = {}
+            for i, f in ipairs(GUARDED_FEATURES) do
+                if f.tbl[f.key] == true then
+                    guardSavedSnapshot[i] = true
+                end
+            end
+        end
+        for _, f in ipairs(GUARDED_FEATURES) do
+            if f.tbl[f.key] == true then
+                setFeatureState(f, false)
+            end
+        end
+        S.farm.healingNow = false
+        currentFarmTarget = nil
+        currentMissionTarget = nil
+        if S._fish and S._fish.cancel then pcall(S._fish.cancel) end
+        if S._story and S._story.reset then pcall(S._story.reset, false) end
+        if S._ship and S._ship.resetHelm then pcall(S._ship.resetHelm) end
+        if S._under and S._under.release then
+            pcall(S._under.release, outpostSavedReturnCF or hopSavedReturnCF)
+        end
+        outpostSavedReturnCF = nil
+        hopSavedReturnCF = nil
+        cancelMove()
+        cleanupFly()
+        restoreCollisions()
+        local char = getChar()
+        local hum = getHum(char)
+        if char and hum then
+            hum.WalkSpeed = tonumber(char:GetAttribute("BaseWalkSpeed")) or 16
+            hum.JumpHeight = tonumber(char:GetAttribute("BaseJumpHeight")) or 7.2
+        end
+    end
+
+    local function resumeGuardedFeatures()
+        local snap = guardSavedSnapshot
+        guardSavedSnapshot = nil
+        if not snap then return false end
+        local restored = 0
+        for i, f in ipairs(GUARDED_FEATURES) do
+            if snap[i] then
+                setFeatureState(f, true)
+                restored = restored + 1
+            end
+        end
+        return restored > 0
+    end
+
+    local function getNearestOtherPlayer(maxDist)
+        local hrp = getHRP()
+        if not hrp then return nil, math.huge end
+        local myPos = hrp.Position
+        local bestPlr, bestDist = nil, math.huge
+        for _, plr in ipairs(Players:GetPlayers()) do
+            if plr ~= LocalPlayer and plr.Character then
+                local pos = getModelPosition(plr.Character)
+                if pos then
+                    local d = (pos - myPos).Magnitude
+                    if d <= maxDist and d < bestDist then
+                        bestDist = d
+                        bestPlr = plr
+                    end
+                end
+            end
+        end
+        return bestPlr, bestDist
+    end
+
+    local lastGuardNotifyAt = 0
+    function API.StopAllAutomations(reason)
+        guardSavedSnapshot = nil
+        S.safety.playerGuardPaused = false
+        pauseGuardedFeatures(false)
+        S.world.dealerScanning = false
+        S.haki.autoEmission = false
+        S.faction.autoArrestDownedPirates = false
+        S.faction.autoRepeatable = false
+        if S.library and S.library.Toggles then
+            if S.library.Toggles.FBAutoEmission then
+                pcall(function() S.library.Toggles.FBAutoEmission:SetValue(false) end)
+            end
+            if S.library.Toggles.FBMarineAutoArrest then
+                pcall(function() S.library.Toggles.FBMarineAutoArrest:SetValue(false) end)
+            end
+            if S.library.Toggles.FBMarineAutoRepeatable then
+                pcall(function() S.library.Toggles.FBMarineAutoRepeatable:SetValue(false) end)
+            end
+        end
+        if S.window and S.window.ReportScriptHeartbeat then
+            pcall(function() S.window:ReportScriptHeartbeat(reason or "Stopped") end)
+        end
+        if reason and S.library and (os.clock() - lastGuardNotifyAt >= 2.0) then
+            lastGuardNotifyAt = os.clock()
+            pcall(function() S.library:Notify(reason, 2.5) end)
+        end
+    end
+
+    function API.CheckPlayerGuard()
+        if not S.safety.playerGuard then
+            S.safety.playerNearActive = false
+            S.safety.playerNearName = nil
+            S.safety.playerNearDist = nil
+            if S.safety.playerGuardPaused then
+                S.safety.playerGuardPaused = false
+                resumeGuardedFeatures()
+            end
+            return false, nil, nil
+        end
+        local maxDist = tonumber(S.safety.playerGuardDist) or 300
+        local plr, dist = getNearestOtherPlayer(maxDist)
+        if plr then
+            S.safety.playerNearActive = true
+            S.safety.playerNearName = plr.Name
+            S.safety.playerNearDist = dist
+            if hasAnyGuardedFeature() then
+                local isFirstPause = not S.safety.playerGuardPaused
+                S.safety.playerGuardPaused = true
+                pauseGuardedFeatures(isFirstPause)
+                if isFirstPause and S.library and (os.clock() - lastGuardNotifyAt >= 2.0) then
+                    lastGuardNotifyAt = os.clock()
+                    pcall(function()
+                        S.library:Notify(string.format("Paused: %s (%.0f studs)", plr.Name, dist), 2.5)
+                    end)
+                end
+            end
+            return true, plr.Name, dist
+        end
+        S.safety.playerNearActive = false
+        S.safety.playerNearName = nil
+        S.safety.playerNearDist = nil
+        if S.safety.playerGuardPaused then
+            S.safety.playerGuardPaused = false
+            if resumeGuardedFeatures() and S.library and (os.clock() - lastGuardNotifyAt >= 2.0) then
+                lastGuardNotifyAt = os.clock()
+                pcall(function()
+                    S.library:Notify(string.format("Resumed (clear > %d studs)", maxDist), 2.5)
+                end)
+            end
+        end
+        return false, nil, nil
+    end
+
+    local lastPlayerGuardAt = 0
+    addConn(RunService.Heartbeat:Connect(function()
+        if not S.live or S.unloading or E.FourBluesLoadEpoch ~= loadEpoch then return end
+        local now = os.clock()
+        if now - lastPlayerGuardAt < 0.15 then return end
+        lastPlayerGuardAt = now
+        API.CheckPlayerGuard()
+    end))
+end
+
+-- ============================================================================
+-- DRAWING API ESP (STREAMING-PROOF + NO 31-HIGHLIGHT LIMIT)
+-- ============================================================================
+local hasDrawing = type(Drawing) == "table" or type(Drawing) == "function"
+
+local function clearESP()
+    for key, entry in pairs(S.espDrawings) do
+        for _, obj in pairs(entry) do
+            pcall(function() obj:Remove() end)
+        end
+        S.espDrawings[key] = nil
+    end
+    for key, gui in pairs(S.espFallbackGuis) do
+        pcall(function() gui:Destroy() end)
+        S.espFallbackGuis[key] = nil
+    end
+end
+
+local function getOrCreateDrawEntry(key)
+    local entry = S.espDrawings[key]
+    if entry then return entry end
+
+    local txt = Drawing.new("Text")
+    txt.Size = 14
+    txt.Center = true
+    txt.Outline = true
+    txt.Font = 2
+    txt.Visible = false
+
+    local box = Drawing.new("Square")
+    box.Thickness = 1.5
+    box.Filled = false
+    box.Visible = false
+
+    local line = Drawing.new("Line")
+    line.Thickness = 1.2
+    line.Visible = false
+
+    entry = { text = txt, box = box, line = line }
+    S.espDrawings[key] = entry
+    return entry
+end
+
+local function hideDrawEntry(entry)
+    entry.text.Visible = false
+    entry.box.Visible = false
+    entry.line.Visible = false
+end
+
+addConn(RunService.RenderStepped:Connect(function()
+    if not S.live or S.unloading or E.FourBluesLoadEpoch ~= loadEpoch then return end
+    local anyOn = S.esp.mobs or S.esp.players or S.esp.fruits or S.esp.chests or S.esp.npcs
+    if not anyOn then
+        if next(S.espDrawings) ~= nil or next(S.espFallbackGuis) ~= nil then
+            clearESP()
+        end
+        return
+    end
+    if not hasDrawing then return end
+
+    local cam = Workspace.CurrentCamera
+    if not cam then return end
+    local vp = cam.ViewportSize
+    local myPos = getModelPosition(getChar()) or cam.CFrame.Position
+    local maxD = S.esp.maxDistance or 15000
+
+    local activeKeys = {}
+
+    local function renderTarget(key, pos, labelText, color, showBox)
+        local dist = (pos - myPos).Magnitude
+        if dist > maxD then return end
+        activeKeys[key] = true
+        local entry = getOrCreateDrawEntry(key)
+        local screenPos, onScreen = cam:WorldToViewportPoint(pos + Vector3.new(0, 2.5, 0))
+        if not onScreen or screenPos.Z <= 0 then
+            hideDrawEntry(entry)
+            return
+        end
+
+        entry.text.Position = Vector2.new(screenPos.X, screenPos.Y - 18)
+        entry.text.Text = labelText
+        entry.text.Color = color
+        entry.text.Visible = true
+
+        if showBox and S.esp.boxes then
+            local scale = math.clamp(1200 / math.max(screenPos.Z, 1), 10, 90)
+            local w, h = scale * 0.65, scale
+            entry.box.Size = Vector2.new(w, h)
+            entry.box.Position = Vector2.new(screenPos.X - w * 0.5, screenPos.Y - h * 0.35)
+            entry.box.Color = color
+            entry.box.Visible = true
+        else
+            entry.box.Visible = false
+        end
+
+        if S.esp.tracers then
+            entry.line.From = Vector2.new(vp.X * 0.5, vp.Y)
+            entry.line.To = Vector2.new(screenPos.X, screenPos.Y)
+            entry.line.Color = color
+            entry.line.Visible = true
+        else
+            entry.line.Visible = false
+        end
+    end
+
+    if S.esp.players then
+        local myLv = tonumber(LocalPlayer:GetAttribute("Level")) or 0
+        local activeChams = {}
+        local chamCount = 0
+        for _, plr in ipairs(Players:GetPlayers()) do
+            if plr ~= LocalPlayer and plr.Character then
+                local ch = plr.Character
+                local livePart = ch:FindFirstChild("HumanoidRootPart")
+                    or ch:FindFirstChild("Head")
+                    or ch:FindFirstChild("UpperTorso")
+                    or ch:FindFirstChild("Torso")
+                if livePart and livePart:IsA("BasePart") then
+                    local pos = livePart.Position
+                    local hum = ch:FindFirstChildOfClass("Humanoid")
+                    local hpTxt = hum and string.format("%d/%d", math.floor(hum.Health), math.floor(hum.MaxHealth)) or "?"
+                    local dist = math.floor((pos - myPos).Magnitude)
+                    local lvl = tonumber(plr:GetAttribute("Level") or ch:GetAttribute("Level"))
+                    local isKO = (hum and hum.Health <= 0) or ch:GetAttribute("ServerState") == "Unconscious"
+                    local isStaff = S.safety.alertedStaff[plr.UserId] == true
+                    local isPeer = lvl and myLv > 0 and lvl >= (myLv - 8)
+                    local color = isStaff and Color3.fromRGB(255, 70, 90)
+                        or (isKO and Color3.fromRGB(155, 160, 170)
+                        or (isPeer and Color3.fromRGB(255, 208, 72) or Color3.fromRGB(95, 205, 255)))
+                    local tag = isStaff and "[STAFF] " or (isKO and "[KO] " or "")
+                    local lvTxt = lvl and string.format(" Lv.%d", lvl) or ""
+                    local lbl
+                    if S.esp.advancedPlayers then
+                        local w = math.floor(tonumber(ch:GetAttribute("Will")) or 0)
+                        local wm = math.floor(tonumber(ch:GetAttribute("WillMax")) or 0)
+                        local p = math.floor(tonumber(ch:GetAttribute("Posture")) or 0)
+                        local pm = math.floor(tonumber(ch:GetAttribute("PostureMax")) or 0)
+                        lbl = string.format("%s%s%s [HP %s | W %d/%d | P %d/%d] (%dm)", tag, plr.Name, lvTxt, hpTxt, w, wm, p, pm, dist)
+                    else
+                        lbl = string.format("%s%s%s [%s] (%dm)", tag, plr.Name, lvTxt, hpTxt, dist)
+                    end
+                    renderTarget(plr, pos, lbl, color, true)
+
+                    if S.esp.playerChams and chamCount < 25 then
+                        local cKey = "cham_" .. tostring(plr.UserId)
+                        activeChams[cKey] = true
+                        chamCount = chamCount + 1
+                        local hl = S.espFallbackGuis[cKey]
+                        if not hl or not hl.Parent or hl.Adornee ~= ch then
+                            if hl then pcall(function() hl:Destroy() end) end
+                            local newHl = Instance.new("Highlight")
+                            newHl.Name = "BeverlyPlayerCham"
+                            newHl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+                            newHl.FillTransparency = 0.72
+                            newHl.OutlineTransparency = 0.12
+                            newHl.Adornee = ch
+                            newHl.Parent = ch
+                            S.espFallbackGuis[cKey] = newHl
+                            hl = newHl
+                        end
+                        hl.FillColor = color
+                        hl.OutlineColor = color
+                        hl.Enabled = true
+                    end
+                end
+            end
+        end
+        for k, obj in pairs(S.espFallbackGuis) do
+            if type(k) == "string" and k:sub(1, 5) == "cham_" and not activeChams[k] then
+                pcall(function() obj:Destroy() end)
+                S.espFallbackGuis[k] = nil
+            end
+        end
+    else
+        for k, obj in pairs(S.espFallbackGuis) do
+            if type(k) == "string" and k:sub(1, 5) == "cham_" then
+                pcall(function() obj:Destroy() end)
+                S.espFallbackGuis[k] = nil
+            end
+        end
+    end
+
+    if S.esp.mobs then
+        local ent = Workspace:FindFirstChild("Entities")
+        if ent then
+            for _, m in ipairs(ent:GetChildren()) do
+                if isMobEntity(m) and isEntityAlive(m) then
+                    local pos = getModelPosition(m)
+                    if pos then
+                        local hum = m:FindFirstChildOfClass("Humanoid")
+                        local hpTxt = hum and string.format("%d/%d", math.floor(hum.Health), math.floor(hum.MaxHealth)) or "?"
+                        local lvl = m:GetAttribute("MobLevel")
+                        local isPriv = m:GetAttribute("QuestPrivateOwnerId") == LocalPlayer.UserId
+                        local isBoss = m:GetAttribute("BossFatigueMax") ~= nil
+                        local color = isPriv and Color3.fromRGB(255, 220, 85)
+                            or (isBoss and Color3.fromRGB(255, 130, 50) or Color3.fromRGB(255, 95, 95))
+                        local dist = math.floor((pos - myPos).Magnitude)
+                        local displayName = m:GetAttribute("IngameName") or m:GetAttribute("MobType") or m.Name
+                        local lbl = string.format("%s%s [%s] (%dm)", tostring(displayName), lvl and (" Lv." .. tostring(lvl)) or "", hpTxt, dist)
+                        renderTarget(m, pos, lbl, color, true)
+                    end
+                end
+            end
+        end
+    end
+
+    if S.esp.fruits then
+        local seenFruitESP = {}
+        local wf = Workspace:FindFirstChild("WorldFruits")
+        if wf then
+            for _, f in ipairs(wf:GetChildren()) do
+                local isDF = (S._fruitNotifier and S._fruitNotifier.isDevilFruit) and S._fruitNotifier.isDevilFruit(f:GetAttribute("FruitName") or f.Name, f, "WorldFruit")
+                if isDF then
+                    local pos = getModelPosition(f)
+                    if pos then
+                        seenFruitESP[f] = true
+                        local dist = math.floor((pos - myPos).Magnitude)
+                        local fname = tostring(f:GetAttribute("FruitName") or f.Name)
+                        renderTarget(f, pos, string.format("[DEVIL FRUIT] %s (%dm)", fname, dist), Color3.fromRGB(165, 110, 255), false)
+                    end
+                end
+            end
+        end
+        for key, rec in pairs(S.fruitNotifier.activeFruits) do
+            if type(rec) == "table" and typeof(rec.pos) == "Vector3" and (not rec.inst or not seenFruitESP[rec.inst]) then
+                local dist = math.floor((rec.pos - myPos).Magnitude)
+                local tag = rec.name or "Devil Fruit"
+                local isl = rec.island and (" @ " .. rec.island) or ""
+                renderTarget(rec.inst or key, rec.pos, string.format("[DEVIL FRUIT] %s%s (%dm)", tag, isl, dist), Color3.fromRGB(185, 120, 255), false)
+            end
+        end
+    end
+
+    if S.esp.chests then
+        for _, c in ipairs(getManagedChests()) do
+            local pos = getModelPosition(c)
+            if pos then
+                local dist = math.floor((pos - myPos).Magnitude)
+                local rarity = tostring(c:GetAttribute("ChestRarity") or "Common")
+                local col = CHEST_RARITY_COLORS[rarity] or Color3.fromRGB(255, 200, 65)
+                local itemTag = ""
+                if S.esp.chestItems then
+                    local names = {}
+                    for _, it in ipairs(getChestLootItems(c)) do
+                        local rn = it:GetAttribute("RewardName") or it:GetAttribute("DisplayName") or it.Name
+                        table.insert(names, tostring(rn))
+                        if #names >= 2 then break end
+                    end
+                    if #names > 0 then
+                        itemTag = " [" .. table.concat(names, ", ") .. "]"
+                    end
+                end
+                renderTarget(c, pos, string.format("[%s]%s (%dm)", rarity, itemTag, dist), col, false)
+            end
+        end
+    end
+
+    if S.esp.npcs then
+        local regions = Workspace:FindFirstChild("Map") and Workspace.Map:FindFirstChild("Regions")
+        if regions then
+            for _, r in ipairs(regions:GetChildren()) do
+                local pp = r:FindFirstChild("ProximityPrompts")
+                local qn = pp and pp:FindFirstChild("QuestNPCs")
+                if qn then
+                    for _, npc in ipairs(qn:GetChildren()) do
+                        local pos = getModelPosition(npc)
+                        if pos and (pos - myPos).Magnitude <= 1200 then
+                            local dist = math.floor((pos - myPos).Magnitude)
+                            renderTarget(npc, pos, string.format("[NPC] %s (%dm)", npc.Name, dist), Color3.fromRGB(185, 175, 255), false)
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    for key, entry in pairs(S.espDrawings) do
+        if not activeKeys[key] then
+            for _, obj in pairs(entry) do
+                pcall(function() obj:Remove() end)
+            end
+            S.espDrawings[key] = nil
+        end
+    end
+end))
+
+-- ============================================================================
+-- AUTO FISHING ENGINE (AUTO EQUIP, AUTO BAIT/BUY, INSTANT HOOK, PERFECT CATCH)
+-- ============================================================================
+local FISH_TIER_NAMES = { "Common", "Rare", "Epic", "Legendary", "Mythic" }
+local FISH_TIER_MAP = {
+    ["All (Common+)"] = 1,
+    ["Rare+"] = 2,
+    ["Epic+"] = 3,
+    ["Legendary+"] = 4,
+    ["Mythic Only"] = 5,
+}
+local FISH_ROD_PRIORITY = {
+    "Iron-Banded Fishing Rod",
+    "Bamboo Fishing Rod",
+    "Wooden Fishing Rod",
+}
+local FISH_BAIT_ORDER = {
+    "Worm Bait",
+    "Minnow Lure",
+    "Bloodworms",
+    "Shrimp Bits",
+    "Cut Squid",
+}
+local GOA_FISHERMAN_POS = Vector3.new(-1170.5, 19.3, -1600.4)
+local FISHERMAN_SPOTS = {
+    Vector3.new(-1170.5, 19.3, -1600.4), -- Goa Kingdom
+    Vector3.new(-5505.0, 12.5, -5805.0), -- Arlong Park
+    Vector3.new(5548.0, 16.0, 1250.0),   -- Loguetown
+    Vector3.new(-4697.8, 15.2, 6296.5),  -- Alabasta
+}
+
+local function resolveNearestFishermanPos()
+    local hrp = getHRP()
+    local myPos = hrp and hrp.Position or GOA_FISHERMAN_POS
+    local bestPos, bestDist = GOA_FISHERMAN_POS, math.huge
+    local regions = Workspace:FindFirstChild("Map") and Workspace.Map:FindFirstChild("Regions")
+    if regions then
+        for _, r in ipairs(regions:GetChildren()) do
+            local pp = r:FindFirstChild("ProximityPrompts")
+            local st = pp and pp:FindFirstChild("Stores")
+            local fm = st and st:FindFirstChild("Fisherman")
+            local pos = fm and getModelPosition(fm)
+            if pos then
+                local d = (pos - myPos).Magnitude
+                if d < bestDist then
+                    bestDist = d
+                    bestPos = pos
+                end
+            end
+        end
+    end
+    for _, pos in ipairs(FISHERMAN_SPOTS) do
+        local d = (pos - myPos).Magnitude
+        if d < bestDist then
+            bestDist = d
+            bestPos = pos
+        end
+    end
+    return bestPos
+end
+
+local fishReelingActive = false
+local fishReelStartedAt = 0
+local fishLastReelToken = nil
+local fishLastBiteHookAt = 0
+local fishCastSentAt = 0
+local fishLastBaitSynced = nil
+local fishLastBaitBuyAt = 0
+
+local function getFishingModule()
+    local pg = LocalPlayer:FindFirstChild("PlayerGui")
+    local mg = pg and pg:FindFirstChild("MainGui")
+    local fm = mg and mg:FindFirstChild("Fishing")
+    if fm and fm:IsA("ModuleScript") then
+        local ok, res = pcall(require, fm)
+        if ok and type(res) == "table" then return res end
+    end
+    return nil
+end
+
+local function getFishingReachModule()
+    local mods = ReplicatedStorage:FindFirstChild("Modules")
+    local sh = mods and mods:FindFirstChild("Shared")
+    local fr = sh and sh:FindFirstChild("FishingReach")
+    if fr and fr:IsA("ModuleScript") then
+        local ok, res = pcall(require, fr)
+        if ok and type(res) == "table" then return res end
+    end
+    return nil
+end
+
+local function findOwnedFishingRod()
+    local inv = ClientData and ClientData.Inventory
+    if not inv or type(inv.Items) ~= "table" then return nil, nil end
+    local onToolbar = {}
+    if type(inv.Toolbar) == "table" then
+        for _, id in pairs(inv.Toolbar) do
+            if type(id) == "string" then onToolbar[id] = true end
+        end
+    end
+    for _, wantName in ipairs(FISH_ROD_PRIORITY) do
+        for id, item in pairs(inv.Items) do
+            if type(item) == "table" and item.Name == wantName and onToolbar[id] then
+                return id, wantName
+            end
+        end
+    end
+    for _, wantName in ipairs(FISH_ROD_PRIORITY) do
+        for id, item in pairs(inv.Items) do
+            if type(item) == "table" and item.Name == wantName then
+                return id, wantName
+            end
+        end
+    end
+    for id, item in pairs(inv.Items) do
+        if type(item) == "table" and type(item.Name) == "string" and item.Name:sub(-11) == "Fishing Rod" then
+            return id, item.Name
+        end
+    end
+    return nil, nil
+end
+
+local function isFishingRodEquipped(char)
+    if not char then return false end
+    local eq = char:GetAttribute("Equipped")
+    if type(eq) ~= "string" then return false end
+    if eq:sub(-11) == "Fishing Rod" then return true end
+    local inv = ClientData and ClientData.Inventory
+    local item = inv and inv.Items and inv.Items[eq]
+    return type(item) == "table" and type(item.Name) == "string" and item.Name:sub(-11) == "Fishing Rod"
+end
+
+local function equipFishingRod(char)
+    if isFishingRodEquipped(char) then return true end
+    local rodId, rodName = findOwnedFishingRod()
+    if not rodId then return false, "No Fishing Rod" end
+    fireCharRemote("Toolbar", "Equip", rodId, false, nil, false, false)
+    local deadline = os.clock() + 0.65
+    while os.clock() < deadline do
+        if isFishingRodEquipped(char) then
+            local fm = getFishingModule()
+            if fm and type(fm.Open) == "function" and type(fm.IsOpen) == "function" and not fm.IsOpen() then
+                pcall(fm.Open)
+            end
+            return true, rodName
+        end
+        task.wait(0.05)
+    end
+    return isFishingRodEquipped(char), rodName
+end
+
+local function collectInventoryBait(preferredType)
+    local inv = ClientData and ClientData.Inventory
+    if not inv or type(inv.Items) ~= "table" then return nil, 0, nil end
+    local groups = {}
+    for uuid, item in pairs(inv.Items) do
+        if type(item) == "table" and item.Name == "Fish Bait" and type(item.MetaData) == "table" then
+            local bt = item.MetaData.BaitType
+            if type(bt) == "string" and bt ~= "" then
+                if not groups[bt] then
+                    groups[bt] = { UUID = {}, Item = item }
+                end
+                table.insert(groups[bt].UUID, uuid)
+            end
+        end
+    end
+    if preferredType and preferredType ~= "" and preferredType ~= "Any (Auto)" then
+        local g = groups[preferredType]
+        if g and #g.UUID > 0 then
+            return g, #g.UUID, preferredType
+        end
+    end
+    for _, bt in ipairs(FISH_BAIT_ORDER) do
+        local g = groups[bt]
+        if g and #g.UUID > 0 then
+            return g, #g.UUID, bt
+        end
+    end
+    for bt, g in pairs(groups) do
+        if #g.UUID > 0 then
+            return g, #g.UUID, bt
+        end
+    end
+    return nil, 0, nil
+end
+
+local function buyFishingBaitBatch(preferredBait, batchCount)
+    local sr = Remotes:FindFirstChild("StoreRequest")
+    if not sr or not sr:IsA("RemoteFunction") then return 0, "NoStore" end
+    batchCount = math.clamp(math.floor(tonumber(batchCount) or 10), 1, 20)
+
+    local candidates = {}
+    if preferredBait and preferredBait ~= "" and preferredBait ~= "Any (Auto)" then
+        table.insert(candidates, preferredBait)
+    else
+        for _, bt in ipairs(FISH_BAIT_ORDER) do
+            table.insert(candidates, bt)
+        end
+    end
+
+    local bought = 0
+    local lastReason = "NoneRemaining"
+    local hrp = getHRP()
+    local savedCF = hrp and hrp.CFrame or nil
+    local movedForStore = false
+
+    local function invokeBuy(name)
+        local ok, res, extra = pcall(function()
+            return sr:InvokeServer("Fisherman", name)
+        end)
+        if not ok then return "Error", tostring(res) end
+        return tostring(res), extra
+    end
+
+    local function moveToFishermanCounter()
+        if movedForStore then return end
+        movedForStore = true
+        local fPos = resolveNearestFishermanPos()
+        moveToCFrame(CFrame.new(fPos + Vector3.new(0, 1.5, 3)), true)
+        task.wait(0.3)
+    end
+
+    for _, baitName in ipairs(candidates) do
+        if bought >= batchCount or not S.live or S.unloading or not S.fish.enabled then break end
+        while bought < batchCount and S.live and not S.unloading and S.fish.enabled do
+            local res = invokeBuy(baitName)
+            if res == "TooFar" then
+                moveToFishermanCounter()
+                res = invokeBuy(baitName)
+            end
+            if res == "Success" then
+                bought = bought + 1
+                lastReason = "Success"
+                task.wait(0.1)
+            elseif res == "NoneRemaining" then
+                lastReason = "NoneRemaining"
+                break -- try next bait type in stock
+            else
+                lastReason = res
+                break
+            end
+        end
+    end
+
+    if movedForStore and savedCF and getHRP() then
+        task.wait(0.15)
+        moveToCFrame(savedCF, true)
+        task.wait(0.25)
+    end
+    return bought, lastReason
+end
+
+local function syncFishingBait(forceSync)
+    local fe = Remotes:FindFirstChild("FishingEvent")
+    if not fe or not fe:IsA("RemoteEvent") then return false, 0, nil end
+    local payload, count, bt = collectInventoryBait(S.fish.baitType)
+    if not payload and S.fish.autoBuyBait and (os.clock() - fishLastBaitBuyAt >= 3.0) then
+        fishLastBaitBuyAt = os.clock()
+        S.fish.status = "Buying bait..."
+        local bought, reason = buyFishingBaitBatch(S.fish.baitType, S.fish.buyBatch)
+        if bought > 0 then
+            task.wait(0.35)
+            payload, count, bt = collectInventoryBait(S.fish.baitType)
+            forceSync = true
+            local fm = getFishingModule()
+            if fm and type(fm.Close) == "function" and type(fm.Open) == "function" then
+                pcall(fm.Close)
+                task.wait(0.05)
+                pcall(fm.Open)
+            end
+        elseif reason == "NoneRemaining" then
+            local sd = ReplicatedStorage:FindFirstChild("ShopData")
+            local fmData = sd and sd:FindFirstChild("Fisherman")
+            local rotAt = fmData and tonumber(fmData:GetAttribute("RotatesAt"))
+            if rotAt then
+                local rem = math.max(1, math.ceil(rotAt - Workspace:GetServerTimeNow()))
+                S.fish.status = string.format("Shop restock in %ds...", rem)
+            else
+                S.fish.status = "Bait sold out (waiting restock)"
+            end
+        end
+    end
+    if not payload then return false, 0, nil end
+
+    local sig = tostring(bt) .. ":" .. tostring(payload.UUID[1]) .. ":" .. tostring(count)
+    if forceSync or fishLastBaitSynced ~= sig then
+        fishLastBaitSynced = sig
+        pcall(function() fe:FireServer("Bait", payload) end)
+    end
+    return true, count, bt
+end
+
+local function ensureFacingWater(char)
+    local fr = getFishingReachModule()
+    if not fr or type(fr.ResolveCastTarget) ~= "function" then return true end
+    local ok, target = pcall(fr.ResolveCastTarget, char)
+    if ok and target ~= nil then return true end
+    if not S.fish.autoFaceWater then return false end
+
+    local hrp = getHRP(char)
+    if not hrp then return false end
+    local basePos = hrp.Position
+    for step = 1, 8 do
+        local yaw = math.rad(step * 45)
+        hrp.CFrame = CFrame.new(basePos) * CFrame.Angles(0, yaw, 0)
+        local okT, tgt = pcall(fr.ResolveCastTarget, char)
+        if okT and tgt ~= nil then
+            return true
+        end
+    end
+    return false
+end
+
+local function fireFishingRodClick()
+    fireCharRemote("Toolbar", "Attack", true, false, false)
+    task.wait(0.06)
+    fireCharRemote("Toolbar", "M1", false)
+end
+
+-- Event-driven reel solver (handles FishingEvent.OnClientEvent directly)
+S._fishState = {
+    tierMinDelay = { [1] = 3.25, [2] = 4.25, [3] = 4.25, [4] = 4.25, [5] = 4.85 },
+    stuckReelSince = nil,
+    lastToken = nil,
+    lastTier = 1,
+}
+
+local fishingRemote = Remotes:FindFirstChild("FishingEvent")
+if fishingRemote and fishingRemote:IsA("RemoteEvent") then
+    addConn(fishingRemote.OnClientEvent:Connect(function(active, _rodModel, meta, token)
+        if not S.live or S.unloading then return end
+        if active == true and token ~= nil then
+            S._fishState.lastToken = token
+            S._fishState.lastTier = math.clamp(math.floor(tonumber(type(meta) == "table" and meta.Tier) or 1), 1, 5)
+        elseif active == false then
+            fishReelingActive = false
+            S._fishState.stuckReelSince = nil
+            return
+        end
+        if not S.fish.enabled then return end
+        if active ~= true or token == nil then return end
+        if token == fishLastReelToken then return end
+        fishLastReelToken = token
+        fishReelingActive = true
+        fishReelStartedAt = os.clock()
+        S._fishState.stuckReelSince = nil
+
+        local tier = S._fishState.lastTier
+        local tierName = FISH_TIER_NAMES[tier] or ("Tier " .. tostring(tier))
+        S.fish.lastTier = tierName
+
+        -- Close the local minigame loop on the next frame so it cannot race and fire an Escape packet at 3.0s
+        task.defer(function()
+            local fm = getFishingModule()
+            if fm and type(fm.Update) == "function" then
+                pcall(fm.Update, false)
+            end
+        end)
+
+        task.spawn(function()
+            local minTier = tonumber(S.fish.minTier) or 1
+            if tier < minTier then
+                S.fish.status = "Skipping " .. tierName
+                task.wait(0.25)
+                if S.live and not S.unloading and S.fish.enabled then
+                    pcall(function() fishingRemote:FireServer(false, 0, token) end)
+                    S.fish.skipped = S.fish.skipped + 1
+                end
+                task.wait(0.35)
+                fishReelingActive = false
+                return
+            end
+
+            -- Per-tier minimum reel duration aligned with MainGui.Fishing Gain rates (T1=0.2, T2-4=1/6, T5=1/6.5)
+            local tierMin = S._fishState.tierMinDelay[tier] or 4.25
+            local waitSec = math.max(tierMin, tonumber(S.fish.catchDelay) or 3.15)
+            S.fish.status = string.format("Reeling %s (%.1fs)...", tierName, waitSec)
+            local deadline = os.clock() + waitSec
+            while os.clock() < deadline do
+                if not S.live or S.unloading or not S.fish.enabled then
+                    fishReelingActive = false
+                    return
+                end
+                local c = getChar()
+                if not c or c:GetAttribute("FishingReeling") ~= true then
+                    fishReelingActive = false
+                    return
+                end
+                task.wait(0.05)
+            end
+
+            -- Closed-loop catch submit with automatic retry if server rejects early timing / lag
+            local quality = S.fish.perfectCatch and 1 or (0.88 + math.random() * 0.11)
+            local caughtConfirmed = false
+            for attempt = 1, 5 do
+                if not S.live or S.unloading or not S.fish.enabled then
+                    fishReelingActive = false
+                    return
+                end
+                local c = getChar()
+                if not c or c:GetAttribute("FishingReeling") ~= true then
+                    caughtConfirmed = true
+                    break
+                end
+                if attempt > 1 then
+                    S.fish.status = string.format("Reeling %s (retry %d/5)...", tierName, attempt)
+                end
+                pcall(function()
+                    fishingRemote:FireServer(true, quality, token)
+                end)
+                local tAck = os.clock()
+                while os.clock() - tAck < 1.15 do
+                    if not S.live or S.unloading or not S.fish.enabled then
+                        fishReelingActive = false
+                        return
+                    end
+                    local cc = getChar()
+                    if not cc or cc:GetAttribute("FishingReeling") ~= true then
+                        caughtConfirmed = true
+                        break
+                    end
+                    task.wait(0.08)
+                end
+                if caughtConfirmed then break end
+            end
+
+            if caughtConfirmed then
+                S.fish.caught = S.fish.caught + 1
+                S.fish.status = string.format("Caught %s (#%d)", tierName, S.fish.caught)
+                task.wait(0.35)
+            else
+                -- Server rejected/expired token -> cleanly cancel & unstick reel
+                S.fish.status = "Reel timeout — resetting..."
+                pcall(function() fishingRemote:FireServer(false, 0, token) end)
+                local fm = getFishingModule()
+                if fm and type(fm.Update) == "function" then pcall(fm.Update, false) end
+                task.wait(0.45)
+            end
+            fishReelingActive = false
+        end)
+    end))
+end
+
+-- Instant Bite attribute watcher for zero missed bites
+local function attachAutoFishBiteWatcher(char)
+    if not char then return end
+    addConn(char:GetAttributeChangedSignal("FishingBite"):Connect(function()
+        if not S.live or S.unloading or not S.fish.enabled then return end
+        if char:GetAttribute("FishingBite") == true and not char:GetAttribute("FishingReeling") then
+            local now = os.clock()
+            if now - fishLastBiteHookAt < 0.35 then return end
+            fishLastBiteHookAt = now
+            S.fish.status = "Bite! Hooking..."
+            task.spawn(function()
+                task.wait(0.1)
+                if S.live and not S.unloading and S.fish.enabled and char:GetAttribute("FishingBite") == true then
+                    fireFishingRodClick()
+                end
+            end)
+        end
+    end))
+end
+if LocalPlayer.Character then attachAutoFishBiteWatcher(LocalPlayer.Character) end
+addConn(LocalPlayer.CharacterAdded:Connect(attachAutoFishBiteWatcher))
+
+spawnLoop("AutoFish", function()
+    if not S.fish.enabled then
+        if S.fish.status ~= "Idle" then
+            S.fish.status = "Idle"
+        end
+        fishReelingActive = false
+        S._fishState.stuckReelSince = nil
+        task.wait(0.3)
+        return
+    end
+
+    local char = getChar()
+    local hrp = getHRP(char)
+    local hum = getHum(char)
+    if not char or not hrp or not hum or hum.Health <= 0 then
+        S.fish.status = "Waiting character..."
+        task.wait(0.6)
+        return
+    end
+
+    -- Safety watchdog if active reel solver stalls > 15s
+    if fishReelingActive and (os.clock() - fishReelStartedAt > 15) then
+        fishReelingActive = false
+        local tok = S._fishState.lastToken or fishLastReelToken
+        if fishingRemote and tok ~= nil then
+            pcall(function() fishingRemote:FireServer(false, 0, tok) end)
+        end
+        local fm = getFishingModule()
+        if fm and type(fm.Update) == "function" then pcall(fm.Update, false) end
+    end
+
+    -- 1. Ensure Fishing Rod is equipped
+    if S.fish.autoEquipRod and not isFishingRodEquipped(char) then
+        S.fish.status = "Equipping rod..."
+        local okRod, rodMsg = equipFishingRod(char)
+        if not okRod then
+            S.fish.status = rodMsg or "Equip Fishing Rod!"
+            task.wait(1.5)
+            return
+        end
+        fishLastBaitSynced = nil
+        task.wait(0.25)
+    end
+
+    -- 2. Handle active fishing states (with automatic stuck-reel recovery!)
+    if fishReelingActive then
+        S._fishState.stuckReelSince = nil
+        task.wait(0.15)
+        return
+    end
+
+    if char:GetAttribute("FishingReeling") == true then
+        local now = os.clock()
+        if not S._fishState.stuckReelSince then
+            S._fishState.stuckReelSince = now
+            -- If we already captured a token (e.g. AutoFish toggled on mid-reel), finish it after safe delay
+            local tok = S._fishState.lastToken or fishLastReelToken
+            if fishingRemote and tok ~= nil then
+                S.fish.status = "Finishing active reel..."
+                local quality = S.fish.perfectCatch and 1 or 0.92
+                pcall(function() fishingRemote:FireServer(true, quality, tok) end)
+                task.wait(0.8)
+                if char.Parent and char:GetAttribute("FishingReeling") ~= true then
+                    S._fishState.stuckReelSince = nil
+                    return
+                end
+            end
+        end
+
+        local stuckFor = now - (S._fishState.stuckReelSince or now)
+        if stuckFor >= 4.0 then
+            S.fish.status = "Recovering stuck reel..."
+            local tok = S._fishState.lastToken or fishLastReelToken
+            if fishingRemote and tok ~= nil then
+                local quality = S.fish.perfectCatch and 1 or 0.92
+                pcall(function() fishingRemote:FireServer(true, quality, tok) end)
+                task.wait(0.5)
+                if char.Parent and char:GetAttribute("FishingReeling") == true then
+                    pcall(function() fishingRemote:FireServer(false, 0, tok) end)
+                end
+            end
+            local fm = getFishingModule()
+            if fm and type(fm.Update) == "function" then pcall(fm.Update, false) end
+            -- Last resort if server still holds FishingReeling (e.g. reloaded mid-reel with lost token): unequip rod to reset server state
+            if char.Parent and char:GetAttribute("FishingReeling") == true and stuckFor >= 7.0 then
+                pcall(function() fireCharRemote("Toolbar", "Unequip") end)
+                task.wait(0.35)
+                pcall(fireFishingRodClick)
+                S._fishState.stuckReelSince = now - 2.0
+            end
+            task.wait(0.6)
+            return
+        end
+
+        S.fish.status = string.format("Waiting reel clear (%.0fs)...", stuckFor)
+        task.wait(0.25)
+        return
+    else
+        S._fishState.stuckReelSince = nil
+    end
+
+    if char:GetAttribute("FishingBite") == true then
+        if os.clock() - fishLastBiteHookAt >= 0.4 then
+            fishLastBiteHookAt = os.clock()
+            S.fish.status = "Bite! Hooking..."
+            fireFishingRodClick()
+        end
+        task.wait(0.2)
+        return
+    end
+
+    if char:GetAttribute("Fishing") == true then
+        local inWater = char:GetAttribute("FishingBobInWater") == true
+        S.fish.status = inWater and "Waiting for bite..." or "Casting line..."
+        -- Recover if cast failed to land in water after 6 seconds
+        if not inWater and fishCastSentAt > 0 and (os.clock() - fishCastSentAt > 6.5) then
+            fishCastSentAt = os.clock()
+            fireFishingRodClick()
+            task.wait(0.6)
+        else
+            task.wait(0.15)
+        end
+        return
+    end
+
+    -- 3. Idle -> Verify bait (auto-buy if enabled), verify water facing, then cast
+    local hasBait, baitCount, baitName = syncFishingBait(false)
+    if not hasBait then
+        if not S.fish.status:find("restock") and not S.fish.status:find("sold out") then
+            S.fish.status = "Out of bait!"
+        end
+        task.wait(2.0)
+        return
+    end
+
+    if not ensureFacingWater(char) then
+        S.fish.status = "No water nearby (go to dock)"
+        task.wait(1.5)
+        return
+    end
+
+    S.fish.status = string.format("Casting (%s x%d)...", tostring(baitName or "Bait"), tonumber(baitCount) or 0)
+    fishCastSentAt = os.clock()
+    fireFishingRodClick()
+    task.wait(0.9)
+end)
+
+S._fish = {
+    cancel = function()
+        fishReelingActive = false
+        local tok = fishLastReelToken
+        fishLastReelToken = nil
+        local char = getChar()
+        if char and char:GetAttribute("FishingReeling") == true and fishingRemote and tok ~= nil then
+            pcall(function() fishingRemote:FireServer(false, 0, tok) end)
+        elseif char and char:GetAttribute("Fishing") == true then
+            pcall(fireFishingRodClick)
+        end
+        local fm = getFishingModule()
+        if fm and type(fm.Update) == "function" then
+            pcall(fm.Update, false)
+        end
+    end,
+}
+
+-- ============================================================================
+-- AUTO OBSERVATION HAKI (REACT ORB MINIGAME + OBSERVATION TRIAL SPOT DODGE)
+-- ============================================================================
+local obsOrbLastDist = setmetatable({}, { __mode = "k" })
+local obsOrbLastTime = setmetatable({}, { __mode = "k" })
+local obsOrbHandled = setmetatable({}, { __mode = "k" })
+local obsLastTrialDodgeAt = 0
+
+local function getOneWayPingSec()
+    local ok, ms = pcall(function()
+        local statsSvc = game:GetService("Stats")
+        local item = statsSvc and statsSvc.Network and statsSvc.Network.ServerStatsItem and statsSvc.Network.ServerStatsItem["Data Ping"]
+        return item and tonumber(item:GetValue()) or 0
+    end)
+    if ok and type(ms) == "number" and ms > 0 then
+        return math.clamp((ms / 1000) * 0.5, 0, 0.25)
+    end
+    return 0.04
+end
+
+local function isBlueEvadeOrb(part)
+    if not part or not part:IsA("BasePart") then return true end
+    local c = part.Color
+    -- Blue orb = RGB(78, 97, 207) [Evadeable -> SpotDodge G]
+    -- Gold orb = RGB(199, 169, 105) [Parryable -> Block F]
+    return c.B >= c.R
+end
+
+local BladeStopMod
+pcall(function()
+    BladeStopMod = require(ReplicatedStorage:WaitForChild("Modules"):WaitForChild("Client"):WaitForChild("BladeStop"))
+end)
+
+local StyleLessonStopsMod
+pcall(function()
+    StyleLessonStopsMod = require(ReplicatedStorage:WaitForChild("Modules"):WaitForChild("Client"):WaitForChild("StyleLessonStops"))
+end)
+
+local VirtualInputManager
+pcall(function()
+    VirtualInputManager = game:GetService("VirtualInputManager")
+end)
+
+local HttpService = game:GetService("HttpService")
+local obsLastStopKey = nil
+local obsLastStopAnsweredAt = 0
+
+local function fireObsEvade(char)
+    fireCharRemote("Dodge", "S")
+    S.haki.obsDodged = S.haki.obsDodged + 1
+    -- If Dodge("S") didn't enter Dodging (e.g. Spot Dodge not yet unlocked or on cooldown), instant Dash(false) fallback
+    task.delay(0.04, function()
+        if not S.live or S.unloading then return end
+        local c = char or getChar()
+        if c and c:GetAttribute("ServerState") ~= "Dodging" then
+            fireCharRemote("Dash", false)
+        end
+    end)
+end
+
+local function triggerActionKeyAndRemote(actionName)
+    if actionName == "Block" then
+        fireCharRemote("Block", true)
+        S.haki.obsParried = S.haki.obsParried + 1
+        task.delay(0.16, function()
+            if S.live and not S.unloading then fireCharRemote("Block", false) end
+        end)
+    elseif actionName == "Emission" then
+        fireCharRemote("Emission")
+        S.haki.obsDodged = S.haki.obsDodged + 1
+    else
+        fireObsEvade(getChar())
+    end
+end
+
+-- Auto-answer InitiationEvent ReactNow prompts (TutorialReactInput)
+local initiationRemote = Remotes:FindFirstChild("InitiationEvent")
+if initiationRemote and initiationRemote:IsA("RemoteEvent") then
+    addConn(initiationRemote.OnClientEvent:Connect(function(evName, _promptText, _dur, actionName, token, isPassive)
+        if not S.live or S.unloading or not S.haki.autoObsTrial then return end
+        if evName ~= "ReactNow" then return end
+        if isPassive or type(actionName) ~= "string" or actionName == "" or type(token) ~= "string" or token == "" then return end
+        task.delay(0.1, function()
+            if not S.live or S.unloading or not S.haki.autoObsTrial then return end
+            pcall(function()
+                initiationRemote:FireServer("TutorialReactInput", actionName, token)
+            end)
+            if BladeStopMod and type(BladeStopMod.Answer) == "function" then
+                pcall(BladeStopMod.Answer)
+            end
+            triggerActionKeyAndRemote(actionName)
+        end)
+    end))
+end
+
+addConn(RunService.Heartbeat:Connect(function()
+    if not S.live or S.unloading or not S.haki.autoObsTrial then return end
+    local char = getChar()
+    local hrp = getHRP(char)
+    if not hrp then return end
+
+    local now = os.clock()
+
+    -- 0. StyleLesson guided time-stop (unfreeze BladeStop cleanly WITHOUT wasting Dodge/Dash cooldown while orb is still far away!)
+    local stopActive = false
+    if StyleLessonStopsMod and type(StyleLessonStopsMod.Active) == "function" then
+        local okA, resA = pcall(StyleLessonStopsMod.Active)
+        if okA and resA then stopActive = true end
+    end
+    if not stopActive and BladeStopMod and type(BladeStopMod.Active) == "function" then
+        local okB, resB = pcall(BladeStopMod.Active)
+        if okB and resB then stopActive = true end
+    end
+
+    if stopActive and (now - obsLastStopAnsweredAt >= 0.8) then
+        obsLastStopAnsweredAt = now
+        local guideIdx = 1
+        local rawSL = LocalPlayer:GetAttribute("StyleLesson")
+        if type(rawSL) == "string" and rawSL ~= "" then
+            local okJ, dec = pcall(HttpService.JSONDecode, HttpService, rawSL)
+            if okJ and type(dec) == "table" and type(dec.Guide) == "table" and tonumber(dec.Guide.Index) then
+                guideIdx = tonumber(dec.Guide.Index)
+            end
+        end
+        local slRem = Remotes:FindFirstChild("StyleLessonEvent")
+        if slRem and slRem:IsA("RemoteEvent") then
+            pcall(function() slRem:FireServer("Answer", guideIdx) end)
+        end
+        if BladeStopMod then
+            if type(BladeStopMod.Answer) == "function" then pcall(BladeStopMod.Answer) end
+            if type(BladeStopMod.End) == "function" then pcall(BladeStopMod.End) end
+        end
+    end
+
+    local myPos = hrp.Position
+
+    -- 1. Live ReactProjectile orb minigame (Blue = Evade/SpotDodge G, Gold = Parry F)
+    local pv = Workspace:FindFirstChild("PROJECTILE_VISUALS")
+    if pv then
+        local leadSec = ((tonumber(S.haki.obsLeadMs) or 130) / 1000) + getOneWayPingSec()
+        for _, folder in ipairs(pv:GetChildren()) do
+            if not obsOrbHandled[folder] and folder.Name:find("ReactProjectile", 1, true) then
+                local part = folder:IsA("BasePart") and folder or folder:FindFirstChild("React Projectile") or folder:FindFirstChildWhichIsA("BasePart", true)
+                if part and part:IsA("BasePart") then
+                    local dist = (part.Position - myPos).Magnitude
+                    if dist <= 32 then
+                        local prevDist = obsOrbLastDist[folder]
+                        local prevT = obsOrbLastTime[folder]
+                        obsOrbLastDist[folder] = dist
+                        obsOrbLastTime[folder] = now
+
+                        local closingSpeed = 15
+                        if prevDist and prevT and (now - prevT) > 0.001 then
+                            closingSpeed = (prevDist - dist) / (now - prevT)
+                        end
+
+                        -- Verified sweet spot: orb moves 15 studs/s, Dodging window ~0.31s, client visual lags ~1 RTT (~1 stud) -> fire at ~4.0 studs
+                        if closingSpeed > 2.5 or dist <= 4.1 then
+                            local effSpeed = math.clamp(closingSpeed, 12, 45)
+                            local hitRadius = 1.6
+                            local tti = math.max(0, (dist - hitRadius) / effSpeed)
+                            if tti <= leadSec or dist <= 4.1 then
+                                obsOrbHandled[folder] = true
+                                if isBlueEvadeOrb(part) then
+                                    fireObsEvade(char)
+                                else
+                                    fireCharRemote("Block", true)
+                                    S.haki.obsParried = S.haki.obsParried + 1
+                                    task.delay(0.16, function()
+                                        if S.live and not S.unloading then
+                                            fireCharRemote("Block", false)
+                                        end
+                                    end)
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    -- 2. Observation Awakening / Advancement Trial Spot Dodge (Mob telegraphs + PvP/Mob melee swings)
+    local obsTrialLive = LocalPlayer:GetAttribute("HakiObservationTrialActive") == true
+    if not obsTrialLive and S._hakiHud and S._hakiHud.getSnapshot then
+        local sp = S._hakiHud.getSnapshot()
+        if type(sp) == "table" and type(sp.ActiveTrial) == "table" and sp.ActiveTrial.HakiType == "Observation" then
+            obsTrialLive = true
+        end
+    end
+    if obsTrialLive and (now - obsLastTrialDodgeAt >= 0.5) then
+        local srvNow = Workspace:GetServerTimeNow()
+        local dodgedThisTick = false
+
+        -- 2a. Mob explicit telegraph flash (highest accuracy)
+        for _, part in ipairs(CollectionService:GetTagged("Mob")) do
+            if part:IsA("BasePart") and (part.Position - myPos).Magnitude <= 30 then
+                local mob = part.Parent
+                local flashAt = mob and mob:GetAttribute("TelegraphFlashAt")
+                local activeUntil = mob and mob:GetAttribute("TelegraphActiveUntil")
+                if type(flashAt) == "number" and type(activeUntil) == "number" then
+                    if srvNow >= (flashAt - 0.08) and srvNow < activeUntil then
+                        obsLastTrialDodgeAt = now
+                        fireCharRemote("Dodge", "S")
+                        S.haki.obsDodged = S.haki.obsDodged + 1
+                        dodgedThisTick = true
+                        break
+                    end
+                end
+            end
+        end
+
+        -- 2b. Melee swing timing (Players + Mobs without TelegraphFlashAt)
+        if not dodgedThisTick then
+            S.haki._obsSwings = S.haki._obsSwings or setmetatable({}, { __mode = "k" })
+            local swings = S.haki._obsSwings
+            local pingSec = getOneWayPingSec()
+
+            local function checkAttacker(model, maxDist)
+                if not model or model == char then return false end
+                local aHrp = model:FindFirstChild("HumanoidRootPart")
+                if not aHrp or not aHrp:IsA("BasePart") then return false end
+                local toMe = myPos - aHrp.Position
+                local dist = toMe.Magnitude
+                if dist > maxDist then
+                    swings[model] = nil
+                    return false
+                end
+                local st = model:GetAttribute("ServerState")
+                if st ~= "Attacking" and st ~= "CriticalAttacking" and st ~= "Skill" then
+                    swings[model] = nil
+                    return false
+                end
+                -- Must be close or facing us
+                if dist > 9 and toMe.Magnitude > 0.1 then
+                    local dot = aHrp.CFrame.LookVector:Dot(toMe.Unit)
+                    if dot < 0.2 then return false end
+                end
+                local rec = swings[model]
+                if not rec or rec.st ~= st then
+                    rec = { st = st, startedAt = now, fired = false }
+                    swings[model] = rec
+                end
+                if rec.fired then return false end
+                local windup = (st == "Attacking") and 0.12 or 0.24
+                local targetDelay = math.max(0.03, windup - pingSec)
+                if (now - rec.startedAt) >= targetDelay then
+                    rec.fired = true
+                    obsLastTrialDodgeAt = now
+                    fireCharRemote("Dodge", "S")
+                    S.haki.obsDodged = S.haki.obsDodged + 1
+                    return true
+                end
+                return false
+            end
+
+            for _, plr in ipairs(Players:GetPlayers()) do
+                if plr ~= LocalPlayer and plr.Character and checkAttacker(plr.Character, 15) then
+                    dodgedThisTick = true
+                    break
+                end
+            end
+            if not dodgedThisTick then
+                local ent = Workspace:FindFirstChild("Entities")
+                if ent then
+                    for _, m in ipairs(ent:GetChildren()) do
+                        if isMobEntity(m) and isEntityAlive(m) and checkAttacker(m, 14) then
+                            break
+                        end
+                    end
+                end
+            end
+        end
+    end
+end))
+
+-- ============================================================================
+-- AUTO EMISSION (AUTO M2 EMISSION ON HEAVY / M1 SWINGS)
+-- ============================================================================
+local function attachAutoEmissionWatcher(char)
+    if not char then return end
+    local emissionGen = 0
+    local function isEmissionState(st)
+        return st == "Attacking" or st == "CriticalAttacking" or st == "Skill" or st == "Scoping"
+    end
+    local function startEmissionPulse()
+        emissionGen = emissionGen + 1
+        local myGen = emissionGen
+        task.spawn(function()
+            while S.live and not S.unloading and S.haki.autoEmission and emissionGen == myGen do
+                local st = char:GetAttribute("ServerState")
+                if not isEmissionState(st) then break end
+                fireCharRemote("Emission")
+                task.wait(0.07)
+            end
+        end)
+    end
+    addConn(char:GetAttributeChangedSignal("ServerState"):Connect(function()
+        if not S.live or S.unloading or not S.haki.autoEmission then return end
+        if isEmissionState(char:GetAttribute("ServerState")) then
+            startEmissionPulse()
+        end
+    end))
+    if S.live and not S.unloading and S.haki.autoEmission and isEmissionState(char:GetAttribute("ServerState")) then
+        startEmissionPulse()
+    end
+end
+if LocalPlayer.Character then attachAutoEmissionWatcher(LocalPlayer.Character) end
+addConn(LocalPlayer.CharacterAdded:Connect(attachAutoEmissionWatcher))
+
+-- ============================================================================
+-- SERVER HOP, UTILITY MONITORS, DEALER, AUTO EAT, TP BACK & WEBHOOKS
+-- ============================================================================
+local lastDeathCF = nil
+local lastEatAttemptAt = 0
+local lastDealerStockSig = ""
+local alertedMythics = setmetatable({}, { __mode = "k" })
+local savedPromptHold = setmetatable({}, { __mode = "k" })
+local CREATOR_GROUP_ID = 34223726
+
+local function sendWebhookNotice(title, desc, colorDec)
+    local url = tostring(S.safety.webhookUrl or "")
+    if url == "" or not url:find("^https?://") then return end
+    local reqFn = request or http_request or (syn and syn.request) or (http and http.request)
+    if type(reqFn) ~= "function" then return end
+    task.spawn(function()
+        pcall(function()
+            local body = HttpService:JSONEncode({
+                embeds = {{
+                    title = tostring(title),
+                    description = tostring(desc),
+                    color = tonumber(colorDec) or 5793266,
+                }},
+            })
+            reqFn({
+                Url = url,
+                Method = "POST",
+                Headers = { ["Content-Type"] = "application/json" },
+                Body = body,
+            })
+        end)
+    end)
+end
+
+local function hopToPublicServer()
+    local curJob = game.JobId
+    local ok, body = pcall(function()
+        return game:HttpGet("https://games.roblox.com/v1/games/" .. tostring(game.PlaceId) .. "/servers/Public?sortOrder=Asc&limit=50")
+    end)
+    if not ok or type(body) ~= "string" then
+        return false, "Server list request failed"
+    end
+    local okDec, data = pcall(HttpService.JSONDecode, HttpService, body)
+    if not okDec or type(data) ~= "table" or type(data.data) ~= "table" then
+        return false, "Invalid server list JSON"
+    end
+    local picked = nil
+    for _, srv in ipairs(data.data) do
+        if type(srv) == "table" and srv.id and srv.id ~= curJob and (tonumber(srv.playing) or 0) < (tonumber(srv.maxPlayers) or 0) - 1 then
+            picked = srv
+            break
+        end
+    end
+    if not picked then
+        for _, srv in ipairs(data.data) do
+            if type(srv) == "table" and srv.id and srv.id ~= curJob and (tonumber(srv.playing) or 0) < (tonumber(srv.maxPlayers) or 0) then
+                picked = srv
+                break
+            end
+        end
+    end
+    if not picked then
+        return false, "No open server found"
+    end
+    TeleportService:TeleportToPlaceInstance(game.PlaceId, picked.id, LocalPlayer)
+    return true, picked.id
+end
+API.ServerHop = hopToPublicServer
+
+local function applyInstantPrompt(pp)
+    if not pp or not pp:IsA("ProximityPrompt") then return end
+    if S.movement.instantPrompts then
+        if savedPromptHold[pp] == nil then
+            savedPromptHold[pp] = pp.HoldDuration
+        end
+        pp.HoldDuration = 0
+    elseif savedPromptHold[pp] ~= nil then
+        pp.HoldDuration = savedPromptHold[pp]
+        savedPromptHold[pp] = nil
+    end
+end
+
+local function refreshAllPrompts()
+    for _, d in ipairs(Workspace:GetDescendants()) do
+        if d:IsA("ProximityPrompt") then
+            applyInstantPrompt(d)
+        end
+    end
+end
+
+addConn(Workspace.DescendantAdded:Connect(function(d)
+    if S.live and not S.unloading and S.movement.instantPrompts and d:IsA("ProximityPrompt") then
+        applyInstantPrompt(d)
+    end
+end))
+
+-- TP Back On Death watcher
+local function hookDeathWatcher(char)
+    if not char then return end
+    local hum = char:WaitForChild("Humanoid", 8)
+    local hrp = char:WaitForChild("HumanoidRootPart", 8)
+    if not hum then return end
+    addConn(hum.Died:Connect(function()
+        if hrp and hrp.Parent then
+            lastDeathCF = hrp.CFrame
+        end
+    end))
+end
+if LocalPlayer.Character then task.spawn(hookDeathWatcher, LocalPlayer.Character) end
+addConn(LocalPlayer.CharacterAdded:Connect(function(newChar)
+    if not S.live or S.unloading then return end
+    task.spawn(hookDeathWatcher, newChar)
+    if S.movement.tpBackOnDeath and lastDeathCF then
+        local targetCF = lastDeathCF
+        lastDeathCF = nil
+        task.spawn(function()
+            local newHrp = newChar:WaitForChild("HumanoidRootPart", 10)
+            if newHrp and S.live and not S.unloading and S.movement.tpBackOnDeath then
+                task.wait(0.65)
+                moveToCFrame(targetCF + Vector3.new(0, 4, 0), true)
+            end
+        end)
+    end
+end))
+
+-- Auto Eat, Staff Detector, Fruit Dealer Watcher & Nearby Retreat Loop
+spawnLoop("UtilityMonitor", function()
+    local char = getChar()
+    local hrp = getHRP(char)
+    local hum = getHum(char)
+
+    -- Keep death location fresh while alive just in case Humanoid dies abruptly
+    if hrp and hum and hum.Health > 0 and not S.farm.healingNow then
+        lastDeathCF = hrp.CFrame
+    end
+
+    -- Global Auto Execute / Marine Auto Arrest (even outside Auto Farm)
+    if (S.farm.autoExecute or (S._faction.isMarine() and S.faction.autoArrestDownedPirates)) and hrp and hum and hum.Health > 0 and not S.farm.enabled and not S.farm.autoBoss then
+        local ent = Workspace:FindFirstChild("Entities")
+        if ent then
+            for _, m in ipairs(ent:GetChildren()) do
+                local st = m:GetAttribute("ServerState")
+                if st == "Unconscious" or st == "KnockedDown" then
+                    local mp = getModelPosition(m)
+                    if mp and (mp - hrp.Position).Magnitude <= 14 then
+                        if isMobEntity(m) and S.farm.autoExecute and S._faction.isSafeToExecute(m) then
+                            fireCharRemote("Execute")
+                            break
+                        elseif S._faction.canArrestDownedPirate(m) then
+                            if LocalPlayer:GetAttribute("MarineTakedownJail") ~= true then
+                                S._faction.syncTakedownSetting(true)
+                            end
+                            fireCharRemote("Execute")
+                            break
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    -- Auto Eat when Hunger < 35
+    if S.movement.autoEat and char and hum and hum.Health > 0 and (os.clock() - lastEatAttemptAt >= 3.0) then
+        local hunger = tonumber(char:GetAttribute("Hunger"))
+        if hunger and hunger < 35 then
+            local inv = ClientData and ClientData.Inventory
+            if inv and type(inv.Items) == "table" then
+                local chosenId, chosenName = nil, nil
+                for id, item in pairs(inv.Items) do
+                    if type(item) == "table" and (item.Name == "Food" or item.Type == "Consumable") then
+                        local fd = type(item.MetaData) == "table" and item.MetaData.FoodData
+                        if type(fd) ~= "table" or fd.Cooked ~= false or fd.Plated == true then
+                            chosenId = id
+                            chosenName = (type(item.MetaData) == "table" and item.MetaData.DisplayName) or item.Name
+                            break
+                        elseif not chosenId then
+                            chosenId = id
+                            chosenName = (type(item.MetaData) == "table" and item.MetaData.DisplayName) or item.Name
+                        end
+                    end
+                end
+                if chosenId then
+                    lastEatAttemptAt = os.clock()
+                    fireCharRemote("Toolbar", "Equip", chosenId, false, nil, false, false)
+                    task.wait(0.25)
+                    fireCharRemote("Toolbar", "Attack", true, false, false)
+                    task.wait(0.08)
+                    fireCharRemote("Toolbar", "M1", false)
+                    if S.library then
+                        S.library:Notify("Auto Eat: " .. tostring(chosenName), 2)
+                    end
+                end
+            end
+        end
+    end
+
+    -- Hide local HUD name if requested
+    if S.esp.nameSpoof then
+        local pg = LocalPlayer:FindFirstChild("PlayerGui")
+        if pg then
+            for _, d in ipairs(pg:GetDescendants()) do
+                if d:IsA("TextLabel") and d.Text:find(LocalPlayer.Name, 1, true) then
+                    if not d:IsDescendantOf(S.library and S.library.ScreenGui or pg) then
+                        d.Text = d.Text:gsub(LocalPlayer.Name, "PrivateUser")
+                    end
+                end
+            end
+        end
+    end
+
+    -- Staff Detection (Group 34223726)
+    if S.safety.staffDetect then
+        for _, plr in ipairs(Players:GetPlayers()) do
+            if plr ~= LocalPlayer and not S.safety.alertedStaff[plr.UserId] then
+                local okR, rank = pcall(plr.GetRankInGroup, plr, CREATOR_GROUP_ID)
+                if okR and type(rank) == "number" and rank >= 50 then
+                    S.safety.alertedStaff[plr.UserId] = true
+                    local okRole, role = pcall(plr.GetRoleInGroup, plr, CREATOR_GROUP_ID)
+                    local msg = string.format("%s [%s, Rank %d]", plr.Name, tostring(okRole and role or "Staff"), rank)
+                    if S.library then
+                        S.library:Notify("Staff Detected: " .. msg, 6)
+                    end
+                    if S.safety.webhookStaff then
+                        sendWebhookNotice("Staff Detected", msg, 15158332)
+                    end
+                    if S.safety.staffAction == "Notify + Stop" or S.safety.staffAction == "Notify + Hop" then
+                        API.StopAllAutomations("Staff Detected: " .. msg)
+                    end
+                    if S.safety.staffAction == "Notify + Hop" then
+                        hopToPublicServer()
+                    end
+                end
+            end
+        end
+    end
+
+    -- Nearby Player Auto-Retreat while farming
+    if S.safety.nearbyRetreat and hrp and (S.farm.enabled or S.farm.autoBoss) and not S.farm.healingNow then
+        local range = tonumber(S.safety.nearbyRange) or 90
+        for _, plr in ipairs(Players:GetPlayers()) do
+            if plr ~= LocalPlayer and plr.Character then
+                local op = getModelPosition(plr.Character)
+                if op and (op - hrp.Position).Magnitude <= range then
+                    cancelMove()
+                    hrp.CFrame = CFrame.new(hrp.Position + Vector3.new(0, 140, 0))
+                    if S.library then
+                        S.library:Notify("Retreated from nearby player: " .. plr.Name, 2.5)
+                    end
+                    break
+                end
+            end
+        end
+    end
+
+    -- Fruit Dealer stock monitor + Auto Buy
+    local fdFolder = ReplicatedStorage:FindFirstChild("ShopData")
+        and ReplicatedStorage.ShopData:FindFirstChild("FruitDealer")
+        and ReplicatedStorage.ShopData.FruitDealer:FindFirstChild("Devil Fruits")
+    if fdFolder then
+        local inStock = {}
+        for _, it in ipairs(fdFolder:GetChildren()) do
+            if (it:IsA("ValueBase") and (tonumber(it.Value) or 0) > 0) or (not it:IsA("ValueBase")) then
+                table.insert(inStock, it.Name)
+            end
+        end
+        table.sort(inStock)
+        local sig = table.concat(inStock, ", ")
+        S.world.dealerStatus = (#inStock > 0) and sig or "Empty"
+        if sig ~= "" and sig ~= lastDealerStockSig then
+            lastDealerStockSig = sig
+            if S.world.dealerAlert then
+                if S.library then
+                    S.library:Notify("Fruit Dealer Stock: " .. sig, 5)
+                end
+                if S.safety.webhookDealer then
+                    sendWebhookNotice("Fruit Dealer Restocked", sig, 10181046)
+                end
+            end
+            if S.world.dealerAutoBuy then
+                local sr = Remotes:FindFirstChild("StoreRequest")
+                if sr and sr:IsA("RemoteFunction") then
+                    local want = S.world.dealerWantedFruit or "Any Mythic/Legendary"
+                    for _, fruitName in ipairs(inStock) do
+                        local match = (fruitName == want)
+                            or (want == "Any Mythic/Legendary" and (fruitName == "Tremor Fruit" or fruitName == "Light Fruit" or fruitName == "Surgeon Fruit"))
+                        if match then
+                            pcall(function() sr:InvokeServer("FruitDealer", fruitName) end)
+                            if S.library then
+                                S.library:Notify("Fruit Dealer Auto Buy: " .. fruitName, 4)
+                            end
+                            break
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    -- Rare World Fruit / Mythic Chest Webhook notification
+    if tostring(S.safety.webhookUrl or "") ~= "" then
+        if S.safety.webhookFruits then
+            local wf = Workspace:FindFirstChild("WorldFruits")
+            if wf then
+                for _, f in ipairs(wf:GetChildren()) do
+                    local isDF = (S._fruitNotifier and S._fruitNotifier.isDevilFruit) and S._fruitNotifier.isDevilFruit(f:GetAttribute("FruitName") or f.Name, f, "WorldFruit")
+                    if isDF and not alertedMythics[f] then
+                        alertedMythics[f] = true
+                        sendWebhookNotice("Devil Fruit Spawned", tostring(f:GetAttribute("FruitName") or f.Name), 3066993)
+                    end
+                end
+            end
+        end
+        if S.safety.webhookChests then
+            for _, c in ipairs(getManagedChests()) do
+                if not alertedMythics[c] and tostring(c:GetAttribute("ChestRarity") or "") == "Mythic" then
+                    alertedMythics[c] = true
+                    sendWebhookNotice("Mythic Chest Spawned", c.Name, 15844367)
+                end
+            end
+        end
+    end
+
+    task.wait(1.5)
+end)
+
+-- Anti-AFK
+addConn(LocalPlayer.Idled:Connect(function()
+    if S.safety.antiAFK and S.live and not S.unloading then
+        pcall(function()
+            VirtualUser:CaptureController()
+            VirtualUser:ClickButton2(Vector2.new())
+        end)
+    end
+end))
+
+-- ============================================================================
+-- DEVIL FRUIT NOTIFIER ENGINE (WORLD FRUITS + FIND EVENT + SERVER ALERTS + FLOATING HUD)
+-- ============================================================================
+;(function()
+local SoundService = game:GetService("SoundService")
+local notifiedKeys = {}
+local bannerGui, bannerFrame, bannerTitle, bannerSub, bannerActiveRec = nil, nil, nil, nil, nil
+local FruitDataMod
+pcall(function()
+    FruitDataMod = require(ReplicatedStorage:WaitForChild("Modules"):WaitForChild("Shared"):WaitForChild("FruitData"))
+end)
+
+local DEVIL_FRUIT_SET = {
+    rubber = true, flame = true, bomb = true, surgeon = true, string = true,
+    barrier = true, light = true, wolf = true, ice = true, tremor = true,
+}
+if type(FruitDataMod) == "table" and type(FruitDataMod.Fruits) == "table" then
+    for k in pairs(FruitDataMod.Fruits) do
+        if type(k) == "string" and k ~= "" then
+            DEVIL_FRUIT_SET[k:lower()] = true
+        end
+    end
+end
+
+local function isRealDevilFruit(name, inst, source)
+    if source == "Find" or source == "ServerAlert" then
+        return true
+    end
+    if inst and inst.Parent then
+        if inst:GetAttribute("IsDevilFruit") == true or inst:GetAttribute("DevilFruit") == true then
+            return true
+        end
+        local pp = inst:FindFirstChildWhichIsA("ProximityPrompt", true)
+        if pp and tostring(pp.ObjectText):lower():find("devil fruit", 1, true) then
+            return true
+        end
+    end
+    if type(name) == "string" and name ~= "" then
+        local low = name:lower():gsub("^worldfruit_", ""):gsub("_[%x%-]+$", "")
+        local clean = low:gsub("%s*devil%s*fruit$", ""):gsub("%s*fruit$", ""):match("^%s*(.-)%s*$")
+        if DEVIL_FRUIT_SET[clean] or DEVIL_FRUIT_SET[low] then
+            return true
+        end
+        if low:find("devil fruit", 1, true) then
+            return true
+        end
+    end
+    -- Reject ordinary grove / food fruits (Mango, Orange, Apple, Banana, etc.)
+    if inst and inst.Parent and inst:GetAttribute("GroveFruit") == true then
+        return false
+    end
+    return false
+end
+
+local function resolveNearestIslandName(pos)
+    if typeof(pos) ~= "Vector3" then return "Unknown Sea" end
+    local bestName, bestDist = "Open Sea", math.huge
+    for _, isl in ipairs(HOP_ISLANDS) do
+        local p = getRegionPosition(isl.name) or isl.pos
+        if p then
+            local d = Vector3.new(p.X - pos.X, 0, p.Z - pos.Z).Magnitude
+            if d < bestDist then
+                bestDist = d
+                bestName = isl.name
+            end
+        end
+    end
+    local regions = Workspace:FindFirstChild("Map") and Workspace.Map:FindFirstChild("Regions")
+    if regions then
+        for _, r in ipairs(regions:GetChildren()) do
+            local p = getModelPosition(r)
+            if p then
+                local d = Vector3.new(p.X - pos.X, 0, p.Z - pos.Z).Magnitude
+                if d < bestDist then
+                    bestDist = d
+                    bestName = r.Name
+                end
+            end
+        end
+    end
+    if bestDist > 1600 then
+        return "Open Sea (near " .. bestName .. ")"
+    end
+    return bestName
+end
+
+local function resolveFruitRarity(name, inst)
+    if inst and inst.Parent then
+        local r = inst:GetAttribute("Rarity") or inst:GetAttribute("FruitRarity")
+        if type(r) == "string" and r ~= "" then return r end
+    end
+    local tbl = (type(FruitDataMod) == "table" and type(FruitDataMod.Fruits) == "table") and FruitDataMod.Fruits or FruitDataMod
+    if type(tbl) == "table" and type(name) == "string" then
+        local clean = name:gsub("%s*[Dd]evil%s*[Ff]ruit$", ""):gsub("%s*[Ff]ruit$", ""):match("^%s*(.-)%s*$")
+        local entry = tbl[name] or tbl[clean]
+        if type(entry) == "table" and type(entry.Rarity) == "string" then
+            return entry.Rarity
+        end
+        for k, v in pairs(tbl) do
+            if type(v) == "table" and type(k) == "string" and (k:lower() == name:lower() or k:lower() == clean:lower()) then
+                if type(v.Rarity) == "string" then return v.Rarity end
+            end
+        end
+    end
+    return "Devil Fruit"
+end
+
+local function playFruitChime()
+    if not S.fruitNotifier.soundAlert then return end
+    pcall(function()
+        local sample = nil
+        for _, d in ipairs(ReplicatedStorage:GetDescendants()) do
+            if d:IsA("Sound") and d.SoundId ~= "" then
+                local n = d.Name:lower()
+                if n:find("notif") or n:find("chime") or n:find("unlock") or n:find("reward") or n:find("open") then
+                    sample = d
+                    break
+                end
+            end
+        end
+        if sample then
+            local s = sample:Clone()
+            s.Volume = math.max(0.7, s.Volume)
+            s.Parent = SoundService
+            s:Play()
+            task.delay(3, function() pcall(function() s:Destroy() end) end)
+        end
+    end)
+end
+
+local function destroyFruitBanner()
+    bannerActiveRec = nil
+    if bannerGui then
+        pcall(function() bannerGui:Destroy() end)
+        bannerGui = nil
+        bannerFrame = nil
+        bannerTitle = nil
+        bannerSub = nil
+    end
+end
+
+local function tpToFruitRecord(rec)
+    if not rec then return false end
+    local pos = (rec.inst and rec.inst.Parent and getModelPosition(rec.inst)) or rec.pos
+    if typeof(pos) ~= "Vector3" then return false end
+    tpToCFrame(CFrame.new(pos + Vector3.new(0, 5, 0)), true)
+    if S.library then
+        S.library:Notify("TP -> " .. tostring(rec.name or "Devil Fruit") .. " (" .. tostring(rec.island or "Sea") .. ")", 2.5)
+    end
+    return true
+end
+
+local function grabFruitRecord(rec)
+    if not rec then return false end
+    local keepGoing = function() return S.live and not S.unloading end
+    local prevCF = getHRP() and getHRP().CFrame or nil
+    local grabbed = false
+    if rec.inst and rec.inst.Parent and rec.source == "WorldFruit" then
+        grabbed = stealthUnderCollectFruit(rec.inst, keepGoing)
+        releaseUnderHoldSafely(prevCF)
+    elseif rec.findId then
+        local pos = (rec.inst and rec.inst.Parent and getModelPosition(rec.inst)) or rec.pos
+        if typeof(pos) == "Vector3" then
+            setUnderHold(CFrame.new(pos - Vector3.new(0, 3.0, 0)))
+            task.wait(0.35)
+            local pp = rec.inst and rec.inst.Parent and rec.inst:FindFirstChildWhichIsA("ProximityPrompt", true)
+            if pp and pp.Enabled and type(fireproximityprompt) == "function" then
+                pcall(fireproximityprompt, pp)
+            end
+            local fe = Remotes:FindFirstChild("FindEvent")
+            if fe then
+                pcall(function() fe:FireServer("Claim", rec.findId) end)
+            end
+            task.wait(0.4)
+            grabbed = true
+            releaseUnderHoldSafely(prevCF)
+        end
+    else
+        grabbed = tpToFruitRecord(rec)
+    end
+    if grabbed and S.library then
+        S.library:Notify("Collected / reached " .. tostring(rec.name or "Devil Fruit"), 2.5)
+    end
+    return grabbed
+end
+
+local function ensureFruitBanner()
+    if bannerGui and bannerGui.Parent then return true end
+    local ok, gui = pcall(function()
+        local g = Instance.new("ScreenGui")
+        g.Name = "BeverlyFruitNotifierHud"
+        g.ResetOnSpawn = false
+        g.IgnoreGuiInset = true
+        g.DisplayOrder = 120
+        local parentOk = pcall(function() g.Parent = game:GetService("CoreGui") end)
+        if not parentOk or not g.Parent then
+            g.Parent = LocalPlayer:WaitForChild("PlayerGui")
+        end
+
+        local frame = Instance.new("Frame")
+        frame.Name = "Banner"
+        frame.AnchorPoint = Vector2.new(0.5, 0)
+        frame.Position = UDim2.new(0.5, 0, 0, 56)
+        frame.Size = UDim2.fromOffset(420, 68)
+        frame.BackgroundColor3 = Color3.fromRGB(20, 16, 28)
+        frame.BackgroundTransparency = 0.08
+        frame.BorderSizePixel = 0
+        frame.Visible = false
+        frame.Parent = g
+
+        local corner = Instance.new("UICorner")
+        corner.CornerRadius = UDim.new(0, 10)
+        corner.Parent = frame
+
+        local stroke = Instance.new("UIStroke")
+        stroke.Color = Color3.fromRGB(168, 102, 255)
+        stroke.Thickness = 1.6
+        stroke.Parent = frame
+
+        local accent = Instance.new("Frame")
+        accent.Size = UDim2.new(0, 4, 1, -14)
+        accent.Position = UDim2.new(0, 7, 0, 7)
+        accent.BackgroundColor3 = Color3.fromRGB(186, 122, 255)
+        accent.BorderSizePixel = 0
+        accent.Parent = frame
+        local acCorner = Instance.new("UICorner")
+        acCorner.CornerRadius = UDim.new(0, 3)
+        acCorner.Parent = accent
+
+        local title = Instance.new("TextLabel")
+        title.BackgroundTransparency = 1
+        title.Position = UDim2.new(0, 18, 0, 7)
+        title.Size = UDim2.new(1, -158, 0, 24)
+        title.Font = Enum.Font.GothamBold
+        title.TextSize = 14
+        title.TextColor3 = Color3.fromRGB(240, 224, 255)
+        title.TextXAlignment = Enum.TextXAlignment.Left
+        title.TextTruncate = Enum.TextTruncate.AtEnd
+        title.Text = "DEVIL FRUIT DETECTED"
+        title.Parent = frame
+
+        local sub = Instance.new("TextLabel")
+        sub.BackgroundTransparency = 1
+        sub.Position = UDim2.new(0, 18, 0, 33)
+        sub.Size = UDim2.new(1, -158, 0, 24)
+        sub.Font = Enum.Font.GothamMedium
+        sub.TextSize = 12
+        sub.TextColor3 = Color3.fromRGB(190, 182, 210)
+        sub.TextXAlignment = Enum.TextXAlignment.Left
+        sub.TextTruncate = Enum.TextTruncate.AtEnd
+        sub.Text = "Island | Distance"
+        sub.Parent = frame
+
+        local function makeBtn(txt, xOff, w, bgCol, onClick)
+            local b = Instance.new("TextButton")
+            b.Size = UDim2.fromOffset(w, 30)
+            b.Position = UDim2.new(1, xOff, 0.5, -15)
+            b.BackgroundColor3 = bgCol
+            b.BorderSizePixel = 0
+            b.Font = Enum.Font.GothamBold
+            b.TextSize = 12
+            b.TextColor3 = Color3.fromRGB(255, 255, 255)
+            b.Text = txt
+            b.AutoButtonColor = true
+            b.Parent = frame
+            local bc = Instance.new("UICorner")
+            bc.CornerRadius = UDim.new(0, 6)
+            bc.Parent = b
+            b.MouseButton1Click:Connect(function()
+                task.spawn(onClick)
+            end)
+            return b
+        end
+
+        makeBtn("TP", -132, 44, Color3.fromRGB(122, 74, 214), function()
+            if bannerActiveRec then tpToFruitRecord(bannerActiveRec) end
+        end)
+        makeBtn("Grab", -82, 48, Color3.fromRGB(52, 146, 94), function()
+            if bannerActiveRec then grabFruitRecord(bannerActiveRec) end
+        end)
+        makeBtn("X", -28, 22, Color3.fromRGB(68, 54, 78), function()
+            bannerActiveRec = nil
+            if bannerFrame then bannerFrame.Visible = false end
+        end)
+
+        bannerFrame = frame
+        bannerTitle = title
+        bannerSub = sub
+        return g
+    end)
+    if ok and gui then
+        bannerGui = gui
+        return true
+    end
+    return false
+end
+
+local function showFruitBanner(rec)
+    if not S.fruitNotifier.hudBanner then return end
+    if not ensureFruitBanner() then return end
+    bannerActiveRec = rec
+    local hrp = getHRP()
+    local pos = (rec.inst and rec.inst.Parent and getModelPosition(rec.inst)) or rec.pos
+    local distTxt = (hrp and typeof(pos) == "Vector3") and (math.floor((pos - hrp.Position).Magnitude) .. "m") or "?"
+    bannerTitle.Text = string.format("DEVIL FRUIT: %s [%s]", tostring(rec.name or "Devil Fruit"), tostring(rec.rarity or "Fruit"))
+    bannerSub.Text = string.format("%s  •  %s  •  %s", tostring(rec.island or "Unknown"), distTxt, tostring(rec.source or "World"))
+    bannerFrame.Visible = true
+end
+
+local function registerDetectedFruit(key, name, pos, source, inst, findId, explicitIsland)
+    if not S.live or S.unloading then return end
+    local island = explicitIsland or resolveNearestIslandName(pos)
+    local rarity = resolveFruitRarity(name, inst)
+    local rec = {
+        key = key,
+        name = tostring(name or "Devil Fruit"),
+        rarity = rarity,
+        island = island,
+        pos = pos,
+        source = source or "WorldFruit",
+        inst = inst,
+        findId = findId,
+        detectedAt = os.clock(),
+    }
+    S.fruitNotifier.activeFruits[key] = rec
+
+    if notifiedKeys[key] then return end
+    notifiedKeys[key] = os.clock()
+
+    if not S.fruitNotifier.enabled then return end
+
+    S.fruitNotifier.detectedCount = S.fruitNotifier.detectedCount + 1
+    S.fruitNotifier.lastFruit = rec
+
+    local hrp = getHRP()
+    local distTxt = (hrp and typeof(pos) == "Vector3") and (math.floor((pos - hrp.Position).Magnitude) .. "m") or "?"
+    S.fruitNotifier.status = string.format("%s @ %s (%s)", rec.name, rec.island, distTxt)
+
+    playFruitChime()
+    if S.library then
+        S.library:Notify(string.format("[DEVIL FRUIT] %s (%s) on %s (%s)!", rec.name, rec.rarity, rec.island, distTxt), 8)
+    end
+    showFruitBanner(rec)
+
+    if S.fruitNotifier.webhookAlert and tostring(S.safety.webhookUrl or "") ~= "" then
+        sendWebhookNotice(
+            "Devil Fruit Spawned!",
+            string.format("**%s** (%s)\nIsland: **%s**\nDistance: `%s` | Source: `%s`", rec.name, rec.rarity, rec.island, distTxt, rec.source),
+            10181046
+        )
+    end
+
+    if S.fruitNotifier.autoCollect then
+        task.spawn(function()
+            grabFruitRecord(rec)
+        end)
+    end
+end
+
+local function clearDetectedFruit(key)
+    S.fruitNotifier.activeFruits[key] = nil
+    if bannerActiveRec and bannerActiveRec.key == key then
+        bannerActiveRec = nil
+        if bannerFrame then bannerFrame.Visible = false end
+    end
+end
+
+-- 1. Watch Workspace.WorldFruits (STRICTLY real Devil Fruits — ignores Grove food fruits like Mango/Orange)
+local function attachWorldFruitsWatcher(wf)
+    if not wf then return end
+    local function handleFruitObj(f)
+        if not f or not f.Parent then return end
+        task.defer(function()
+            task.wait(0.15)
+            if not f or not f.Parent or not S.live or S.unloading then return end
+            local fname = f:GetAttribute("FruitName") or f:GetAttribute("DisplayName") or f.Name
+            if not isRealDevilFruit(fname, f, "WorldFruit") then return end
+            local pos = getModelPosition(f)
+            local reg = f:GetAttribute("RegionName")
+            registerDetectedFruit(f, fname, pos, "WorldFruit", f, nil, type(reg) == "string" and reg ~= "" and reg or nil)
+        end)
+    end
+    for _, f in ipairs(wf:GetChildren()) do
+        handleFruitObj(f)
+    end
+    addConn(wf.ChildAdded:Connect(handleFruitObj))
+    addConn(wf.ChildRemoved:Connect(function(f)
+        clearDetectedFruit(f)
+    end))
+end
+
+local existingWF = Workspace:FindFirstChild("WorldFruits")
+if existingWF then
+    attachWorldFruitsWatcher(existingWF)
+else
+    addConn(Workspace.ChildAdded:Connect(function(ch)
+        if ch.Name == "WorldFruits" then
+            attachWorldFruitsWatcher(ch)
+        end
+    end))
+end
+
+-- 2. Watch FindEvent (Kind == "fruit" spawns with global Vector3 Position even across unstreamed islands!)
+local findEvRem = Remotes:FindFirstChild("FindEvent")
+if findEvRem and findEvRem:IsA("RemoteEvent") then
+    local function handleFindItem(item)
+        if type(item) ~= "table" or item.Kind ~= "fruit" then return end
+        local key = "find:" .. tostring(item.Id)
+        local fname = item.FruitName or item.Name or item.DisplayName or "Devil Fruit"
+        local pos = typeof(item.Position) == "Vector3" and item.Position or nil
+        local findsFolder = Workspace:FindFirstChild("FindsLocal")
+        local mdl = findsFolder and findsFolder:FindFirstChild(tostring(item.Id)) or nil
+        registerDetectedFruit(key, fname, pos, "Find", mdl, tostring(item.Id), item.Region or item.Island)
+    end
+    addConn(findEvRem.OnClientEvent:Connect(function(action, payload)
+        if not S.live or S.unloading then return end
+        if action == "Spawn" then
+            handleFindItem(payload)
+        elseif action == "Sync" and type(payload) == "table" and type(payload.Items) == "table" then
+            for _, item in ipairs(payload.Items) do
+                handleFindItem(item)
+            end
+        elseif (action == "Despawn" or action == "Found") and type(payload) == "string" then
+            clearDetectedFruit("find:" .. payload)
+        end
+    end))
+end
+
+-- 3. Watch Workspace.FindsLocal for any Devil Fruit prop
+local function attachFindsLocalWatcher(fl)
+    if not fl then return end
+    local function checkProp(ch)
+        task.defer(function()
+            task.wait(0.15)
+            if not ch or not ch.Parent or not S.live or S.unloading then return end
+            local pp = ch:FindFirstChild("FindPrompt", true) or ch:FindFirstChildWhichIsA("ProximityPrompt", true)
+            local objTxt = pp and tostring(pp.ObjectText):lower() or ""
+            local isFruit = objTxt:find("devil fruit", 1, true) ~= nil
+                or ch.Name:lower():sub(1, 6) == "fruit:"
+            if isFruit then
+                local pos = getModelPosition(ch)
+                registerDetectedFruit("findlocal:" .. ch.Name, ch:GetAttribute("FruitName") or "Devil Fruit", pos, "FindsLocal", ch, ch.Name, nil)
+            end
+        end)
+    end
+    for _, ch in ipairs(fl:GetChildren()) do checkProp(ch) end
+    addConn(fl.ChildAdded:Connect(checkProp))
+    addConn(fl.ChildRemoved:Connect(function(ch) clearDetectedFruit("findlocal:" .. ch.Name) end))
+end
+local existingFL = Workspace:FindFirstChild("FindsLocal")
+if existingFL then
+    attachFindsLocalWatcher(existingFL)
+else
+    addConn(Workspace.ChildAdded:Connect(function(ch)
+        if ch.Name == "FindsLocal" then attachFindsLocalWatcher(ch) end
+    end))
+end
+
+-- 4. Watch Server Notification remote for official Devil Fruit Notifier / server-wide fruit broadcasts
+local notifRem = Remotes:FindFirstChild("Notification")
+if notifRem and notifRem:IsA("RemoteEvent") then
+    addConn(notifRem.OnClientEvent:Connect(function(a1, a2)
+        if not S.live or S.unloading then return end
+        local text = tostring(a1 or "") .. (a2 ~= nil and (" " .. tostring(a2)) or "")
+        local low = text:lower()
+        if low:find("devil fruit", 1, true) and (low:find("appear", 1, true) or low:find("spawn", 1, true) or low:find("washed", 1, true) or low:find("grew", 1, true) or low:find("island", 1, true)) then
+            local matchedIsl, matchedPos = nil, nil
+            for _, isl in ipairs(HOP_ISLANDS) do
+                if low:find(isl.name:lower(), 1, true) then
+                    matchedIsl = isl.name
+                    matchedPos = getRegionPosition(isl.name) or isl.pos
+                    break
+                end
+            end
+            registerDetectedFruit("srv:" .. text .. ":" .. math.floor(os.clock() / 30), "Devil Fruit", matchedPos, "ServerAlert", nil, nil, matchedIsl or "Check Notification")
+        end
+    end))
+end
+
+-- 5. Periodic banner distance updater & stale fruit cleanup
+spawnLoop("DevilFruitNotifier", function()
+    local hrp = getHRP()
+    local activeCount = 0
+    for key, rec in pairs(S.fruitNotifier.activeFruits) do
+        if rec.inst and not rec.inst.Parent then
+            clearDetectedFruit(key)
+        else
+            activeCount = activeCount + 1
+        end
+    end
+    if bannerActiveRec and bannerFrame and bannerFrame.Visible then
+        if not S.fruitNotifier.hudBanner or not S.fruitNotifier.enabled then
+            bannerFrame.Visible = false
+        else
+            local pos = (bannerActiveRec.inst and bannerActiveRec.inst.Parent and getModelPosition(bannerActiveRec.inst)) or bannerActiveRec.pos
+            local distTxt = (hrp and typeof(pos) == "Vector3") and (math.floor((pos - hrp.Position).Magnitude) .. "m") or "?"
+            bannerSub.Text = string.format("%s  •  %s  •  %s", tostring(bannerActiveRec.island or "Unknown"), distTxt, tostring(bannerActiveRec.source or "World"))
+        end
+    end
+    if activeCount == 0 and S.fruitNotifier.enabled and not S.fruitNotifier.lastFruit then
+        S.fruitNotifier.status = "Watching (0 active)"
+    end
+    task.wait(0.6)
+end)
+
+S._fruitNotifier = {
+    isDevilFruit = isRealDevilFruit,
+    destroy = destroyFruitBanner,
+    tpLast = function()
+        if S.fruitNotifier.lastFruit then
+            return tpToFruitRecord(S.fruitNotifier.lastFruit)
+        end
+        return false
+    end,
+    grabLast = function()
+        if S.fruitNotifier.lastFruit then
+            return grabFruitRecord(S.fruitNotifier.lastFruit)
+        end
+        return false
+    end,
+    testBanner = function()
+        local hrp = getHRP()
+        local p = hrp and hrp.Position or Vector3.new(6546, 17, 1092)
+        local testRec = {
+            key = "test:" .. tostring(os.clock()),
+            name = "Light Fruit (Test)",
+            rarity = "Mythic",
+            island = resolveNearestIslandName(p),
+            pos = p,
+            source = "Preview",
+            detectedAt = os.clock(),
+        }
+        playFruitChime()
+        showFruitBanner(testRec)
+        if S.library then
+            S.library:Notify("[DEVIL FRUIT] Preview alert on " .. testRec.island, 4)
+        end
+    end,
+}
+end)()
+
+-- ============================================================================
+-- PLAYER RADAR UI (FLOATING DRAGGABLE NEAREST-PLAYER DISTANCE LIST)
+-- ============================================================================
+S._radar = {}
+do
+local RADAR_MAX_POOL = 10
+local RADAR_DEFAULT_POS = UDim2.new(1, -246, 0.56, -80)
+local radarState = {
+    gui = nil,
+    panel = nil,
+    header = nil,
+    divider = nil,
+    title = nil,
+    dot = nil,
+    countLbl = nil,
+    emptyLbl = nil,
+    stroke = nil,
+    rows = {},
+    customPos = nil,
+}
+
+local function formatRadarDist(studs)
+    if studs >= 1000 then
+        return string.format("%.1fkm", studs / 1000)
+    end
+    return string.format("%dm", math.floor(studs + 0.5))
+end
+
+local function getRadarColorForDist(studs, isStaff)
+    if isStaff then
+        return Color3.fromRGB(255, 82, 96)
+    elseif studs <= 80 then
+        return Color3.fromRGB(255, 102, 102)
+    elseif studs <= 220 then
+        return Color3.fromRGB(255, 202, 82)
+    elseif studs <= 650 then
+        return Color3.fromRGB(115, 202, 255)
+    end
+    return Color3.fromRGB(165, 170, 180)
+end
+
+local function refreshRadarTheme()
+    if not radarState.panel then return end
+    local sc = (S.library and S.library.Scheme) or {}
+    local bg = sc.BackgroundColor or Color3.fromRGB(19, 19, 21)
+    local surf = sc.SurfaceColor or Color3.fromRGB(25, 25, 28)
+    local mainC = sc.MainColor or Color3.fromRGB(32, 32, 36)
+    local out = sc.OutlineColor or Color3.fromRGB(54, 54, 58)
+    local fontC = sc.FontColor or Color3.fromRGB(228, 228, 232)
+    local muted = sc.MutedFontColor or Color3.fromRGB(140, 140, 146)
+    local accent = sc.AccentColor or Color3.fromRGB(186, 187, 192)
+
+    radarState.panel.BackgroundColor3 = bg
+    radarState.stroke.Color = out
+    radarState.divider.BackgroundColor3 = out
+    radarState.title.TextColor3 = fontC
+    radarState.dot.BackgroundColor3 = accent
+    radarState.countLbl.TextColor3 = muted
+    radarState.emptyLbl.TextColor3 = muted
+    for i, row in ipairs(radarState.rows) do
+        row.frame.BackgroundColor3 = (i % 2 == 0) and mainC or surf
+        row.nameLbl.TextColor3 = fontC
+    end
+end
+
+local function destroyRadarUI()
+    if radarState.gui then
+        pcall(function() radarState.gui:Destroy() end)
+    end
+    radarState.gui = nil
+    radarState.panel = nil
+    radarState.header = nil
+    radarState.divider = nil
+    radarState.title = nil
+    radarState.dot = nil
+    radarState.countLbl = nil
+    radarState.emptyLbl = nil
+    radarState.stroke = nil
+    table.clear(radarState.rows)
+end
+
+local function resetRadarPosition()
+    radarState.customPos = RADAR_DEFAULT_POS
+    if radarState.panel then
+        radarState.panel.Position = RADAR_DEFAULT_POS
+    end
+end
+
+local function ensureRadarUI()
+    if radarState.gui and radarState.gui.Parent then
+        return radarState.gui
+    end
+    destroyRadarUI()
+
+    local parentGui
+    if type(gethui) == "function" then
+        pcall(function() parentGui = gethui() end)
+    end
+    if not parentGui then
+        pcall(function() parentGui = game:GetService("CoreGui") end)
+    end
+    if not parentGui then
+        parentGui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+    end
+    if not parentGui then return nil end
+
+    -- Remove stale radar UI from previous loads
+    for _, child in ipairs(parentGui:GetChildren()) do
+        if child:IsA("ScreenGui") and child.Name == "BeverlyRadarGui" then
+            pcall(function() child:Destroy() end)
+        end
+    end
+
+    local sg = Instance.new("ScreenGui")
+    sg.Name = "BeverlyRadarGui"
+    sg.ResetOnSpawn = false
+    sg.IgnoreGuiInset = true
+    sg.DisplayOrder = 15
+    sg.Enabled = false
+    sg.Parent = parentGui
+
+    local panel = Instance.new("Frame")
+    panel.Name = "RadarPanel"
+    panel.Size = UDim2.fromOffset(234, 58)
+    panel.Position = radarState.customPos or RADAR_DEFAULT_POS
+    panel.BackgroundTransparency = 0.08
+    panel.BorderSizePixel = 0
+    panel.ClipsDescendants = true
+    panel.Parent = sg
+
+    local corner = Instance.new("UICorner")
+    corner.CornerRadius = UDim.new(0, 8)
+    corner.Parent = panel
+
+    local stroke = Instance.new("UIStroke")
+    stroke.Thickness = 1
+    stroke.Transparency = 0.2
+    stroke.Parent = panel
+
+    local header = Instance.new("Frame")
+    header.Name = "Header"
+    header.Size = UDim2.new(1, 0, 0, 26)
+    header.BackgroundTransparency = 1
+    header.Active = true
+    header.Parent = panel
+
+    local dot = Instance.new("Frame")
+    dot.Size = UDim2.fromOffset(6, 6)
+    dot.Position = UDim2.new(0, 10, 0.5, -3)
+    dot.BorderSizePixel = 0
+    dot.Parent = header
+    local dotCorner = Instance.new("UICorner")
+    dotCorner.CornerRadius = UDim.new(1, 0)
+    dotCorner.Parent = dot
+
+    local title = Instance.new("TextLabel")
+    title.Size = UDim2.new(1, -92, 1, 0)
+    title.Position = UDim2.fromOffset(22, 0)
+    title.BackgroundTransparency = 1
+    title.Font = Enum.Font.GothamBold
+    title.TextSize = 11
+    title.TextXAlignment = Enum.TextXAlignment.Left
+    title.Text = "PLAYER RADAR"
+    title.Parent = header
+
+    local countLbl = Instance.new("TextLabel")
+    countLbl.Size = UDim2.fromOffset(66, 26)
+    countLbl.Position = UDim2.new(1, -74, 0, 0)
+    countLbl.BackgroundTransparency = 1
+    countLbl.Font = Enum.Font.GothamMedium
+    countLbl.TextSize = 10
+    countLbl.TextXAlignment = Enum.TextXAlignment.Right
+    countLbl.Text = "0 near"
+    countLbl.Parent = header
+
+    local divider = Instance.new("Frame")
+    divider.Size = UDim2.new(1, -16, 0, 1)
+    divider.Position = UDim2.fromOffset(8, 26)
+    divider.BorderSizePixel = 0
+    divider.BackgroundTransparency = 0.35
+    divider.Parent = panel
+
+    local emptyLbl = Instance.new("TextLabel")
+    emptyLbl.Size = UDim2.new(1, -16, 0, 22)
+    emptyLbl.Position = UDim2.fromOffset(8, 31)
+    emptyLbl.BackgroundTransparency = 1
+    emptyLbl.Font = Enum.Font.Gotham
+    emptyLbl.TextSize = 11
+    emptyLbl.Text = "No players in range"
+    emptyLbl.Visible = true
+    emptyLbl.Parent = panel
+
+    -- Smooth dragging via Header bar
+    local dragging = false
+    local dragStart, startPos
+    header.InputBegan:Connect(function(inp)
+        if inp.UserInputType == Enum.UserInputType.MouseButton1 or inp.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            dragStart = inp.Position
+            startPos = panel.Position
+        end
+    end)
+    addConn(UserInputService.InputChanged:Connect(function(inp)
+        if dragging and (inp.UserInputType == Enum.UserInputType.MouseMovement or inp.UserInputType == Enum.UserInputType.Touch) then
+            local delta = inp.Position - dragStart
+            local newPos = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+            panel.Position = newPos
+            radarState.customPos = newPos
+        end
+    end))
+    addConn(UserInputService.InputEnded:Connect(function(inp)
+        if inp.UserInputType == Enum.UserInputType.MouseButton1 or inp.UserInputType == Enum.UserInputType.Touch then
+            dragging = false
+        end
+    end))
+
+    radarState.gui = sg
+    radarState.panel = panel
+    radarState.header = header
+    radarState.divider = divider
+    radarState.title = title
+    radarState.dot = dot
+    radarState.countLbl = countLbl
+    radarState.emptyLbl = emptyLbl
+    radarState.stroke = stroke
+
+    for i = 1, RADAR_MAX_POOL do
+        local rowF = Instance.new("Frame")
+        rowF.Name = "Row" .. i
+        rowF.Size = UDim2.new(1, -12, 0, 20)
+        rowF.Position = UDim2.fromOffset(6, 31 + (i - 1) * 22)
+        rowF.BackgroundTransparency = 0.25
+        rowF.BorderSizePixel = 0
+        rowF.Visible = false
+        rowF.Parent = panel
+
+        local rc = Instance.new("UICorner")
+        rc.CornerRadius = UDim.new(0, 4)
+        rc.Parent = rowF
+
+        local bar = Instance.new("Frame")
+        bar.Size = UDim2.fromOffset(3, 12)
+        bar.Position = UDim2.new(0, 4, 0.5, -6)
+        bar.BorderSizePixel = 0
+        bar.Parent = rowF
+        local bc = Instance.new("UICorner")
+        bc.CornerRadius = UDim.new(1, 0)
+        bc.Parent = bar
+
+        local nameLbl = Instance.new("TextLabel")
+        nameLbl.Size = UDim2.new(1, -76, 1, 0)
+        nameLbl.Position = UDim2.fromOffset(12, 0)
+        nameLbl.BackgroundTransparency = 1
+        nameLbl.Font = Enum.Font.GothamMedium
+        nameLbl.TextSize = 11
+        nameLbl.TextXAlignment = Enum.TextXAlignment.Left
+        nameLbl.TextTruncate = Enum.TextTruncate.AtEnd
+        nameLbl.Parent = rowF
+
+        local distLbl = Instance.new("TextLabel")
+        distLbl.Size = UDim2.fromOffset(58, 20)
+        distLbl.Position = UDim2.new(1, -63, 0, 0)
+        distLbl.BackgroundTransparency = 1
+        distLbl.Font = Enum.Font.GothamBold
+        distLbl.TextSize = 11
+        distLbl.TextXAlignment = Enum.TextXAlignment.Right
+        distLbl.Parent = rowF
+
+        radarState.rows[i] = {
+            frame = rowF,
+            bar = bar,
+            nameLbl = nameLbl,
+            distLbl = distLbl,
+        }
+    end
+
+    refreshRadarTheme()
+    return sg
+end
+
+local function updateRadarUI()
+    if not S.esp.playerRadar or not S.live or S.unloading then
+        if radarState.gui then
+            radarState.gui.Enabled = false
+        end
+        return
+    end
+
+    local sg = ensureRadarUI()
+    if not sg then return end
+    sg.Enabled = true
+
+    local myPos = getModelPosition(getChar())
+    if not myPos then
+        local cam = Workspace.CurrentCamera
+        myPos = cam and cam.CFrame.Position
+    end
+    if not myPos then return end
+
+    local maxRange = tonumber(S.esp.radarMaxRange) or 15000
+    local maxRows = math.clamp(math.floor(tonumber(S.esp.radarMaxRows) or 7), 1, RADAR_MAX_POOL)
+    local liveOnly = S.esp.radarLiveOnly == true
+    local myLv = tonumber(LocalPlayer:GetAttribute("Level")) or 0
+    local list = {}
+
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LocalPlayer and plr.Character then
+            local ch = plr.Character
+            local livePart = ch:FindFirstChild("HumanoidRootPart")
+                or ch:FindFirstChild("Head")
+                or ch:FindFirstChild("UpperTorso")
+                or ch:FindFirstChild("Torso")
+            local isLive = livePart ~= nil and livePart:IsA("BasePart")
+            if isLive or not liveOnly then
+                local pos = isLive and livePart.Position or getModelPosition(ch)
+                if pos and (isLive or pos.Magnitude > 2) then
+                    local delta = pos - myPos
+                    local dist = delta.Magnitude
+                    if dist <= maxRange then
+                        local lvl = tonumber(plr:GetAttribute("Level") or ch:GetAttribute("Level"))
+                        local hum = ch:FindFirstChildOfClass("Humanoid")
+                        local isKO = (hum and hum.Health <= 0) or ch:GetAttribute("ServerState") == "Unconscious"
+                        local isStaff = S.safety.alertedStaff[plr.UserId] == true
+                        local isPeer = lvl and myLv > 0 and lvl >= (myLv - 8)
+                        table.insert(list, {
+                            name = plr.Name,
+                            lvl = lvl,
+                            dist = dist,
+                            dy = delta.Y,
+                            isKO = isKO,
+                            isStaff = isStaff,
+                            isLive = isLive,
+                            isPeer = isPeer,
+                        })
+                    end
+                end
+            end
+        end
+    end
+
+    table.sort(list, function(a, b)
+        if a.isLive ~= b.isLive then
+            return a.isLive
+        end
+        return a.dist < b.dist
+    end)
+
+    local liveCount = 0
+    for _, it in ipairs(list) do
+        if it.isLive then liveCount = liveCount + 1 end
+    end
+    local shown = math.min(#list, maxRows)
+    radarState.countLbl.Text = string.format("%d live / %d", liveCount, #list)
+    radarState.emptyLbl.Visible = (shown == 0)
+
+    for i = 1, RADAR_MAX_POOL do
+        local row = radarState.rows[i]
+        local item = (i <= shown) and list[i] or nil
+        if item then
+            local col = item.isLive
+                and (item.isPeer and not item.isStaff and Color3.fromRGB(255, 208, 72) or getRadarColorForDist(item.dist, item.isStaff))
+                or Color3.fromRGB(115, 120, 130)
+            row.frame.Visible = true
+            row.bar.BackgroundColor3 = col
+            local tag = ""
+            if item.isStaff then
+                tag = "[STAFF] "
+            elseif not item.isLive then
+                tag = "[?] "
+            elseif item.isKO then
+                tag = "[KO] "
+            end
+            local lvTxt = item.lvl and string.format(" (Lv.%d)", item.lvl) or ""
+            row.nameLbl.Text = tag .. item.name .. lvTxt
+            row.nameLbl.TextColor3 = item.isStaff and Color3.fromRGB(255, 110, 120)
+                or (not item.isLive and Color3.fromRGB(135, 140, 150)
+                or (item.isPeer and Color3.fromRGB(255, 224, 120)
+                or ((S.library and S.library.Scheme and S.library.Scheme.FontColor) or Color3.fromRGB(228, 228, 232))))
+            local elev = (item.dy >= 28 and "↑") or (item.dy <= -28 and "↓") or ""
+            row.distLbl.Text = (item.isLive and "" or "~") .. formatRadarDist(item.dist) .. elev
+            row.distLbl.TextColor3 = col
+        else
+            row.frame.Visible = false
+        end
+    end
+
+    radarState.panel.Size = UDim2.fromOffset(234, 31 + math.max(1, shown) * 22 + 5)
+end
+
+spawnLoop("PlayerRadar", function()
+    if S.esp.playerRadar then
+        updateRadarUI()
+        task.wait(0.1)
+    else
+        if radarState.gui and radarState.gui.Enabled then
+            radarState.gui.Enabled = false
+        end
+        task.wait(0.3)
+    end
+end)
+
+S._radar.refreshTheme = refreshRadarTheme
+S._radar.destroy = destroyRadarUI
+S._radar.resetPos = resetRadarPosition
+S._radar.update = updateRadarUI
+end
+
+-- ============================================================================
+-- HAKI TRIAL & COOLDOWN HUD (FLOATING DRAGGABLE MINI-UI)
+-- ============================================================================
+S._hakiHud = {}
+do
+local HAKI_HUD_DEFAULT_POS = UDim2.new(1, -246, 0.34, -40)
+local hakiHudState = {
+    gui = nil,
+    panel = nil,
+    header = nil,
+    divider = nil,
+    title = nil,
+    dot = nil,
+    badgeLbl = nil,
+    stroke = nil,
+    trialRow = nil,
+    trialLeft = nil,
+    trialRight = nil,
+    rows = {},
+    hintLbl = nil,
+    customPos = nil,
+}
+local cachedClientDataHolder = nil
+local lastHakiSnapScanAt = 0
+
+local function getLiveHakiSnapshot()
+    if cachedClientDataHolder
+        and type(cachedClientDataHolder.ServerData) == "table"
+        and type(cachedClientDataHolder.ServerData.HakiUnlockProgression) == "table"
+    then
+        return cachedClientDataHolder.ServerData.HakiUnlockProgression
+    end
+
+    local now = os.clock()
+    if (now - lastHakiSnapScanAt) < 2.0 then
+        return nil
+    end
+    lastHakiSnapScanAt = now
+
+    if type(getgc) == "function" then
+        local fallback, fallbackUnix = nil, -1
+        for _, v in ipairs(getgc(true)) do
+            if type(v) == "table" then
+                local sd = rawget(v, "ServerData")
+                if type(sd) == "table" and type(rawget(sd, "HakiUnlockProgression")) == "table" then
+                    cachedClientDataHolder = v
+                    return sd.HakiUnlockProgression
+                end
+                if rawget(v, "Advancement") and rawget(v, "Training") then
+                    local su = tonumber(rawget(v, "ServerUnixTime")) or 0
+                    if su >= fallbackUnix then
+                        fallbackUnix = su
+                        fallback = v
+                    end
+                end
+            end
+        end
+        return fallback
+    end
+    return nil
+end
+
+local function formatHudCd(sec)
+    sec = math.max(0, math.floor(tonumber(sec) or 0))
+    local m = math.floor(sec / 60)
+    local s = sec % 60
+    return string.format("%02d:%02d", m, s)
+end
+
+local function getHudCooldownRemaining(entry)
+    if type(entry) ~= "table" then return 0 end
+    local untilT = tonumber(entry.CooldownUntil) or 0
+    if untilT > 0 then
+        local ok, srvNow = pcall(function() return Workspace:GetServerTimeNow() end)
+        if ok and type(srvNow) == "number" then
+            return math.max(0, math.floor(untilT - srvNow))
+        end
+    end
+    return math.max(0, math.floor(tonumber(entry.CooldownRemaining) or 0))
+end
+
+local function refreshHakiHudTheme()
+    if not hakiHudState.panel then return end
+    local sc = (S.library and S.library.Scheme) or {}
+    local bg = sc.BackgroundColor or Color3.fromRGB(19, 19, 21)
+    local surf = sc.SurfaceColor or Color3.fromRGB(25, 25, 28)
+    local mainC = sc.MainColor or Color3.fromRGB(32, 32, 36)
+    local out = sc.OutlineColor or Color3.fromRGB(54, 54, 58)
+    local fontC = sc.FontColor or Color3.fromRGB(228, 228, 232)
+    local muted = sc.MutedFontColor or Color3.fromRGB(140, 140, 146)
+    local accent = sc.AccentColor or Color3.fromRGB(186, 187, 192)
+
+    hakiHudState.panel.BackgroundColor3 = bg
+    hakiHudState.stroke.Color = out
+    hakiHudState.divider.BackgroundColor3 = out
+    hakiHudState.title.TextColor3 = fontC
+    hakiHudState.dot.BackgroundColor3 = accent
+    hakiHudState.hintLbl.TextColor3 = muted
+    for i, row in ipairs(hakiHudState.rows) do
+        row.frame.BackgroundColor3 = (i % 2 == 0) and mainC or surf
+        row.leftLbl.TextColor3 = fontC
+    end
+end
+
+local function destroyHakiHudUI()
+    if hakiHudState.gui then
+        pcall(function() hakiHudState.gui:Destroy() end)
+    end
+    hakiHudState.gui = nil
+    hakiHudState.panel = nil
+    hakiHudState.header = nil
+    hakiHudState.divider = nil
+    hakiHudState.title = nil
+    hakiHudState.dot = nil
+    hakiHudState.badgeLbl = nil
+    hakiHudState.stroke = nil
+    hakiHudState.trialRow = nil
+    hakiHudState.trialLeft = nil
+    hakiHudState.trialRight = nil
+    hakiHudState.hintLbl = nil
+    table.clear(hakiHudState.rows)
+end
+
+local function resetHakiHudPosition()
+    hakiHudState.customPos = HAKI_HUD_DEFAULT_POS
+    if hakiHudState.panel then
+        hakiHudState.panel.Position = HAKI_HUD_DEFAULT_POS
+    end
+end
+
+local function ensureHakiHudUI()
+    if hakiHudState.gui and hakiHudState.gui.Parent then
+        return hakiHudState.gui
+    end
+    destroyHakiHudUI()
+
+    local parentGui
+    if type(gethui) == "function" then
+        pcall(function() parentGui = gethui() end)
+    end
+    if not parentGui then
+        pcall(function() parentGui = game:GetService("CoreGui") end)
+    end
+    if not parentGui then
+        parentGui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+    end
+    if not parentGui then return nil end
+
+    for _, child in ipairs(parentGui:GetChildren()) do
+        if child:IsA("ScreenGui") and child.Name == "BeverlyHakiHudGui" then
+            pcall(function() child:Destroy() end)
+        end
+    end
+
+    local sg = Instance.new("ScreenGui")
+    sg.Name = "BeverlyHakiHudGui"
+    sg.ResetOnSpawn = false
+    sg.IgnoreGuiInset = true
+    sg.DisplayOrder = 15
+    sg.Enabled = false
+    sg.Parent = parentGui
+
+    local panel = Instance.new("Frame")
+    panel.Name = "HakiHudPanel"
+    panel.Size = UDim2.fromOffset(234, 118)
+    panel.Position = hakiHudState.customPos or HAKI_HUD_DEFAULT_POS
+    panel.BackgroundTransparency = 0.08
+    panel.BorderSizePixel = 0
+    panel.ClipsDescendants = true
+    panel.Parent = sg
+
+    local corner = Instance.new("UICorner")
+    corner.CornerRadius = UDim.new(0, 8)
+    corner.Parent = panel
+
+    local stroke = Instance.new("UIStroke")
+    stroke.Thickness = 1
+    stroke.Transparency = 0.2
+    stroke.Parent = panel
+
+    local header = Instance.new("Frame")
+    header.Name = "Header"
+    header.Size = UDim2.new(1, 0, 0, 26)
+    header.BackgroundTransparency = 1
+    header.Active = true
+    header.Parent = panel
+
+    local dot = Instance.new("Frame")
+    dot.Size = UDim2.fromOffset(6, 6)
+    dot.Position = UDim2.new(0, 10, 0.5, -3)
+    dot.BorderSizePixel = 0
+    dot.Parent = header
+    local dotCorner = Instance.new("UICorner")
+    dotCorner.CornerRadius = UDim.new(1, 0)
+    dotCorner.Parent = dot
+
+    local title = Instance.new("TextLabel")
+    title.Size = UDim2.new(1, -96, 1, 0)
+    title.Position = UDim2.fromOffset(22, 0)
+    title.BackgroundTransparency = 1
+    title.Font = Enum.Font.GothamBold
+    title.TextSize = 11
+    title.TextXAlignment = Enum.TextXAlignment.Left
+    title.Text = "HAKI TRIAL HUD"
+    title.Parent = header
+
+    local badgeLbl = Instance.new("TextLabel")
+    badgeLbl.Size = UDim2.fromOffset(72, 26)
+    badgeLbl.Position = UDim2.new(1, -80, 0, 0)
+    badgeLbl.BackgroundTransparency = 1
+    badgeLbl.Font = Enum.Font.GothamBold
+    badgeLbl.TextSize = 10
+    badgeLbl.TextXAlignment = Enum.TextXAlignment.Right
+    badgeLbl.Text = "STANDBY"
+    badgeLbl.Parent = header
+
+    local divider = Instance.new("Frame")
+    divider.Size = UDim2.new(1, -16, 0, 1)
+    divider.Position = UDim2.fromOffset(8, 26)
+    divider.BorderSizePixel = 0
+    divider.BackgroundTransparency = 0.35
+    divider.Parent = panel
+
+    -- Active trial highlight row
+    local trialRow = Instance.new("Frame")
+    trialRow.Size = UDim2.new(1, -12, 0, 20)
+    trialRow.Position = UDim2.fromOffset(6, 31)
+    trialRow.BackgroundColor3 = Color3.fromRGB(68, 46, 22)
+    trialRow.BackgroundTransparency = 0.15
+    trialRow.BorderSizePixel = 0
+    trialRow.Visible = false
+    trialRow.Parent = panel
+    local trc = Instance.new("UICorner")
+    trc.CornerRadius = UDim.new(0, 4)
+    trc.Parent = trialRow
+
+    local trialLeft = Instance.new("TextLabel")
+    trialLeft.Size = UDim2.new(0.55, 0, 1, 0)
+    trialLeft.Position = UDim2.fromOffset(7, 0)
+    trialLeft.BackgroundTransparency = 1
+    trialLeft.Font = Enum.Font.GothamBold
+    trialLeft.TextSize = 11
+    trialLeft.TextXAlignment = Enum.TextXAlignment.Left
+    trialLeft.TextColor3 = Color3.fromRGB(255, 214, 102)
+    trialLeft.Parent = trialRow
+
+    local trialRight = Instance.new("TextLabel")
+    trialRight.Size = UDim2.new(0.45, -7, 1, 0)
+    trialRight.Position = UDim2.new(0.55, 0, 0, 0)
+    trialRight.BackgroundTransparency = 1
+    trialRight.Font = Enum.Font.GothamBold
+    trialRight.TextSize = 11
+    trialRight.TextXAlignment = Enum.TextXAlignment.Right
+    trialRight.TextColor3 = Color3.fromRGB(255, 238, 175)
+    trialRight.Parent = trialRow
+
+    local dragging = false
+    local dragStart, startPos
+    header.InputBegan:Connect(function(inp)
+        if inp.UserInputType == Enum.UserInputType.MouseButton1 or inp.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            dragStart = inp.Position
+            startPos = panel.Position
+        end
+    end)
+    addConn(UserInputService.InputChanged:Connect(function(inp)
+        if dragging and (inp.UserInputType == Enum.UserInputType.MouseMovement or inp.UserInputType == Enum.UserInputType.Touch) then
+            local delta = inp.Position - dragStart
+            local newPos = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+            panel.Position = newPos
+            hakiHudState.customPos = newPos
+        end
+    end))
+    addConn(UserInputService.InputEnded:Connect(function(inp)
+        if inp.UserInputType == Enum.UserInputType.MouseButton1 or inp.UserInputType == Enum.UserInputType.Touch then
+            dragging = false
+        end
+    end))
+
+    hakiHudState.gui = sg
+    hakiHudState.panel = panel
+    hakiHudState.header = header
+    hakiHudState.divider = divider
+    hakiHudState.title = title
+    hakiHudState.dot = dot
+    hakiHudState.badgeLbl = badgeLbl
+    hakiHudState.stroke = stroke
+    hakiHudState.trialRow = trialRow
+    hakiHudState.trialLeft = trialLeft
+    hakiHudState.trialRight = trialRight
+
+    for i = 1, 3 do
+        local rowF = Instance.new("Frame")
+        rowF.Name = "HakiRow" .. i
+        rowF.Size = UDim2.new(1, -12, 0, 20)
+        rowF.Position = UDim2.fromOffset(6, 31 + (i - 1) * 22)
+        rowF.BackgroundTransparency = 0.25
+        rowF.BorderSizePixel = 0
+        rowF.Parent = panel
+
+        local rc = Instance.new("UICorner")
+        rc.CornerRadius = UDim.new(0, 4)
+        rc.Parent = rowF
+
+        local bar = Instance.new("Frame")
+        bar.Size = UDim2.fromOffset(3, 12)
+        bar.Position = UDim2.new(0, 4, 0.5, -6)
+        bar.BorderSizePixel = 0
+        bar.Parent = rowF
+        local bc = Instance.new("UICorner")
+        bc.CornerRadius = UDim.new(1, 0)
+        bc.Parent = bar
+
+        local leftLbl = Instance.new("TextLabel")
+        leftLbl.Size = UDim2.new(1, -86, 1, 0)
+        leftLbl.Position = UDim2.fromOffset(12, 0)
+        leftLbl.BackgroundTransparency = 1
+        leftLbl.Font = Enum.Font.GothamMedium
+        leftLbl.TextSize = 11
+        leftLbl.TextXAlignment = Enum.TextXAlignment.Left
+        leftLbl.TextTruncate = Enum.TextTruncate.AtEnd
+        leftLbl.Parent = rowF
+
+        local rightLbl = Instance.new("TextLabel")
+        rightLbl.Size = UDim2.fromOffset(70, 20)
+        rightLbl.Position = UDim2.new(1, -75, 0, 0)
+        rightLbl.BackgroundTransparency = 1
+        rightLbl.Font = Enum.Font.GothamBold
+        rightLbl.TextSize = 11
+        rightLbl.TextXAlignment = Enum.TextXAlignment.Right
+        rightLbl.Parent = rowF
+
+        hakiHudState.rows[i] = {
+            frame = rowF,
+            bar = bar,
+            leftLbl = leftLbl,
+            rightLbl = rightLbl,
+        }
+    end
+
+    local hintLbl = Instance.new("TextLabel")
+    hintLbl.Size = UDim2.new(1, -16, 0, 16)
+    hintLbl.Position = UDim2.fromOffset(8, 98)
+    hintLbl.BackgroundTransparency = 1
+    hintLbl.Font = Enum.Font.Gotham
+    hintLbl.TextSize = 10
+    hintLbl.TextXAlignment = Enum.TextXAlignment.Left
+    hintLbl.TextTruncate = Enum.TextTruncate.AtEnd
+    hintLbl.Text = "Buso: H + M1->M2 | Obs: G (Spot Dodge)"
+    hintLbl.Parent = panel
+    hakiHudState.hintLbl = hintLbl
+
+    refreshHakiHudTheme()
+    return sg
+end
+
+local function formatAdvRow(label, entry)
+    if type(entry) ~= "table" then
+        return label, "-", Color3.fromRGB(165, 170, 180)
+    end
+    local clears = tonumber(entry.Clears) or 0
+    local stages = tonumber(entry.StageCount) or 3
+    local expInto = math.floor(tonumber(entry.ExperienceIntoStage) or 0)
+    local expStage = math.max(1, math.floor(tonumber(entry.ExperiencePerStage) or 150))
+    if entry.Unlocked == true then
+        return string.format("%s (%d/%d)", label, clears, stages), "UNLOCKED", Color3.fromRGB(110, 235, 145)
+    end
+    local cd = getHudCooldownRemaining(entry)
+    local leftTxt = string.format("%s %d/%d (%d/%d)", label, clears, stages, expInto, expStage)
+    if cd > 0 then
+        return leftTxt, "CD " .. formatHudCd(cd), Color3.fromRGB(255, 118, 98)
+    elseif entry.Armed == true then
+        return leftTxt, "ARMED!", Color3.fromRGB(255, 214, 92)
+    elseif expInto >= expStage then
+        return leftTxt, "READY", Color3.fromRGB(115, 215, 255)
+    end
+    return leftTxt, string.format("%d%%", math.floor((expInto / expStage) * 100)), Color3.fromRGB(165, 170, 180)
+end
+
+local function updateHakiHudUI()
+    if not S.haki.trialHud or not S.live or S.unloading then
+        if hakiHudState.gui then
+            hakiHudState.gui.Enabled = false
+        end
+        return
+    end
+    local sg = ensureHakiHudUI()
+    if not sg then return end
+    sg.Enabled = true
+
+    local snap = getLiveHakiSnapshot()
+    local adv = snap and snap.Advancement
+    local active = snap and snap.ActiveTrial
+    local hasActive = type(active) == "table" and type(active.HakiType) == "string"
+
+    local yOff = 31
+    if hasActive then
+        hakiHudState.trialRow.Visible = true
+        hakiHudState.trialRow.Position = UDim2.fromOffset(6, yOff)
+        local succ = math.floor(tonumber(active.Successes) or 0)
+        local req = math.max(1, math.floor(tonumber(active.RequiredSuccesses) or 5))
+        local dmg = math.floor(tonumber(active.DamageTaken) or 0)
+        local allow = math.max(1, math.floor(tonumber(active.DamageAllowance) or 1))
+        local rem = 0
+        if tonumber(active.EndsAt) then
+            local ok, srvNow = pcall(function() return Workspace:GetServerTimeNow() end)
+            if ok and type(srvNow) == "number" then
+                rem = math.max(0, math.floor(tonumber(active.EndsAt) - srvNow))
+            end
+        end
+        hakiHudState.trialLeft.Text = string.format("TRIAL: %s %d/%d", tostring(active.HakiType), succ, req)
+        hakiHudState.trialRight.Text = string.format("Hit %d/%d | %ds", dmg, allow, rem)
+        hakiHudState.badgeLbl.Text = "IN TRIAL"
+        hakiHudState.badgeLbl.TextColor3 = Color3.fromRGB(255, 214, 92)
+        if active.HakiType == "Observation" then
+            hakiHudState.hintLbl.Text = "Do: Spot Dodge (G) or Future Sight!"
+        elseif active.HakiType == "Armament" then
+            hakiHudState.hintLbl.Text = "Do: Harden (H) + M1 -> M2 (Emission)"
+        else
+            hakiHudState.hintLbl.Text = "Do: Conqueror (K) on foes!"
+        end
+        yOff = yOff + 22
+    else
+        hakiHudState.trialRow.Visible = false
+        hakiHudState.hintLbl.Text = "Buso: H + M1->M2 | Obs: G (Spot Dodge)"
+    end
+
+    local armL, armR, armC = formatAdvRow("Buso", adv and adv.Armament)
+    local obsL, obsR, obsC = formatAdvRow("Obs", adv and adv.Observation)
+    local conqEntry = (adv and adv.Conqueror) or (snap and snap.Conqueror)
+    local conqL, conqR, conqC
+    if type(conqEntry) == "table" then
+        conqL, conqR, conqC = formatAdvRow("Conq", conqEntry)
+    else
+        conqL, conqR, conqC = "Conqueror", "LOCKED", Color3.fromRGB(145, 150, 160)
+    end
+
+    local entries = {
+        { armL, armR, armC },
+        { obsL, obsR, obsC },
+        { conqL, conqR, conqC },
+    }
+    for i = 1, 3 do
+        local row = hakiHudState.rows[i]
+        row.frame.Position = UDim2.fromOffset(6, yOff + (i - 1) * 22)
+        row.leftLbl.Text = entries[i][1]
+        row.rightLbl.Text = entries[i][2]
+        row.rightLbl.TextColor3 = entries[i][3]
+        row.bar.BackgroundColor3 = entries[i][3]
+    end
+
+    if not hasActive then
+        local armCd = adv and adv.Armament and getHudCooldownRemaining(adv.Armament) or 0
+        local obsCd = adv and adv.Observation and getHudCooldownRemaining(adv.Observation) or 0
+        if (adv and adv.Armament and adv.Armament.Armed and armCd == 0) or (adv and adv.Observation and adv.Observation.Armed and obsCd == 0) then
+            hakiHudState.badgeLbl.Text = "ARMED"
+            hakiHudState.badgeLbl.TextColor3 = Color3.fromRGB(255, 214, 92)
+        elseif armCd > 0 or obsCd > 0 then
+            hakiHudState.badgeLbl.Text = "COOLDOWN"
+            hakiHudState.badgeLbl.TextColor3 = Color3.fromRGB(255, 118, 98)
+        else
+            hakiHudState.badgeLbl.Text = "GRIND"
+            hakiHudState.badgeLbl.TextColor3 = Color3.fromRGB(165, 170, 180)
+        end
+    end
+
+    local hintY = yOff + 67
+    hakiHudState.hintLbl.Position = UDim2.fromOffset(8, hintY)
+    hakiHudState.panel.Size = UDim2.fromOffset(234, hintY + 18)
+end
+
+spawnLoop("HakiTrialHud", function()
+    if S.haki.trialHud then
+        updateHakiHudUI()
+        task.wait(0.4)
+    else
+        if hakiHudState.gui and hakiHudState.gui.Enabled then
+            hakiHudState.gui.Enabled = false
+        end
+        task.wait(0.45)
+    end
+end)
+
+S._hakiHud.refreshTheme = refreshHakiHudTheme
+S._hakiHud.destroy = destroyHakiHudUI
+S._hakiHud.resetPos = resetHakiHudPosition
+S._hakiHud.update = updateHakiHudUI
+S._hakiHud.getSnapshot = getLiveHakiSnapshot
+end
+
+-- ============================================================================
+-- UNLOAD HANDLER
+-- ============================================================================
+function API.Unload()
+    if S.unloading then return end
+    S.unloading = true
+    S.live = false
+    S.farm.enabled = false
+    S.farm.autoBoss = false
+    S.story.enabled = false
+    if S._story and S._story.reset then S._story.reset(false) end
+    S.mission.enabled = false
+    S.outpost.enabled = false
+    S.ship.enabled = false
+    S.islandBoss.enabled = false
+    if S._ship and S._ship.resetHelm then S._ship.resetHelm() end
+    S.fish.enabled = false
+    S.haki.autoObsTrial = false
+    S.haki.autoEmission = false
+    S.world.autoHopLoot = false
+    S.world.dealerScanning = false
+    S.quest.autoQuest = false
+    S.movement.flyEnabled = false
+    S.movement.walkSpeedEnabled = false
+    S.movement.jumpHeightEnabled = false
+    S.movement.noclip = false
+    S.movement.instantPrompts = false
+    pcall(restoreCollisions)
+    do
+        local c = getChar()
+        local h = getHum(c)
+        if c and h then
+            h.WalkSpeed = tonumber(c:GetAttribute("BaseWalkSpeed")) or 16
+            h.JumpHeight = tonumber(c:GetAttribute("BaseJumpHeight")) or 7.2
+        end
+    end
+    pcall(refreshAllPrompts)
+    pcall(setFullBrightState, false)
+    pcall(S._radar.destroy)
+    S.esp.playerRadar = false
+    pcall(S._hakiHud.destroy)
+    S.haki.trialHud = false
+    if S._fruitNotifier and S._fruitNotifier.destroy then pcall(S._fruitNotifier.destroy) end
+    S.farm.healingNow = false
+    releaseUnderHoldSafely(outpostSavedReturnCF or hopSavedReturnCF)
+    outpostSavedReturnCF = nil
+    hopSavedReturnCF = nil
+    cancelMove()
+    cleanupFly()
+    clearESP()
+
+    -- Restore QTE hooks
+    for QTE, orig in pairs(S.hookedQTE) do
+        if type(QTE) == "table" then
+            pcall(function()
+                if orig.indicator then QTE.indicator = orig.indicator end
+                if orig.new then QTE.new = orig.new end
+            end)
+        end
+        S.hookedQTE[QTE] = nil
+    end
+
+    -- Restore CharacterEffects hooks
+    if S.hookedCE and type(S.hookedCE.mod) == "table" and type(S.hookedCE.orig) == "table" then
+        for name, origFn in pairs(S.hookedCE.orig) do
+            pcall(function() S.hookedCE.mod[name] = origFn end)
+        end
+        S.hookedCE = nil
+    end
+
+    -- Restore Dialogue hook
+    if S.hookedDialogue and type(S.hookedDialogue.mod) == "table" and S.hookedDialogue.orig then
+        pcall(function() S.hookedDialogue.mod.DisplayCurrentDialogue = S.hookedDialogue.orig end)
+        S.hookedDialogue = nil
+    end
+
+    for _, conn in ipairs(S.connections) do
+        pcall(function() conn:Disconnect() end)
+    end
+    table.clear(S.connections)
+
+    for _, co in ipairs(S.tasks) do
+        if co ~= coroutine.running() then
+            pcall(task.cancel, co)
+        end
+    end
+    table.clear(S.tasks)
+
+    if S.library then
+        pcall(function() S.library:Unload() end)
+        pcall(function()
+            if S.library.ScreenGui then
+                S.library.ScreenGui:Destroy()
+            end
+        end)
+    end
+end
+
+-- ============================================================================
+-- BEVERLYLIB UI BUILDER (v2.0.0 CLEAN SEPARATED SIDEBAR ARCHITECTURE)
+-- ============================================================================
+local function buildUI()
+    -- Destroy any lingering duplicate hub ScreenGui from previous executions
+    for _, root in ipairs({ type(gethui) == "function" and gethui() or nil, CoreGui }) do
+        if root then
+            for _, child in ipairs(root:GetChildren()) do
+                if child:IsA("ScreenGui") and (child:GetAttribute("BeverlyHubOwner") == "FourBlues" or child.Name == "Obsidian") then
+                    pcall(function() child:Destroy() end)
+                end
+            end
+        end
+    end
+
+    local library = libraryLoader()
+    restoreExecutorContext()
+    S.library = library
+
+    if library.ScreenGui then
+        library.ScreenGui.Enabled = true
+        library.ScreenGui:SetAttribute("BeverlyHubOwner", "FourBlues")
+    end
+
+    local function applyTheme(themeName)
+        local chosen = UI_THEMES[themeName] and themeName or DEFAULT_UI_THEME
+        local preset = UI_THEMES[chosen]
+        S.uiPrefs.theme = chosen
+        library.IsLightTheme = preset.light == true
+        for k, col in pairs(preset.palette) do
+            library.Scheme[k] = col
+        end
+        pcall(function() library:UpdateColorsUsingRegistry() end)
+        pcall(S._radar.refreshTheme)
+        pcall(S._hakiHud.refreshTheme)
+    end
+    applyTheme(S.uiPrefs.theme)
+
+    local function resolveHakiTrainerPos(islandName, trainerName, fallbackVec)
+        local regions = Workspace:FindFirstChild("Map") and Workspace.Map:FindFirstChild("Regions")
+        local r = regions and regions:FindFirstChild(islandName)
+        local pp = r and r:FindFirstChild("ProximityPrompts")
+        local hf = pp and pp:FindFirstChild("Haki")
+        local t = hf and hf:FindFirstChild(trainerName)
+        local p = t and getModelPosition(t)
+        return p or fallbackVec
+    end
+
+    local function findStreamedFruitDealer()
+        local regions = Workspace:FindFirstChild("Map") and Workspace.Map:FindFirstChild("Regions")
+        if regions then
+            for _, r in ipairs(regions:GetChildren()) do
+                local pp = r:FindFirstChild("ProximityPrompts")
+                if pp then
+                    local stores = pp:FindFirstChild("Stores")
+                    if stores then
+                        local fd = stores:FindFirstChild("FruitDealer")
+                        if fd then
+                            local pos = getModelPosition(fd)
+                            if pos then return pos, r.Name, fd end
+                        end
+                    end
+                    for _, d in ipairs(pp:GetDescendants()) do
+                        if d:IsA("Model") then
+                            local nl = d.Name:lower()
+                            local dn = tostring(d:GetAttribute("DialogueDisplayName") or d:GetAttribute("DisplayName") or ""):lower()
+                            if nl == "fruitdealer" or nl:find("dorran", 1, true) or dn:find("dorran", 1, true) then
+                                local pos = getModelPosition(d)
+                                if pos then return pos, r.Name, d end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        local eff = Workspace:FindFirstChild("Effects")
+        local efd = eff and eff:FindFirstChild("FruitDealer")
+        if efd then
+            local pos = getModelPosition(efd)
+            if pos and pos.Magnitude > 1 then return pos, "Live", efd end
+        end
+        return nil, nil, nil
+    end
+
+    local function landFacingDealer(pos, mdl, regionName)
+        local char = getChar()
+        local cf = mdl and mdl.GetPivot and select(2, pcall(mdl.GetPivot, mdl)) or nil
+        local dest = (typeof(cf) == "CFrame") and (cf.Position + cf.LookVector * 5 + Vector3.new(0, 3, 0)) or (pos + Vector3.new(0, 3, 4))
+        local params = RaycastParams.new()
+        params.FilterType = Enum.RaycastFilterType.Exclude
+        params.FilterDescendantsInstances = char and { char } or {}
+        local res = Workspace:Raycast(dest + Vector3.new(0, 20, 0), Vector3.new(0, -80, 0), params)
+        if res and res.Instance and res.Instance:IsA("BasePart") and res.Instance.CanCollide and res.Instance.Name ~= "Water" then
+            dest = Vector3.new(dest.X, res.Position.Y + 3.2, dest.Z)
+        end
+        local finalCF = CFrame.lookAt(dest, Vector3.new(pos.X, dest.Y, pos.Z))
+        releaseUnderHoldSafely(finalCF)
+        S.world.lastDealerPos = pos
+        S.world.lastDealerRegion = regionName
+        S.world.lastDealerSeenAt = os.clock()
+        library:Notify("Found Dorran Pith on " .. tostring(regionName) .. "!", 4)
+        pcall(function()
+            local sm = require(LocalPlayer.PlayerGui.MainGui.Store)
+            if sm and type(sm.Open) == "function" then sm.Open("FruitDealer") end
+        end)
+    end
+
+    -- Live Watcher: alert immediately whenever Dorran Pith streams in near you!
+    do
+        local lastDealerAlertAt = 0
+        local function onPossibleDealer(inst)
+            if not S.live or S.unloading or not inst then return end
+            local nl = inst.Name:lower()
+            local dn = tostring(inst:GetAttribute("DialogueDisplayName") or inst:GetAttribute("DisplayName") or ""):lower()
+            if nl == "fruitdealer" or nl:find("dorran", 1, true) or dn:find("dorran", 1, true) then
+                task.defer(function()
+                    if not inst.Parent then return end
+                    local pos = getModelPosition(inst)
+                    if not pos then return end
+                    local regName = "Unknown"
+                    local cur = inst.Parent
+                    local regions = Workspace:FindFirstChild("Map") and Workspace.Map:FindFirstChild("Regions")
+                    while cur and cur ~= Workspace do
+                        if cur.Parent == regions then regName = cur.Name; break end
+                        cur = cur.Parent
+                    end
+                    S.world.lastDealerPos = pos
+                    S.world.lastDealerRegion = regName
+                    S.world.lastDealerSeenAt = os.clock()
+                    local now = os.clock()
+                    if now - lastDealerAlertAt >= 20 then
+                        lastDealerAlertAt = now
+                        library:Notify("Dorran Pith (Fruit Dealer) spotted on " .. tostring(regName) .. "! Click TP -> Fruit Dealer.", 6)
+                    end
+                end)
+            end
+        end
+        local regions = Workspace:FindFirstChild("Map") and Workspace.Map:FindFirstChild("Regions")
+        if regions then addConn(regions.DescendantAdded:Connect(onPossibleDealer)) end
+        local eff = Workspace:FindFirstChild("Effects")
+        if eff then addConn(eff.ChildAdded:Connect(onPossibleDealer)) end
+    end
+
+    local function findAndTPToFruitDealer()
+        if S.world.dealerScanning then
+            S.world.dealerScanning = false
+            library:Notify("Stopped Fruit Dealer scan.", 2)
+            return
+        end
+
+        local pos, regionName, mdl = findStreamedFruitDealer()
+        if pos then
+            landFacingDealer(pos, mdl, regionName)
+            return
+        end
+
+        S.world.dealerScanning = true
+        local hrp = getHRP()
+        local savedCF = hrp and hrp.CFrame or nil
+
+        -- Check recently spotted spot first if within 90s
+        if S.world.lastDealerPos and (os.clock() - (S.world.lastDealerSeenAt or 0)) <= 90 then
+            setUnderHold(CFrame.new(S.world.lastDealerPos + Vector3.new(0, 12, 0)))
+            task.wait(0.8)
+            pos, regionName, mdl = findStreamedFruitDealer()
+            if pos then
+                S.world.dealerScanning = false
+                landFacingDealer(pos, mdl, regionName)
+                return
+            end
+        end
+
+        -- Build padded shoreline grid (+500 studs outside NPC bounds so outer "quiet shores" are never blind spots!)
+        local grid = {}
+        local regions = Workspace:FindFirstChild("Map") and Workspace.Map:FindFirstChild("Regions")
+        local order = { "Goa Kingdom", "Shells Town", "Loguetown", "Arlong Park", "Alabasta", "Skypiea", "Thriller Bark", "Marrow Island", "Marine Outpost", "Armament Island", "Observation Island", "Goa Forest" }
+        local regMap = {}
+        if regions then
+            for _, r in ipairs(regions:GetChildren()) do regMap[r.Name] = r end
+        end
+        for _, rName in ipairs(order) do
+            local r = regMap[rName]
+            local pp = r and r:FindFirstChild("ProximityPrompts")
+            local minX, maxX, minZ, maxZ, sumY, cnt = math.huge, -math.huge, math.huge, -math.huge, 0, 0
+            if pp then
+                for _, m in ipairs(pp:GetDescendants()) do
+                    if m:IsA("Model") and m.PrimaryPart then
+                        local p = m.PrimaryPart.Position
+                        minX, maxX = math.min(minX, p.X), math.max(maxX, p.X)
+                        minZ, maxZ = math.min(minZ, p.Z), math.max(maxZ, p.Z)
+                        sumY = sumY + p.Y
+                        cnt = cnt + 1
+                    end
+                end
+            end
+            if cnt > 0 then
+                -- Pad +500 studs outward to cover quiet shores around each island!
+                local pad = (rName == "Goa Forest" or rName == "Marine Outpost") and 250 or 500
+                minX, maxX = minX - pad, maxX + pad
+                minZ, maxZ = minZ - pad, maxZ + pad
+                local avgY = (rName == "Skypiea") and 4680 or math.max(35, (sumY / cnt) + 25)
+                local stepX = math.max(750, (maxX - minX) / 3)
+                local stepZ = math.max(750, (maxZ - minZ) / 3)
+                local nx = math.max(1, math.min(4, math.ceil((maxX - minX) / stepX) + 1))
+                local nz = math.max(1, math.min(4, math.ceil((maxZ - minZ) / stepZ) + 1))
+                for ix = 0, nx - 1 do
+                    local x = (nx == 1) and ((minX + maxX) / 2) or (minX + (maxX - minX) * (ix / (nx - 1)))
+                    for iz = 0, nz - 1 do
+                        local z = (nz == 1) and ((minZ + maxZ) / 2) or (minZ + (maxZ - minZ) * (iz / (nz - 1)))
+                        table.insert(grid, { name = rName, pos = Vector3.new(x, avgY, z) })
+                    end
+                end
+            end
+        end
+
+        library:Notify(string.format("Scanning %d shoreline & island points for Dorran Pith (click again to cancel)...", #grid), 3.5)
+
+        for _, cell in ipairs(grid) do
+            if not S.live or S.unloading or not S.world.dealerScanning then break end
+            setUnderHold(CFrame.new(cell.pos))
+            local t0 = os.clock()
+            while os.clock() - t0 < 0.85 do
+                if not S.live or S.unloading or not S.world.dealerScanning then break end
+                pos, regionName, mdl = findStreamedFruitDealer()
+                if pos then break end
+                task.wait(0.16)
+            end
+            if pos then break end
+        end
+
+        S.world.dealerScanning = false
+        if pos then
+            landFacingDealer(pos, mdl, regionName)
+        else
+            releaseUnderHoldSafely(savedCF)
+            library:Notify("Dorran Pith not currently landed on any shore (roaming / between stops).", 4)
+        end
+    end
+
+    local function getActiveStatusLine()
+        if S.farm.healingNow then
+            return "Heal In Sky..."
+        elseif S.ship.enabled then
+            return "Ship: " .. tostring(S.ship.status)
+        elseif S.islandBoss.enabled then
+            return "Island Boss: " .. tostring(S.islandBoss.status)
+        elseif S.fish.enabled then
+            return "Fish: " .. tostring(S.fish.status)
+        elseif S.outpost.enabled then
+            return "Outpost: " .. tostring(S.outpost.status)
+        elseif S.story.enabled then
+            return "Story: " .. tostring(S.story.status)
+        elseif S.mission.enabled then
+            return "Mission: " .. tostring(S.mission.status)
+        elseif S.world.autoHopLoot then
+            return "Loot: " .. tostring(S.world.hopStatus)
+        elseif S.farm.autoBoss then
+            return "Boss: " .. tostring(S.farm.specificBoss)
+        elseif S.farm.enabled then
+            return "Farm: " .. tostring(S.farm.mode)
+        end
+        return "Idle"
+    end
+
+    local function syncWindowStatus()
+        pcall(function()
+            local line = getActiveStatusLine()
+            S.window:SetScriptStatus(line ~= "Idle" and "Running" or "Idle", line ~= "Idle" and line or "Ready")
+        end)
+    end
+
+    local window = library:CreateWindow({
+        Title = "Beverly Hub",
+        Version = "THE FOUR BLUES v" .. S.version,
+        TabLayout = "Side",
+        Username = true,
+        AdaptiveColumns = true,
+        ScriptStatus = true,
+        ScriptHeartbeatTimeout = 12,
+        GlobalSearch = true,
+        Badge = "v" .. S.version,
+        Footer = "",
+        FooterLeft = "RightShift: Menu   Ctrl+K: Search",
+        FooterRight = "v" .. S.version,
+        Size = UDim2.fromOffset(780, 515),
+        Center = true,
+        AutoShow = true,
+        CornerRadius = 10,
+        ToggleButtonIcon = "layout-grid",
+        Resizable = true,
+        NotifySide = "Right",
+        ToggleKeybind = Enum.KeyCode.RightShift,
+    })
+    S.window = window
+    syncWindowStatus()
+
+    local function stopAllAutomations()
+        API.StopAllAutomations("All automation stopped")
+        syncWindowStatus()
+    end
+
+    -- ========================================================================
+    -- SIDEBAR CATEGORIES (CLEAN SINGLE-PURPOSE TABS)
+    -- ========================================================================
+    S._factionUI = {}
+    local catFarm = window:AddCategory("Auto Farm")
+    do
+        local factionTab = catFarm:AddTab("Faction Mode", "shield", "Pirate / Marine mode switcher, rank & Haki gate tracker, arrest & requisition tools")
+        local facLeft = factionTab:AddGroupbox({ Side = "Left", Name = "Faction Mode & Progress", IconName = "compass" })
+        S._factionUI.header = facLeft:AddLabel("Mode: Auto | Account: - | Tags: 0", true)
+        facLeft:AddDropdown("FBFactionMode", {
+            Text = "Active Script Mode",
+            Values = { "Auto (Detect)", "Marine", "Pirate" },
+            Default = S.faction.mode,
+            Tooltip = "Auto detects your account faction. Switch manually to Marine or Pirate mode anytime.",
+            Callback = function(v)
+                S.faction.mode = v
+                local resolved = S._faction.getActiveMode()
+                if resolved == "Marine" and S._faction.getActual() == "Marine" then
+                    S._faction.syncTakedownSetting(S.faction.marineTakedownJail)
+                end
+                currentFarmTarget = nil
+                syncWindowStatus()
+            end,
+        })
+        facLeft:AddButton("Marine Mode", function()
+            API.ApplyFactionPreset("Marine")
+        end):AddButton("Pirate Mode", function()
+            API.ApplyFactionPreset("Pirate")
+        end)
+        facLeft:AddButton("Auto-Detect Account Faction", function()
+            API.ApplyFactionPreset("Auto (Detect)")
+        end)
+        facLeft:AddDivider("Live Faction Tracker")
+        S._factionUI.prog = facLeft:AddLabel("Loading faction telemetry...", true)
+        S._factionUI.hakiGate = facLeft:AddLabel("Haki Gate: -", true)
+
+        local marineRight = factionTab:AddGroupbox({ Side = "Right", Name = "Marine Mode Controls", IconName = "shield-check" })
+        marineRight:AddToggle("FBMarineSkipFriendly", {
+            Text = "Skip Friendly Marine NPCs",
+            Default = true,
+            Tooltip = "In Marine Mode, skips NPCs tagged Faction = Marine (patrols/guards) in Auto Farm, Story & Ship fallback scans.",
+            Callback = function(v)
+                S.faction.skipFriendlyMarineMobs = v
+                currentFarmTarget = nil
+            end,
+        })
+        marineRight:AddToggle("FBMarinePrioPirate", {
+            Text = "Prioritize Pirate NPCs",
+            Default = true,
+            Tooltip = "Gives Pirate NPCs targeting priority in Auto Farm to speed up Pirate NPC Eliminations for Marine promotions.",
+            Callback = function(v)
+                S.faction.prioritizePirateMobs = v
+                currentFarmTarget = nil
+            end,
+        })
+        marineRight:AddToggle("FBMarineMisconductGuard", {
+            Text = "Misconduct Guard (Clean Record)",
+            Default = true,
+            Tooltip = "Blocks Auto-Execute/Grip on friendly Marine players (-1,500 Merit) and low-level players (-750 Merit).",
+            Callback = function(v) S.faction.marineMisconductGuard = v end,
+        })
+        marineRight:AddToggle("FBMarineTakedownJail", {
+            Text = "Marine Takedown = Jail (Arrest)",
+            Default = LocalPlayer:GetAttribute("MarineTakedownJail") ~= false,
+            Tooltip = "Syncs the game's Marine Takedowns setting: ON = Jail (counts toward Pirate Player Arrests), OFF = Grip.",
+            Callback = function(v)
+                S._faction.syncTakedownSetting(v)
+            end,
+        })
+        marineRight:AddToggle("FBMarineAutoArrest", {
+            Text = "Auto Arrest Downed Pirates",
+            Default = false,
+            Tooltip = "In Marine Mode, automatically arrests/jails nearby downed Pirate players (within 14 studs) when Jail mode is ON.",
+            Callback = function(v) S.faction.autoArrestDownedPirates = v end,
+        })
+        marineRight:AddToggle("FBMarineAutoRepeatable", {
+            Text = "Auto Repeatable Commissions",
+            Default = false,
+            Tooltip = "Automatically accepts, completes, and claims Goa/Shells repeatable commissions (Rocxerre, Helena, Miro, Tomas) for Marine promotions & Merit.",
+            Callback = function(v)
+                S.faction.autoRepeatable = v
+                if not v then S.faction.repeatableStatus = "Idle" end
+                syncWindowStatus()
+            end,
+        })
+        S._factionUI.commStatus = marineRight:AddLabel("Commissions: Idle | Claimed: 0", true)
+        marineRight:AddDivider("Marine Quick Actions")
+        marineRight:AddButton("Claim Requisition Crate", function()
+            task.spawn(API.ClaimRequisitionNow)
+        end):AddButton("Report Bounty Tags", function()
+            task.spawn(function() API.TurnInBountyTagsNow("Marine") end)
+        end)
+        marineRight:AddButton("TP -> Marine Outpost", function()
+            moveToCFrame(CFrame.new(Vector3.new(-2634, 24, 4130)), true)
+            library:Notify("TP -> Marine Outpost", 2)
+        end):AddButton("TP -> Captain Smoker", function()
+            moveToCFrame(CFrame.new(Vector3.new(5903, 32, 851)), true)
+            library:Notify("TP -> Loguetown (Captain Smoker)", 2)
+        end)
+
+        local pirateRight = factionTab:AddGroupbox({ Side = "Right", Name = "Pirate Mode Controls", IconName = "skull" })
+        pirateRight:AddToggle("FBPiratePrioMarine", {
+            Text = "Prioritize Marine NPCs",
+            Default = false,
+            Tooltip = "In Pirate Mode, prioritizes Marine NPCs in Auto Farm.",
+            Callback = function(v)
+                S.faction.prioritizeMarineMobs = v
+                currentFarmTarget = nil
+            end,
+        })
+        pirateRight:AddDivider("Pirate Quick Actions")
+        pirateRight:AddButton("Cash In Bounty Tags", function()
+            task.spawn(function() API.TurnInBountyTagsNow("Pirate") end)
+        end):AddButton("TP -> Cutlass Yara", function()
+            moveToCFrame(CFrame.new(Vector3.new(-2122, 22, 18)), true)
+            library:Notify("TP -> Cutlass Yara (Goa Kingdom)", 2)
+        end)
+        pirateRight:AddButton("TP -> Hunt Order Board", function()
+            task.spawn(function()
+                if S._ship and S._ship.glideToDock then
+                    S._ship.glideToDock(function() return S.live and not S.unloading end)
+                else
+                    moveToCFrame(CFrame.new(Vector3.new(6546, 20, 1092)), true)
+                end
+                library:Notify("TP -> Loguetown Harbour Hunt Board", 2)
+            end)
+        end):AddButton("TP -> Nana Sorae", function()
+            moveToCFrame(CFrame.new(Vector3.new(-7746, 24, 738)), true)
+            library:Notify("TP -> Shells Town (Skypiean Master)", 2)
+        end)
+    end
+    local mobTab = catFarm:AddTab("Mob & Boss", "swords", "Mob & Boss farming, positioning & sky heal")
+    local questTab = catFarm:AddTab("Quests & Outpost", "flag", "Main Story, Missions & Outpost capture")
+    local shipTab = catFarm:AddTab("Ship Farm", "ship", "Auto Ship Hunt, sailing, boarding, under-farm & chest loot")
+    local fishTab = catFarm:AddTab("Fishing", "anchor", "Auto Fish, bait shop & dock spot")
+
+    local catCombat = window:AddCategory("Combat & Haki")
+    local parryTab = catCombat:AddTab("Parry & Defense", "shield", "Auto Parry, Dodge & QTE")
+    local hakiTab = catCombat:AddTab("Haki & Stats", "flame", "Buso, Ken, Emission, Obs Orb & Stats")
+
+    local catWorld = window:AddCategory("World & Visuals")
+    local lootTab = catWorld:AddTab("Loot & Dealer", "gem", "Chest & Fruit sweep and Fruit Dealer")
+    local tpTab = catWorld:AddTab("Teleports", "map-pin", "Fast Travel, Islands, NPCs & Haki Masters")
+    local espTab = catWorld:AddTab("ESP & Camera", "eye", "Player, Mob, Chest, Fruit ESP & Lighting")
+
+    local catPlayer = window:AddCategory("Player & Safety")
+    local moveTab = catPlayer:AddTab("Movement & QOL", "wind", "Movement mods, survival & travel speed")
+    local safeTab = catPlayer:AddTab("Safety & Server", "shield-check", "Staff alerts, retreat, server hop & webhooks")
+
+    local catSys = window:AddCategory("System")
+    local settingsTab = catSys:AddTab("Settings", "settings", "Configs, themes, codes & account telemetry")
+
+    -- ========================================================================
+    -- 1. MOB & BOSS FARM
+    -- ========================================================================
+    local mobBox = mobTab:AddGroupbox({ Side = "Left", Name = "Mob Farm", IconName = "zap" })
+    local lblAutoLive = mobBox:AddLabel("Status: Idle", true)
+    mobBox:AddToggle("FBAutoFarm", {
+        Text = "Auto Farm Mob",
+        Default = false,
+        Callback = function(v)
+            S.farm.enabled = v
+            if not v and not S.farm.autoBoss and not S.mission.enabled and not S.story.enabled and not S.outpost.enabled then
+                currentFarmTarget = nil
+                cancelMove()
+            end
+            syncWindowStatus()
+        end,
+    }):AddKeyPicker("FBAutoFarmKey", {
+        Default = "Y",
+        Mode = "Toggle",
+        SyncToggleState = true,
+        Text = "Auto Farm Mob",
+    })
+    mobBox:AddDropdown("FBFarmMode", {
+        Text = "Mob Mode",
+        Values = { "Nearest Mob", "Quest Target", "Specific Mob", "Bosses Only" },
+        Default = "Nearest Mob",
+        Callback = function(v)
+            S.farm.mode = v
+            currentFarmTarget = nil
+        end,
+    })
+    local mobDrop = mobBox:AddDropdown("FBSpecificMob", {
+        Text = "Specific Mob",
+        Values = getAvailableMobTypes(),
+        Default = 1,
+        Searchable = true,
+        Callback = function(v)
+            S.farm.specificMob = v
+            currentFarmTarget = nil
+        end,
+    })
+    mobBox:AddDropdown("FBFarmPos", {
+        Text = "Position Mode",
+        Values = { "Below", "Above", "Behind" },
+        Default = "Above",
+        Callback = function(v) S.farm.positionMode = v end,
+    })
+    mobBox:AddSlider("FBFarmDist", {
+        Text = "Offset Distance",
+        Default = 8,
+        Min = 2.5,
+        Max = 15,
+        Rounding = 1,
+        Compact = true,
+        Suffix = " studs",
+        Callback = function(v) S.farm.distance = v end,
+    })
+    mobBox:AddSlider("FBFarmRange", {
+        Text = "Farm Range (1500=All)",
+        Default = 50,
+        Min = 25,
+        Max = 1500,
+        Rounding = 0,
+        Compact = true,
+        Suffix = " studs",
+        Callback = function(v)
+            S.farm.maxRange = v
+            currentFarmTarget = nil
+        end,
+    })
+
+    local bossBox = mobTab:AddGroupbox({ Side = "Right", Name = "Boss & Combat", IconName = "swords" })
+    bossBox:AddToggle("FBAutoBoss", {
+        Text = "Auto Farm Boss",
+        Default = false,
+        Callback = function(v)
+            S.farm.autoBoss = v
+            currentFarmTarget = nil
+            if not v and not S.farm.enabled and not S.mission.enabled and not S.story.enabled and not S.outpost.enabled then
+                cancelMove()
+            end
+            syncWindowStatus()
+        end,
+    })
+    local bossDrop = bossBox:AddDropdown("FBSpecificBoss", {
+        Text = "Boss Target",
+        Values = getAvailableBosses(),
+        Default = "Any Nearest Boss",
+        Searchable = true,
+        Callback = function(v)
+            S.farm.specificBoss = v
+            currentFarmTarget = nil
+        end,
+    })
+    bossBox:AddToggle("FBBossHop", {
+        Text = "Auto Hop When No Boss",
+        Default = false,
+        Callback = function(v) S.farm.bossServerHop = v end,
+    })
+    bossBox:AddToggle("FBHealSky", {
+        Text = "Heal In Sky",
+        Default = false,
+        Callback = function(v)
+            S.farm.healInSky = v
+            if not v then S.farm.healingNow = false end
+        end,
+    })
+    bossBox:AddSlider("FBHealPct", {
+        Text = "Heal Below HP%",
+        Default = 35,
+        Min = 10,
+        Max = 75,
+        Rounding = 0,
+        Compact = true,
+        Suffix = "%",
+        Callback = function(v) S.farm.healThreshold = v end,
+    })
+    bossBox:AddDivider("Combat Actions")
+    bossBox:AddToggle("FBAutoM1", {
+        Text = "Auto M1",
+        Default = true,
+        Callback = function(v) S.farm.autoM1 = v end,
+    })
+    bossBox:AddToggle("FBAutoCrit", {
+        Text = "Auto Critical (R)",
+        Default = false,
+        Callback = function(v) S.farm.autoCritical = v end,
+    })
+    bossBox:AddToggle("FBAutoSkills", {
+        Text = "Auto Skills",
+        Default = false,
+        Callback = function(v) S.farm.autoSkills = v end,
+    })
+    bossBox:AddToggle("FBAutoEquip", {
+        Text = "Auto Equip Weapon",
+        Default = false,
+        Callback = function(v) S.farm.autoEquipWeapon = v end,
+    })
+    bossBox:AddToggle("FBAutoExecute", {
+        Text = "Auto Execute",
+        Default = false,
+        Callback = function(v) S.farm.autoExecute = v end,
+    })
+    bossBox:AddButton({ Text = "Stop All Automation", Risky = true, Func = stopAllAutomations })
+
+    local islandBossBox = mobTab:AddGroupbox({ Side = "Right", Name = "Auto Island Boss", IconName = "skull" })
+    local lblIslandBoss = islandBossBox:AddLabel("Island Boss: Idle | Kills: 0 | Chests: 0", true)
+    islandBossBox:AddToggle("FBAutoIslandBoss", {
+        Text = "Auto Island Boss",
+        Default = false,
+        Tooltip = "Automatically hops across islands to find bosses, fights them from below (facing up), and loots their Boss War Chest.",
+        Callback = function(v)
+            S.islandBoss.enabled = v
+            if not v then
+                if underHoldCF and not S.outpost.enabled and not S.world.autoHopLoot and not S.ship.enabled then
+                    releaseUnderHoldSafely(nil)
+                end
+                S.islandBoss.status = "Idle"
+            end
+            syncWindowStatus()
+        end,
+    })
+    islandBossBox:AddDropdown("FBIslandBossTarget", {
+        Text = "Boss Route",
+        Values = (S._islandBoss and S._islandBoss.getTargetValues and S._islandBoss.getTargetValues()) or { "All Island Bosses" },
+        Default = "All Island Bosses",
+        Callback = function(v) S.islandBoss.target = v end,
+    })
+    islandBossBox:AddSlider("FBIslandBossDepth", {
+        Text = "Under-Boss Depth",
+        Default = 8.5,
+        Min = 5.0,
+        Max = 15.0,
+        Rounding = 1,
+        Compact = true,
+        Suffix = " studs",
+        Callback = function(v) S.islandBoss.underDepth = v end,
+    })
+    islandBossBox:AddToggle("FBIslandBossSkills", {
+        Text = "Use Skills On Boss",
+        Default = true,
+        Callback = function(v) S.islandBoss.useSkills = v end,
+    })
+    islandBossBox:AddToggle("FBIslandBossSigil", {
+        Text = "Auto Activate Boss Sigils",
+        Default = true,
+        Tooltip = "Automatically activates boss summon Sigils (e.g. Axe-Hand Morgan Sigil) if the boss is not spawned yet.",
+        Callback = function(v) S.islandBoss.autoActivateSigil = v end,
+    })
+    islandBossBox:AddToggle("FBIslandBossLoot", {
+        Text = "Auto Loot Boss Chest",
+        Default = true,
+        Callback = function(v) S.islandBoss.lootChest = v end,
+    })
+    islandBossBox:AddSlider("FBIslandBossPostWait", {
+        Text = "Post-Kill Chest Wait",
+        Default = 5,
+        Min = 1,
+        Max = 15,
+        Rounding = 0,
+        Compact = true,
+        Suffix = "s",
+        Callback = function(v) S.islandBoss.postKillWait = v end,
+    })
+    islandBossBox:AddToggle("FBIslandBossHop", {
+        Text = "Server Hop When All Dead",
+        Default = false,
+        Callback = function(v) S.islandBoss.serverHopIfAllDead = v end,
+    })
+
+    -- ========================================================================
+    -- 2. QUESTS & OUTPOST
+    -- ========================================================================
+    local storyBox = questTab:AddGroupbox({ Side = "Left", Name = "Story & Missions", IconName = "compass" })
+    local lblStoryLive = storyBox:AddLabel("Quest: - | Task: - | Done: 0", true)
+    storyBox:AddToggle("FBAutoStory", {
+        Text = "Auto Main Story",
+        Default = false,
+        Tooltip = "Seamless all-arc story runner: smart dialogue, 7 minigames, cutscene skip, safe sky glide, under-farm combat & 4-stage anti-stuck.",
+        Callback = function(v)
+            S.story.enabled = v
+            if v then
+                cancelMove()
+                if S._story and S._story.reset then S._story.reset(false) end
+            else
+                if S._story and S._story.reset then S._story.reset(false) end
+            end
+            syncWindowStatus()
+        end,
+    })
+    storyBox:AddDropdown("FBStoryArc", {
+        Text = "Story Arc",
+        Values = STORY_ARCS,
+        Default = "Auto (Active / Next Story)",
+        Callback = function(v) S.story.arc = v end,
+    })
+    storyBox:AddToggle("FBStoryDialogue", {
+        Text = "Auto Skip Dialogue (Standalone)",
+        Default = false,
+        Callback = function(v) S.story.autoDialogue = v end,
+    })
+    storyBox:AddToggle("FBStoryMinigames", {
+        Text = "Auto Complete Minigames",
+        Default = true,
+        Tooltip = "Auto-completes RockSmash, Balance, CircleClick, Pickpocket, Lockpick, RiceballShaping & React.",
+        Callback = function(v) S.story.autoMinigames = v end,
+    })
+    storyBox:AddToggle("FBStoryCutscene", {
+        Text = "Auto Skip Cutscenes",
+        Default = true,
+        Callback = function(v) S.story.autoSkipCutscene = v end,
+    })
+    storyBox:AddToggle("FBStoryUnderFarm", {
+        Text = "Under-Farm Story Mobs",
+        Default = true,
+        Tooltip = "Fights story bosses & duel mobs from safely underneath facing straight up + Sky Heal.",
+        Callback = function(v) S.story.useUnderFarm = v end,
+    })
+    storyBox:AddToggle("FBStoryAntiStuck", {
+        Text = "Anti-Stuck Auto-Skip",
+        Default = true,
+        Tooltip = "Automatically resyncs, fast-travels, or temporarily rotates past level/PvP-gated quests after 28s.",
+        Callback = function(v) S.story.antiStuckSkip = v end,
+    })
+    storyBox:AddButton({
+        Text = "Reset Skipped Quests",
+        Func = function()
+            if S._story and S._story.clearSkips then S._story.clearSkips() end
+            library:Notify("Story skip cooldowns cleared", 2)
+        end,
+    })
+    storyBox:AddDivider("Missions")
+    storyBox:AddToggle("FBAutoMission", {
+        Text = "Auto Farm Mission",
+        Default = false,
+        Callback = function(v)
+            S.mission.enabled = v
+            if not v then
+                currentMissionTarget = nil
+                if not S.farm.enabled and not S.farm.autoBoss and not S.story.enabled and not S.outpost.enabled then
+                    cancelMove()
+                end
+            end
+            syncWindowStatus()
+        end,
+    })
+    storyBox:AddDropdown("FBMissionMode", {
+        Text = "Mission Mode",
+        Values = { "PvE", "PvP" },
+        Default = "PvE",
+        Callback = function(v) S.mission.mode = v end,
+    })
+
+    local outpostBox = questTab:AddGroupbox({ Side = "Right", Name = "Outpost Capture", IconName = "flag" })
+    local lblQuestLive = outpostBox:AddLabel("Story: Idle | Outpost: Idle", true)
+    outpostBox:AddToggle("FBAutoOutpost", {
+        Text = "Auto Capture Outpost",
+        Default = false,
+        Callback = function(v)
+            S.outpost.enabled = v
+            if not v then
+                releaseUnderHoldSafely(outpostSavedReturnCF)
+                outpostSavedReturnCF = nil
+                S.outpost.status = "Idle"
+            end
+            syncWindowStatus()
+        end,
+    })
+    outpostBox:AddDropdown("FBOutpostTarget", {
+        Text = "Outpost Target",
+        Values = getOutpostDropdownList(),
+        Default = "Auto (Best Purse)",
+        Callback = function(v) S.outpost.target = v end,
+    })
+    outpostBox:AddSlider("FBOutpostDepth", {
+        Text = "Outpost Hang Depth",
+        Default = 9,
+        Min = 4,
+        Max = 22,
+        Rounding = 1,
+        Compact = true,
+        Suffix = " studs",
+        Callback = function(v) S.outpost.hangDepth = v end,
+    })
+
+    -- ========================================================================
+    -- 2B. AUTO SHIP FARM (HUNT ORDERS)
+    -- ========================================================================
+    local shipLeft = shipTab:AddGroupbox({ Side = "Left", Name = "Auto Ship Farm", IconName = "ship" })
+    local lblShipLive = shipLeft:AddLabel("Ship: Idle | Cycles: 0 | Chests: 0", true)
+    S._factionUI.shipFaction = shipLeft:AddLabel("Mode: - | Orders: -", true)
+    shipLeft:AddToggle("FBAutoShipFarm", {
+        Text = "Auto Ship Farm",
+        Default = false,
+        Tooltip = "Recall/Spawn ship -> Take Hunt Order -> Sail -> Board enemy ship -> Farm crew from below -> Loot chests -> Wait & repeat.",
+        Callback = function(v)
+            S.ship.enabled = v
+            if not v then
+                if S._ship and S._ship.resetHelm then S._ship.resetHelm() end
+                if underHoldCF and not S.outpost.enabled and not S.world.autoHopLoot then
+                    releaseUnderHoldSafely(nil)
+                end
+                S.ship.status = "Idle"
+                S.ship.phase = "Idle"
+            end
+            syncWindowStatus()
+        end,
+    })
+    local shipBoatDrop = shipLeft:AddDropdown("FBShipBoat", {
+        Text = "Ship to Spawn",
+        Values = (S._ship and S._ship.getBoatValues and S._ship.getBoatValues()) or { "Auto (Best Owned)" },
+        Default = "Auto (Best Owned)",
+        Callback = function(v) S.ship.boatId = v end,
+    })
+    shipLeft:AddButton("Refresh Owned Ships", function()
+        pcall(function()
+            if S._ship and S._ship.getBoatValues then
+                shipBoatDrop:SetValues(S._ship.getBoatValues())
+            end
+        end)
+        library:Notify("Ship list refreshed", 1.8)
+    end)
+    shipLeft:AddDropdown("FBShipOrderTier", {
+        Text = "Hunt Order Tier",
+        Values = { "Highest Open", "Tier 1", "Tier 2", "Tier 3", "Tier 4" },
+        Default = "Highest Open",
+        Callback = function(v) S.ship.orderTier = v end,
+    })
+    shipLeft:AddDropdown("FBShipChoice", {
+        Text = "Boarding Reward",
+        Values = { "Renown", "Spoils", "Auto (Repair <70%)", "Repair" },
+        Default = "Renown",
+        Callback = function(v) S.ship.boardingChoice = v end,
+    })
+
+    local shipRight = shipTab:AddGroupbox({ Side = "Right", Name = "Combat, Loot & Dock", IconName = "anchor" })
+    shipRight:AddSlider("FBShipUnderDepth", {
+        Text = "Under-Deck Depth",
+        Default = 8.2,
+        Min = 5.0,
+        Max = 14.0,
+        Rounding = 1,
+        Compact = true,
+        Suffix = " studs",
+        Callback = function(v) S.ship.underDepth = v end,
+    })
+    shipRight:AddSlider("FBShipLoopDelay", {
+        Text = "Loop Cooldown Delay",
+        Default = 10,
+        Min = 1,
+        Max = 60,
+        Rounding = 0,
+        Compact = true,
+        Suffix = "s",
+        Callback = function(v) S.ship.loopDelay = v end,
+    })
+    shipRight:AddToggle("FBShipBoost", {
+        Text = "Boost While Sailing",
+        Default = true,
+        Callback = function(v) S.ship.useBoost = v end,
+    })
+    shipRight:AddToggle("FBShipSkills", {
+        Text = "Use Skills On Deck Crew",
+        Default = true,
+        Callback = function(v) S.ship.useSkills = v end,
+    })
+    shipRight:AddToggle("FBShipAutoEquip", {
+        Text = "Auto Equip Weapon",
+        Default = true,
+        Callback = function(v) S.ship.autoEquipWeapon = v end,
+    })
+    shipRight:AddToggle("FBShipSeaChest", {
+        Text = "Loot Sea Hunt Chest Too",
+        Default = true,
+        Tooltip = "Also loot the HuntOrder sea chest that spawns after choosing Spoils/sinking the enemy ship.",
+        Callback = function(v) S.ship.lootSeaChest = v end,
+    })
+    shipRight:AddDivider("Quick Actions")
+    shipRight:AddButton("TP -> Harbour Board & Dock", function()
+        task.spawn(function()
+            if S._ship and S._ship.glideToDock then
+                S._ship.glideToDock(function() return S.live and not S.unloading end)
+            end
+            library:Notify("Landed on Loguetown Harbour Dock", 2)
+        end)
+    end)
+    shipRight:AddButton("Recall & Spawn Ship Now", function()
+        task.spawn(function()
+            local b = (S._ship and S._ship.recallAndSpawn) and S._ship.recallAndSpawn(function() return S.live and not S.unloading end) or nil
+            if not S.ship.enabled and not S.outpost.enabled and not S.world.autoHopLoot then
+                releaseUnderHoldSafely(CFrame.new(6546, 17, 1092))
+            end
+            if b then
+                library:Notify("Ship ready: " .. tostring(b.Name), 2)
+            else
+                library:Notify("Ship spawn failed (check dock/cooldown)", 2.5)
+            end
+        end)
+    end)
+
+    -- ========================================================================
+    -- 3. FISHING
+    -- ========================================================================
+    local fishLeft = fishTab:AddGroupbox({ Side = "Left", Name = "Auto Fish", IconName = "anchor" })
+    local lblFishLive = fishLeft:AddLabel("Fish: Idle | Caught: 0", true)
+    fishLeft:AddToggle("FBAutoFish", {
+        Text = "Auto Fish",
+        Default = false,
+        Callback = function(v)
+            S.fish.enabled = v
+            if v then
+                fishLastBaitSynced = nil
+                fishLastReelToken = nil
+                fishReelingActive = false
+            else
+                S.fish.status = "Idle"
+                fishReelingActive = false
+            end
+            syncWindowStatus()
+        end,
+    })
+    fishLeft:AddDropdown("FBFishBait", {
+        Text = "Fish Bait",
+        Values = { "Any (Auto)", "Worm Bait", "Minnow Lure", "Bloodworms", "Shrimp Bits", "Cut Squid" },
+        Default = "Any (Auto)",
+        Callback = function(v)
+            S.fish.baitType = v
+            fishLastBaitSynced = nil
+        end,
+    })
+    fishLeft:AddDropdown("FBFishMinTier", {
+        Text = "Min Fish Tier",
+        Values = { "All (Common+)", "Rare+", "Epic+", "Legendary+", "Mythic Only" },
+        Default = "All (Common+)",
+        Callback = function(v)
+            S.fish.minTier = FISH_TIER_MAP[v] or 1
+        end,
+    })
+    fishLeft:AddToggle("FBFishAutoBuy", {
+        Text = "Auto Buy Bait (Fisherman)",
+        Default = true,
+        Callback = function(v) S.fish.autoBuyBait = v end,
+    })
+
+    local fishRight = fishTab:AddGroupbox({ Side = "Right", Name = "Tuning & Spot", IconName = "sliders-horizontal" })
+    fishRight:AddSlider("FBFishDelay", {
+        Text = "Reel Catch Delay",
+        Default = 3.15,
+        Min = 3.05,
+        Max = 5.0,
+        Rounding = 2,
+        Compact = true,
+        Suffix = "s",
+        Callback = function(v) S.fish.catchDelay = math.max(3.05, tonumber(v) or 3.15) end,
+    })
+    fishRight:AddToggle("FBFishPerfect", {
+        Text = "Perfect Catch Bonus",
+        Default = true,
+        Callback = function(v) S.fish.perfectCatch = v end,
+    })
+    fishRight:AddDivider("Dock Teleport")
+    fishRight:AddButton("TP -> Goa Fisherman", function()
+        tpToCFrame(CFrame.new(GOA_FISHERMAN_POS), true)
+        library:Notify("TP -> Goa Fisherman Dock", 2)
+    end)
+
+    -- ========================================================================
+    -- 4. PARRY & DEFENSE
+    -- ========================================================================
+    local parryLeft = parryTab:AddGroupbox({ Side = "Left", Name = "Auto Parry & QTE", IconName = "shield" })
+    parryLeft:AddToggle("FBAutoParry", {
+        Text = "Auto Parry",
+        Default = false,
+        Callback = function(v) S.parry.autoParry = v end,
+    })
+    parryLeft:AddToggle("FBParryMelee", {
+        Text = "Parry Melee Swings",
+        Default = true,
+        Callback = function(v) S.parry.parryMelee = v end,
+    })
+    parryLeft:AddToggle("FBParryTele", {
+        Text = "Parry Telegraphs",
+        Default = true,
+        Callback = function(v) S.parry.parryTelegraph = v end,
+    })
+    parryLeft:AddToggle("FBDodgeUnparry", {
+        Text = "Dodge Unparryables",
+        Default = true,
+        Callback = function(v) S.parry.autoDodgeUnparryable = v end,
+    })
+    parryLeft:AddToggle("FBParryFace", {
+        Text = "Auto Face Attacker",
+        Default = true,
+        Callback = function(v) S.parry.autoFace = v end,
+    })
+    parryLeft:AddToggle("FBAutoQTE", {
+        Text = "Auto QTE",
+        Default = false,
+        Callback = function(v) S.parry.autoQTE = v end,
+    })
+
+    local parryRight = parryTab:AddGroupbox({ Side = "Right", Name = "Timing Tuning", IconName = "gauge" })
+    parryRight:AddSlider("FBParryRange", {
+        Text = "Parry Range",
+        Default = 28,
+        Min = 10,
+        Max = 60,
+        Rounding = 0,
+        Compact = true,
+        Suffix = " studs",
+        Callback = function(v) S.parry.range = v end,
+    })
+    parryRight:AddSlider("FBParryLead", {
+        Text = "Parry Lead Time",
+        Default = 65,
+        Min = 10,
+        Max = 180,
+        Rounding = 0,
+        Compact = true,
+        Suffix = " ms",
+        Callback = function(v) S.parry.leadMs = v end,
+    })
+    parryRight:AddSlider("FBM1Windup", {
+        Text = "M1 Windup",
+        Default = 115,
+        Min = 40,
+        Max = 250,
+        Rounding = 0,
+        Compact = true,
+        Suffix = " ms",
+        Callback = function(v) S.parry.m1WindupMs = v end,
+    })
+
+    -- ========================================================================
+    -- 5. HAKI & STATS
+    -- ========================================================================
+    local hakiLeft = hakiTab:AddGroupbox({ Side = "Left", Name = "Haki Automation", IconName = "flame" })
+    hakiLeft:AddToggle("FBAutoHaki", {
+        Text = "Auto Haki (Buso + Ken)",
+        Default = false,
+        Callback = function(v)
+            S.haki.autoBuso = v
+            S.haki.autoKen = v
+        end,
+    })
+    hakiLeft:AddToggle("FBAutoConq", {
+        Text = "Auto Conqueror",
+        Default = false,
+        Callback = function(v) S.haki.autoConqueror = v end,
+    })
+    hakiLeft:AddToggle("FBAutoEmission", {
+        Text = "Auto Emission (Heavy / M1)",
+        Default = false,
+        Callback = function(v) S.haki.autoEmission = v end,
+    })
+    hakiLeft:AddToggle("FBAutoObsTrial", {
+        Text = "Auto Observation Orb (G / F)",
+        Default = false,
+        Callback = function(v) S.haki.autoObsTrial = v end,
+    })
+    hakiLeft:AddSlider("FBObsLeadMs", {
+        Text = "Obs Timing Lead",
+        Default = 130,
+        Min = 20,
+        Max = 300,
+        Rounding = 0,
+        Compact = true,
+        Suffix = " ms",
+        Callback = function(v) S.haki.obsLeadMs = v end,
+    })
+
+    local statRight = hakiTab:AddGroupbox({ Side = "Right", Name = "Stats & Progress", IconName = "bar-chart-2" })
+    statRight:AddToggle("FBAutoStats", {
+        Text = "Auto Assign Stats",
+        Default = false,
+        Callback = function(v) S.haki.autoStats = v end,
+    })
+    statRight:AddDropdown("FBStatTarget", {
+        Text = "Stat Target",
+        Values = { "Strength", "Vitality", "Will" },
+        Default = "Strength",
+        Callback = function(v) S.haki.statTarget = v end,
+    })
+    statRight:AddDivider("Live Haki")
+    local lblHakiTab = statRight:AddLabel("Buso: - | Ken: - | Conq: -", true)
+    S._factionUI.hakiGateTab = statRight:AddLabel("Haki Gate: -", true)
+    statRight:AddToggle("FBHakiTrialHud", {
+        Text = "Haki Trial & CD HUD",
+        Default = false,
+        Tooltip = "Floating mini UI showing Adv Buso/Obs progress, trial cooldowns, and active trial keys.",
+        Callback = function(v)
+            S.haki.trialHud = v
+            S._hakiHud.update()
+        end,
+    })
+    statRight:AddButton("Reset Haki HUD Position", function()
+        S._hakiHud.resetPos()
+        library:Notify("Haki HUD position reset", 2)
+    end)
+
+    -- ========================================================================
+    -- 6. LOOT & FRUIT DEALER
+    -- ========================================================================
+    local lootLeft = lootTab:AddGroupbox({ Side = "Left", Name = "Chest & Fruit Farm", IconName = "gem" })
+    local lblLootLive = lootLeft:AddLabel("Loot: Idle", true)
+    lootLeft:AddToggle("FBAutoHopLoot", {
+        Text = "Auto Chest & Fruit",
+        Default = false,
+        Callback = function(v)
+            S.world.autoHopLoot = v
+            if not v and not S.outpost.enabled then
+                releaseUnderHoldSafely(hopSavedReturnCF)
+                hopSavedReturnCF = nil
+                S.world.hopStatus = "Idle"
+            end
+            syncWindowStatus()
+        end,
+    })
+    lootLeft:AddToggle("FBInstaLoot", {
+        Text = "Insta-Loot Opened Chests",
+        Default = false,
+        Tooltip = "Automatically claim all items and close modal when you manually open a chest.",
+        Callback = function(v) S.world.instaLootOpened = v end,
+    })
+    lootLeft:AddDropdown("FBLootMode", {
+        Text = "Loot Target",
+        Values = { "Chests + Fruits", "Chests Only", "Fruits Only" },
+        Default = "Chests + Fruits",
+        Callback = function(v)
+            S.world.includeChests = (v == "Chests + Fruits" or v == "Chests Only")
+            S.world.includeFruits = (v == "Chests + Fruits" or v == "Fruits Only")
+            S.world.includeFinds = false
+        end,
+    })
+    lootLeft:AddDropdown("FBChestRarity", {
+        Text = "Min Chest Rarity",
+        Values = { "All", "Rare+", "Epic+", "Mythic+", "Legendary Only" },
+        Default = "All",
+        Callback = function(v) S.world.chestMinRarity = v end,
+    })
+    lootLeft:AddSlider("FBUnderDepth", {
+        Text = "Underground Depth",
+        Default = 3.2,
+        Min = 2.2,
+        Max = 4.2,
+        Rounding = 1,
+        Compact = true,
+        Suffix = " studs",
+        Callback = function(v) S.world.underDepth = v end,
+    })
+    lootLeft:AddToggle("FBEmptyHop", {
+        Text = "Server Hop If Empty",
+        Default = false,
+        Callback = function(v) S.world.autoHopServerEmpty = v end,
+    })
+    lootLeft:AddButton("Sweep Islands Once", function()
+        task.spawn(API.RunFullIslandSweep)
+    end)
+
+    local dealerRight = lootTab:AddGroupbox({ Side = "Right", Name = "Fruit Dealer", IconName = "apple" })
+    local lblDealer = dealerRight:AddLabel("Stock: Scanning...", true)
+    dealerRight:AddToggle("FBDealerAlert", {
+        Text = "Fruit Dealer Stock Alert",
+        Default = false,
+        Callback = function(v) S.world.dealerAlert = v end,
+    })
+    dealerRight:AddToggle("FBDealerBuy", {
+        Text = "Auto Buy Dealer Fruit",
+        Default = false,
+        Callback = function(v) S.world.dealerAutoBuy = v end,
+    })
+    dealerRight:AddDropdown("FBDealerFruit", {
+        Text = "Target Fruit",
+        Values = {
+            "Any Mythic/Legendary",
+            "Tremor Fruit",
+            "Light Fruit",
+            "Surgeon Fruit",
+            "Flame Fruit",
+            "Ice Fruit",
+            "String Fruit",
+            "Barrier Fruit",
+            "Bomb Fruit",
+        },
+        Default = "Any Mythic/Legendary",
+        Callback = function(v) S.world.dealerWantedFruit = v end,
+    })
+    dealerRight:AddButton("TP -> Fruit Dealer (Shoreline Scan)", function()
+        task.spawn(findAndTPToFruitDealer)
+    end)
+    dealerRight:AddButton("Preview Fruit Dealer Stock UI", function()
+        pcall(function()
+            local sm = require(LocalPlayer.PlayerGui.MainGui.Store)
+            if sm and type(sm.Open) == "function" then sm.Open("FruitDealer") end
+        end)
+    end)
+
+    local notifRight = lootTab:AddGroupbox({ Side = "Right", Name = "Devil Fruit Notifier", IconName = "bell-ring" })
+    local lblFruitNotif = notifRight:AddLabel("Notifier: Watching...", true)
+    notifRight:AddToggle("FBFruitNotifier", {
+        Text = "Devil Fruit Notifier",
+        Default = true,
+        Tooltip = "Alerts with sound, floating banner, island name & distance the moment a Devil Fruit spawns (WorldFruits + FindEvent + Server).",
+        Callback = function(v)
+            S.fruitNotifier.enabled = v
+            if not v and S._fruitNotifier and S._fruitNotifier.destroy then
+                S._fruitNotifier.destroy()
+            end
+        end,
+    })
+    notifRight:AddToggle("FBFruitSound", {
+        Text = "Sound Chime Alert",
+        Default = true,
+        Callback = function(v) S.fruitNotifier.soundAlert = v end,
+    })
+    notifRight:AddToggle("FBFruitBanner", {
+        Text = "Floating Alert Banner (TP / Grab)",
+        Default = true,
+        Callback = function(v)
+            S.fruitNotifier.hudBanner = v
+            if not v and S._fruitNotifier and S._fruitNotifier.destroy then
+                S._fruitNotifier.destroy()
+            end
+        end,
+    })
+    notifRight:AddToggle("FBFruitAutoGrab", {
+        Text = "Auto Collect Spawned Fruit",
+        Default = false,
+        Tooltip = "Automatically stealth-collects any detected Devil Fruit immediately.",
+        Callback = function(v) S.fruitNotifier.autoCollect = v end,
+    })
+    notifRight:AddButton("TP -> Last Detected Fruit", function()
+        if not (S._fruitNotifier and S._fruitNotifier.tpLast and S._fruitNotifier.tpLast()) then
+            library:Notify("No Devil Fruit detected yet", 2)
+        end
+    end)
+    notifRight:AddButton("Collect Last Detected Fruit", function()
+        task.spawn(function()
+            if not (S._fruitNotifier and S._fruitNotifier.grabLast and S._fruitNotifier.grabLast()) then
+                library:Notify("No Devil Fruit detected yet", 2)
+            end
+        end)
+    end)
+    notifRight:AddButton("Preview Alert Banner & Sound", function()
+        if S._fruitNotifier and S._fruitNotifier.testBanner then
+            S._fruitNotifier.testBanner()
+        end
+    end)
+
+    -- ========================================================================
+    -- 7. TELEPORTS
+    -- ========================================================================
+    local tpLeft = tpTab:AddGroupbox({ Side = "Left", Name = "World Navigation", IconName = "map-pin" })
+    local selectedFT = getFastTravelDests()[1]
+    tpLeft:AddDropdown("FBFTDest", {
+        Text = "Fast Travel",
+        Values = getFastTravelDests(),
+        Default = 1,
+        Callback = function(v) selectedFT = v end,
+    })
+    tpLeft:AddButton("Fast Travel", function()
+        local ft = Remotes:FindFirstChild("FastTravel")
+        if ft and selectedFT then
+            ft:FireServer(selectedFT)
+            library:Notify("Fast Travel -> " .. tostring(selectedFT), 2.5)
+        end
+    end)
+
+    local regions = getRegionList()
+    local selectedRegion = regions[1] or "Goa Kingdom"
+    tpLeft:AddDropdown("FBRegion", {
+        Text = "Region",
+        Values = regions,
+        Default = 1,
+        Searchable = true,
+        Callback = function(v) selectedRegion = v end,
+    })
+    tpLeft:AddButton("TP Region", function()
+        local pos = getRegionPosition(selectedRegion)
+        if pos then
+            moveToCFrame(CFrame.new(pos + Vector3.new(0, 14, 0)), true)
+            library:Notify("TP -> " .. selectedRegion, 2)
+        end
+    end)
+
+    local npcList = getQuestNPCList()
+    local selectedNPC = npcList[1]
+    tpLeft:AddDropdown("FBQuestNPC", {
+        Text = "Quest NPC",
+        Values = npcList,
+        Default = 1,
+        Searchable = true,
+        Callback = function(v) selectedNPC = v end,
+    })
+    tpLeft:AddButton("TP NPC", function()
+        local npc = findQuestNPC(selectedNPC)
+        local pos = npc and getModelPosition(npc)
+        if pos then
+            moveToCFrame(CFrame.new(pos + Vector3.new(0, 3, 4)), true)
+            library:Notify("TP -> " .. tostring(npc.Name), 2)
+        else
+            library:Notify("NPC streamed out (TP to Region first)", 2.5)
+        end
+    end)
+
+    local tpRight = tpTab:AddGroupbox({ Side = "Right", Name = "Haki Masters & Shops", IconName = "sparkles" })
+    tpRight:AddButton("Genryu (Base Buso)", function()
+        local pos = resolveHakiTrainerPos("Armament Island", "Base Armament", Vector3.new(-4838, 422, 11294))
+        tpToCFrame(CFrame.new(pos + Vector3.new(0, 3, 4)), true)
+        library:Notify("TP -> Genryu (Base Armament)", 2)
+    end):AddButton("Kurogane (Adv Buso)", function()
+        local pos = resolveHakiTrainerPos("Armament Island", "Advanced Armament", Vector3.new(-4330, 562, 11721))
+        tpToCFrame(CFrame.new(pos + Vector3.new(0, 3, 4)), true)
+        library:Notify("TP -> Kurogane (Adv Armament)", 2)
+    end)
+    tpRight:AddButton("Mei (Base Ken)", function()
+        local pos = resolveHakiTrainerPos("Observation Island", "Base Observation", Vector3.new(1186, 601, 8983))
+        tpToCFrame(CFrame.new(pos + Vector3.new(0, 3, 4)), true)
+        library:Notify("TP -> Mei (Base Observation)", 2)
+    end):AddButton("Sayuri (Adv Ken)", function()
+        local pos = resolveHakiTrainerPos("Observation Island", "Advanced Observation", Vector3.new(6184, 1181, 5818))
+        tpToCFrame(CFrame.new(pos + Vector3.new(0, 3, 4)), true)
+        library:Notify("TP -> Sayuri (Adv Observation)", 2)
+    end)
+    tpRight:AddButton("Daigo (Base Conq)", function()
+        local pos = resolveHakiTrainerPos("Goa Kingdom", "Base Conqueror", Vector3.new(-1796, 323, 51))
+        tpToCFrame(CFrame.new(pos + Vector3.new(0, 3, 4)), true)
+        library:Notify("TP -> Daigo (Base Conqueror)", 2)
+    end):AddButton("Adv Conqueror", function()
+        local pos = resolveHakiTrainerPos("Goa Kingdom", "Advanced Conqueror", Vector3.new(-2358, 275, -902))
+        tpToCFrame(CFrame.new(pos + Vector3.new(0, 3, 4)), true)
+        library:Notify("TP -> Advanced Conqueror", 2)
+    end)
+    tpRight:AddDivider("Town Spots")
+    tpRight:AddButton("Fruit Dealer (Auto Find)", function()
+        task.spawn(findAndTPToFruitDealer)
+    end):AddButton("Goa Fisherman", function()
+        tpToCFrame(CFrame.new(GOA_FISHERMAN_POS), true)
+        library:Notify("TP -> Goa Fisherman Dock", 2)
+    end)
+    tpRight:AddButton("Marine Outpost", function()
+        tpToCFrame(CFrame.new(Vector3.new(-2634, 24, 4130)), true)
+        library:Notify("TP -> Marine Outpost", 2)
+    end):AddButton("Cutlass Yara (Goa)", function()
+        tpToCFrame(CFrame.new(Vector3.new(-2122, 22, 18)), true)
+        library:Notify("TP -> Cutlass Yara (Goa Kingdom)", 2)
+    end)
+
+    -- ========================================================================
+    -- 8. ESP & CAMERA
+    -- ========================================================================
+    local espLeft = espTab:AddGroupbox({ Side = "Left", Name = "ESP Overlays", IconName = "scan-eye" })
+    espLeft:AddToggle("FBESPMobs", { Text = "Mob & Boss ESP", Default = false, Callback = function(v) S.esp.mobs = v end })
+    espLeft:AddToggle("FBESPPlayers", { Text = "Player ESP", Default = true, Callback = function(v) S.esp.players = v end })
+    espLeft:AddToggle("FBESPChams", { Text = "Player Chams (Through Walls)", Default = true, Callback = function(v) S.esp.playerChams = v end })
+    espLeft:AddToggle("FBESPAdvPlr", { Text = "Show Player Will / Posture", Default = true, Callback = function(v) S.esp.advancedPlayers = v end })
+    espLeft:AddToggle("FBESPChests", { Text = "Chest ESP (Rarity Colors)", Default = false, Callback = function(v) S.esp.chests = v end })
+    espLeft:AddToggle("FBESPChestItems", { Text = "Show Chest Items", Default = true, Callback = function(v) S.esp.chestItems = v end })
+    espLeft:AddToggle("FBESPFruits", { Text = "Fruit ESP", Default = false, Callback = function(v) S.esp.fruits = v end })
+    espLeft:AddToggle("FBESPNPCs", { Text = "NPC ESP", Default = false, Callback = function(v) S.esp.npcs = v end })
+    espLeft:AddToggle("FBESPBoxes", { Text = "2D Boxes", Default = true, Callback = function(v) S.esp.boxes = v end })
+    espLeft:AddToggle("FBESPTracers", { Text = "Tracers", Default = false, Callback = function(v) S.esp.tracers = v end })
+
+    local visRight = espTab:AddGroupbox({ Side = "Right", Name = "Camera & Lighting", IconName = "sun" })
+    visRight:AddToggle("FBFullBright", {
+        Text = "Full Bright",
+        Default = false,
+        Callback = function(v)
+            S.esp.fullBright = v
+            setFullBrightState(v)
+        end,
+    })
+    visRight:AddToggle("FBCustomFov", {
+        Text = "Custom FOV",
+        Default = false,
+        Callback = function(v) S.esp.customFov = v end,
+    })
+    visRight:AddSlider("FBFovVal", {
+        Text = "Field of View",
+        Default = 70,
+        Min = 40,
+        Max = 120,
+        Rounding = 0,
+        Compact = true,
+        Callback = function(v) S.esp.fovValue = v end,
+    })
+    visRight:AddToggle("FBInfZoom", {
+        Text = "Infinite Zoom",
+        Default = false,
+        Callback = function(v) S.movement.infZoom = v end,
+    })
+    visRight:AddToggle("FBNoShake", {
+        Text = "No Screen Shake",
+        Default = false,
+        Callback = function(v) S.movement.noScreenShake = v end,
+    })
+    visRight:AddToggle("FBNameSpoof", {
+        Text = "Hide Own HUD Name",
+        Default = false,
+        Callback = function(v) S.esp.nameSpoof = v end,
+    })
+
+    local radarBox = espTab:AddGroupbox({ Side = "Right", Name = "Player Radar UI", IconName = "radar" })
+    radarBox:AddToggle("FBPlayerRadar", {
+        Text = "Player Radar UI",
+        Default = true,
+        Callback = function(v)
+            S.esp.playerRadar = v
+            S._radar.update()
+        end,
+    })
+    task.defer(function()
+        if S.live and not S.unloading and S.esp.playerRadar and S._radar and S._radar.update then
+            pcall(S._radar.update)
+        end
+    end)
+    radarBox:AddToggle("FBRadarLiveOnly", {
+        Text = "Only Live (Streamed) Players",
+        Default = false,
+        Callback = function(v)
+            S.esp.radarLiveOnly = v
+            S._radar.update()
+        end,
+    })
+    radarBox:AddSlider("FBRadarRows", {
+        Text = "Max Listed Players",
+        Default = 7,
+        Min = 3,
+        Max = 10,
+        Rounding = 0,
+        Compact = true,
+        Callback = function(v) S.esp.radarMaxRows = v end,
+    })
+    radarBox:AddSlider("FBRadarRange", {
+        Text = "Radar Range (15000=All)",
+        Default = 15000,
+        Min = 100,
+        Max = 15000,
+        Rounding = 0,
+        Compact = true,
+        Suffix = "m",
+        Callback = function(v) S.esp.radarMaxRange = v end,
+    })
+    radarBox:AddButton("Reset Radar Position", function()
+        S._radar.resetPos()
+        library:Notify("Radar position reset", 2)
+    end)
+
+    -- ========================================================================
+    -- 9. MOVEMENT & QOL
+    -- ========================================================================
+    local moveLeft = moveTab:AddGroupbox({ Side = "Left", Name = "Movement", IconName = "wind" })
+    moveLeft:AddToggle("FBWalkSpeedOn", { Text = "WalkSpeed", Default = false, Callback = function(v)
+        S.movement.walkSpeedEnabled = v
+        if not v then
+            local c = getChar()
+            local h = getHum(c)
+            if c and h then h.WalkSpeed = tonumber(c:GetAttribute("BaseWalkSpeed")) or 16 end
+        end
+    end })
+    moveLeft:AddSlider("FBWalkSpeed", { Text = "Walk Speed", Default = 32, Min = 16, Max = 150, Rounding = 0, Compact = true, Callback = function(v) S.movement.walkSpeed = v end })
+    moveLeft:AddToggle("FBJumpOn", { Text = "JumpHeight", Default = false, Callback = function(v)
+        S.movement.jumpHeightEnabled = v
+        if not v then
+            local c = getChar()
+            local h = getHum(c)
+            if c and h then h.JumpHeight = tonumber(c:GetAttribute("BaseJumpHeight")) or 7.2 end
+        end
+    end })
+    moveLeft:AddSlider("FBJumpHeight", { Text = "Jump Height", Default = 14, Min = 7, Max = 60, Rounding = 0, Compact = true, Callback = function(v) S.movement.jumpHeight = v end })
+    moveLeft:AddToggle("FBFly", { Text = "Fly", Default = false, Callback = function(v) S.movement.flyEnabled = v end }):AddKeyPicker("FBFlyKey", {
+        Default = "T", Mode = "Toggle", SyncToggleState = true, Text = "Fly",
+    })
+    moveLeft:AddSlider("FBFlySpeed", { Text = "Fly Speed", Default = 200, Min = 20, Max = 250, Rounding = 0, Compact = true, Callback = function(v) S.movement.flySpeed = v end })
+    moveLeft:AddToggle("FBNoclip", {
+        Text = "Noclip",
+        Default = false,
+        Callback = function(v)
+            S.movement.noclip = v
+            if not v then restoreCollisions() end
+        end,
+    })
+    moveLeft:AddToggle("FBInfGeppo", { Text = "Infinite Geppo", Default = false, Callback = function(v) S.movement.infGeppo = v end })
+    moveLeft:AddToggle("FBNoDashCD", { Text = "No Dash Cooldown", Default = false, Callback = function(v) S.movement.noDashCooldown = v end })
+
+    local survRight = moveTab:AddGroupbox({ Side = "Right", Name = "Survival & Travel", IconName = "heart-pulse" })
+    survRight:AddToggle("FBNoFall", {
+        Text = "No Fall Damage",
+        Default = false,
+        Callback = function(v)
+            S.movement.noFallDamage = v
+            if v then installNoFallHook() end
+        end,
+    })
+    survRight:AddToggle("FBNoSlow", { Text = "No Slow / Water Penalty", Default = false, Callback = function(v) S.movement.noSlow = v end })
+    survRight:AddToggle("FBOxygenGuard", { Text = "Oxygen Guard (No Drown)", Default = false, Callback = function(v) S.movement.oxygenGuard = v end })
+    survRight:AddToggle("FBAntiBurn", {
+        Text = "Anti Burn (Auto Roll Extinguish)",
+        Default = false,
+        Tooltip = "Detects Burn / Azure Burn / Asura Burn status on your character, auto-dashes to extinguish it, and clears burn VFX.",
+        Callback = function(v) S.movement.antiBurn = v end,
+    })
+    survRight:AddToggle("FBInstantPrompts", {
+        Text = "Instant Prompts",
+        Default = false,
+        Callback = function(v)
+            S.movement.instantPrompts = v
+            refreshAllPrompts()
+        end,
+    })
+    survRight:AddToggle("FBAutoEat", { Text = "Auto Eat Food", Default = false, Callback = function(v) S.movement.autoEat = v end })
+    survRight:AddToggle("FBTPDeath", { Text = "TP Back On Death", Default = false, Callback = function(v) S.movement.tpBackOnDeath = v end })
+    survRight:AddToggle("FBClickTP", { Text = "Click TP (Ctrl + LMB)", Default = false, Callback = function(v) S.movement.clickTP = v end })
+    survRight:AddSlider("FBTPThreshold", { Text = "TP Threshold (Close=Tween)", Default = 60, Min = 20, Max = 300, Rounding = 0, Compact = true, Suffix = " studs", Callback = function(v) S.movement.tpThreshold = v end })
+    survRight:AddSlider("FBTweenSpeed", { Text = "Tween Speed", Default = 180, Min = 40, Max = 400, Rounding = 0, Compact = true, Suffix = " studs/s", Callback = function(v) S.movement.tweenSpeed = v end })
+
+    -- ========================================================================
+    -- 10. SAFETY & SERVER
+    -- ========================================================================
+    local safeLeft = safeTab:AddGroupbox({ Side = "Left", Name = "Protection", IconName = "shield-alert" })
+    safeLeft:AddToggle("FBStaffDetect", { Text = "Staff Detection", Default = true, Callback = function(v) S.safety.staffDetect = v end })
+    safeLeft:AddDropdown("FBStaffAction", {
+        Text = "On Staff Join",
+        Values = { "Notify Only", "Notify + Stop", "Notify + Hop" },
+        Default = "Notify + Stop",
+        Callback = function(v) S.safety.staffAction = v end,
+    })
+    safeLeft:AddToggle("FBPlayerGuard", { Text = "Auto Disable Near Players", Default = true, Callback = function(v) S.safety.playerGuard = v end })
+    safeLeft:AddSlider("FBPlayerGuardDist", { Text = "Safe Disable Radius", Default = 300, Min = 50, Max = 1000, Rounding = 0, Compact = true, Suffix = " studs", Callback = function(v) S.safety.playerGuardDist = v end })
+    safeLeft:AddToggle("FBNearbyRetreat", { Text = "Nearby Player Auto Retreat", Default = false, Callback = function(v) S.safety.nearbyRetreat = v end })
+    safeLeft:AddSlider("FBNearbyRange", { Text = "Retreat Range", Default = 90, Min = 25, Max = 250, Rounding = 0, Compact = true, Suffix = " studs", Callback = function(v) S.safety.nearbyRange = v end })
+    safeLeft:AddToggle("FBAntiAFK", { Text = "Anti-AFK", Default = true, Callback = function(v) S.safety.antiAFK = v end })
+
+    local srvRight = safeTab:AddGroupbox({ Side = "Right", Name = "Server & Webhook", IconName = "server" })
+    srvRight:AddButton("Server Hop", function()
+        library:Notify("Finding open server...", 2)
+        task.spawn(function()
+            local ok, msg = hopToPublicServer()
+            if not ok then library:Notify("Server Hop failed: " .. tostring(msg), 3) end
+        end)
+    end):AddButton({
+        Text = "Rejoin",
+        DoubleClick = true,
+        Func = function()
+            TeleportService:TeleportToPlaceInstance(game.PlaceId, game.JobId, LocalPlayer)
+        end,
+    })
+    srvRight:AddDivider("Discord Webhook")
+    srvRight:AddInput("FBWebhookUrl", {
+        Text = "Webhook URL",
+        Placeholder = "https://discord.com/api/webhooks/...",
+        ClearTextOnFocus = false,
+        Finished = true,
+        Callback = function(v) S.safety.webhookUrl = v end,
+    })
+    srvRight:AddToggle("FBHookFruits", { Text = "Log World Fruits", Default = true, Callback = function(v) S.safety.webhookFruits = v end })
+    srvRight:AddToggle("FBHookChests", { Text = "Log Mythic Chests", Default = true, Callback = function(v) S.safety.webhookChests = v end })
+    srvRight:AddToggle("FBHookDealer", { Text = "Log Fruit Dealer", Default = true, Callback = function(v) S.safety.webhookDealer = v end })
+
+    -- ========================================================================
+    -- 11. SETTINGS (CONFIG + THEME + CODES + TELEMETRY)
+    -- ========================================================================
+    local sysBox = settingsTab:AddGroupbox({ Side = "Right", Name = "Theme, Codes & Info", IconName = "palette" })
+    sysBox:AddDropdown("FBUITheme", {
+        Text = "Theme",
+        Values = UI_THEME_ORDER,
+        Default = S.uiPrefs.theme,
+        Callback = function(v) applyTheme(v) end,
+    })
+    local codeInput = ""
+    sysBox:AddInput("FBCodeInput", {
+        Text = "Redeem Code",
+        Placeholder = "Enter code...",
+        ClearTextOnFocus = false,
+        Callback = function(v) codeInput = v end,
+    })
+    sysBox:AddButton("Redeem Code", function()
+        local rc = Remotes:FindFirstChild("RedeemCode")
+        if rc and codeInput ~= "" then
+            local ok, res = pcall(function() return rc:InvokeServer(codeInput) end)
+            library:Notify(ok and ("Code: " .. tostring(res)) or ("Failed: " .. tostring(res)), 3)
+        end
+    end):AddButton("Boost FPS", function()
+        for _, v in ipairs(Workspace:GetDescendants()) do
+            if v:IsA("ParticleEmitter") or v:IsA("Trail") then v.Enabled = false end
+        end
+        library:Notify("Particles disabled", 2.5)
+    end)
+    sysBox:AddButton({ Text = "Unload Hub", Risky = true, DoubleClick = true, Func = API.Unload })
+
+    sysBox:AddDivider("Live Account")
+    local lblAcct = sysBox:AddLabel("Lv: - | Beli: - | SP: -", true)
+    local lblHaki = sysBox:AddLabel("Buso: - | Ken: - | Conq: -", true)
+    local lblStats = sysBox:AddLabel("Fish: 0 | Parries: 0 | Chests: 0", true)
+
+    -- Auto-refresh mob & boss dropdowns silently
+    spawnLoop("AutoListRefresh", function()
+        task.wait(6)
+        pcall(function()
+            mobDrop:SetValues(getAvailableMobTypes())
+            bossDrop:SetValues(getAvailableBosses())
+        end)
+    end)
+
+    spawnLoop("LiveTelemetry", function()
+        local sd = getServerData()
+        local hp = sd.HakiUnlockProgression or {}
+        local arm = hp.Armament or {}
+        local obs = hp.Observation or {}
+        local conq = hp.Conqueror or {}
+        local armAdv = hp.Advancement and hp.Advancement.Armament or {}
+        local obsAdv = hp.Advancement and hp.Advancement.Observation or {}
+        local statusLine = getActiveStatusLine()
+        local hakiText = string.format(
+            "Buso: %s (Adv %d/3) | Ken: %s (Adv %d/3) | Conq: %s",
+            arm.Unlocked and "On" or "Lock", tonumber(armAdv.Clears) or 0,
+            obs.Unlocked and "On" or "Lock", tonumber(obsAdv.Clears) or 0,
+            conq.Unlocked and "On" or "Lock"
+        )
+        local ft = S._faction.getTelemetry()
+        local shipTargetHint = (ft.mode == "Marine") and "Pirate Raider / Bandit Junk (+Merit)" or "Marine Patrol (+Bounty)"
+        local shipFacLine = (ft.orderTier > 0)
+            and string.format("[%s] Target: %s | Open: T1-%d", ft.mode, shipTargetHint, ft.orderTier)
+            or string.format("[%s] Orders Locked: %s", ft.mode, tostring(ft.orderLockReason))
+        pcall(function()
+            if S._factionUI.header then S._factionUI.header:SetText(ft.headerLine) end
+            if S._factionUI.prog then S._factionUI.prog:SetText(ft.progressLine) end
+            if S._factionUI.hakiGate then S._factionUI.hakiGate:SetText(ft.hakiGateLine) end
+            if S._factionUI.commStatus then S._factionUI.commStatus:SetText(string.format("Commissions: %s | Claimed: %d", tostring(S.faction.repeatableStatus), tonumber(S.faction.repeatableClaimed) or 0)) end
+            lblAutoLive:SetText("[" .. ft.mode .. "] Status: " .. statusLine)
+            lblIslandBoss:SetText(string.format("Island Boss: %s | Kills: %d | Chests: %d", tostring(S.islandBoss.status), S.islandBoss.killed, S.islandBoss.chestsLooted))
+            lblStoryLive:SetText(string.format("Quest: %s | %s | Done: %d", tostring(S.story.currentQuest), tostring(S.story.currentTask), S.story.completedCount or 0))
+            lblQuestLive:SetText(string.format("Story: %s | Outpost: %s", tostring(S.story.status), tostring(S.outpost.status)))
+            lblShipLive:SetText(string.format("Ship: %s | Cycles: %d | Chests: %d", tostring(S.ship.status), S.ship.cycles, S.ship.chestsLooted))
+            if S._factionUI.shipFaction then S._factionUI.shipFaction:SetText(shipFacLine) end
+            lblFishLive:SetText(string.format("Fish: %s | Caught: %d | Angler Lv %s", tostring(S.fish.status), S.fish.caught, tostring(LocalPlayer:GetAttribute("AnglerLevel") or "-")))
+            lblLootLive:SetText(string.format("Loot: %s | Chests: %d | Fruits: %d", tostring(S.world.hopStatus), S.world.chestsLooted, S.world.fruitsCollected))
+            lblDealer:SetText("Stock: " .. tostring(S.world.dealerStatus))
+            lblFruitNotif:SetText(string.format("Notifier: %s | Found: %d", tostring(S.fruitNotifier.status), S.fruitNotifier.detectedCount))
+            lblAcct:SetText(string.format("%s [%s] | Lv %s | Beli %s | SP %s", LocalPlayer.Name, ft.mode, tostring(sd.Level or "-"), tostring(sd.Beli or "-"), tostring(sd.SP or 0)))
+            lblHaki:SetText(hakiText)
+            lblHakiTab:SetText(hakiText)
+            if S._factionUI.hakiGateTab then S._factionUI.hakiGateTab:SetText(ft.hakiGateLine) end
+            lblStats:SetText(string.format("Fish: %d (Angler %s) | Parries: %d | Chests: %d", S.fish.caught, tostring(LocalPlayer:GetAttribute("AnglerLevel") or "-"), S.parry.parryCount, S.world.chestsLooted))
+            if window.ReportScriptHeartbeat then
+                window:ReportScriptHeartbeat(statusLine ~= "Idle" and statusLine or ("Ready [" .. ft.mode .. "]"))
+            end
+            if window.SetFooterRight then
+                local statsSvc = game:GetService("Stats")
+                local pingItem = statsSvc and statsSvc.Network and statsSvc.Network.ServerStatsItem and statsSvc.Network.ServerStatsItem["Data Ping"]
+                local ping = pingItem and math.floor(pingItem:GetValue()) or 0
+                window:SetFooterRight(string.format("[%s]  v%s  %d ms", ft.mode, S.version, ping))
+            end
+        end)
+        task.wait(1.0)
+    end)
+
+    if managerLoader then
+        local okMgr, SaveManager = pcall(managerLoader)
+        if okMgr and type(SaveManager) == "table" then
+            local okSetup, errSetup = pcall(function()
+                if type(makefolder) == "function" and type(isfolder) == "function" then
+                    for _, dir in ipairs({ "BeverlyHub", "BeverlyHub/FourBlues" }) do
+                        if not isfolder(dir) then pcall(makefolder, dir) end
+                    end
+                end
+                local folder = "BeverlyHub/FourBlues/" .. string.format("%.0f", game.PlaceId)
+                SaveManager:SetLibrary(library)
+                SaveManager:IgnoreThemeSettings()
+                SaveManager:SetIgnoreIndexes({
+                    "FBUITheme",
+                    "FBAutoFarm",
+                    "FBAutoBoss",
+                    "FBAutoIslandBoss",
+                    "FBAutoStory",
+                    "FBAutoMission",
+                    "FBAutoOutpost",
+                    "FBAutoShipFarm",
+                    "FBAutoHopLoot",
+                    "FBAutoFish",
+                    "FBAutoObsTrial",
+                    "FBMarineAutoArrest",
+                    "FBMarineAutoRepeatable",
+                })
+                SaveManager:SetFolder(folder)
+                local cfgProxy = setmetatable({
+                    AddGroupbox = function(_, opts)
+                        local copy = table.clone(opts)
+                        copy.Side = "Left"
+                        return settingsTab:AddGroupbox(copy)
+                    end,
+                }, { __index = settingsTab })
+                SaveManager:BuildConfigSection(cfgProxy)
+                pcall(function() SaveManager:LoadAutoloadConfig() end)
+                S.saveManager = SaveManager
+            end)
+            if not okSetup then
+                warn("[BeverlyHub FourBlues] SaveManager setup warning: " .. tostring(errSetup))
+            end
+        end
+    end
+
+    if not library.Toggled and type(window.Toggle) == "function" then
+        pcall(window.Toggle, window, true)
+    end
+    library:Notify("Beverly Hub v" .. S.version .. " loaded!", 3.5)
+    return true
+end
+
+local okUI, errUI = xpcall(buildUI, debug.traceback)
+if not okUI then
+    warn("[BeverlyHub FourBlues] UI build failed: " .. tostring(errUI))
+end
