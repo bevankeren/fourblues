@@ -338,7 +338,7 @@ local S = {
         autoConqFarm = false,
         conqMinMobs = 4,
         conqChargeSec = 1.5,
-        conqFarmDepth = 7.2,
+        conqHoverHeight = 8.0,
         conqFarmStatus = "Idle",
         autoEmission = false,
         autoObsTrial = false,
@@ -7287,16 +7287,20 @@ spawnLoop("HakiAndStats", function()
 end)
 
 -- ============================================================================
--- AUTO CONQUEROR MOB FARM (GATHER >=4 MOBS -> UNDER-ATTACH -> 1.5s CHARGE)
+-- AUTO CONQUEROR MOB FARM v2 (SMART MAGNET GATHER >=4 MOBS -> ABOVE +8 STUDS -> 1.5s CHARGE)
 -- ============================================================================
 S._conqFarm = {}
 do
-    local holdCF = nil
+    local targetPos = nil       -- desired world Vector3 for HRP
+    local glideSpeed = 140      -- current smooth glide speed (studs/s)
+    local hoverPad = nil        -- invisible client-side solid sky pad so char stands cleanly upright
     local isCharging = false
     local wasActive = false
-    local gatherScanRadius = 460
-    local clusterMaxDist = 230
-    local packedRadius = 23
+    local pokedAt = {}          -- [mobModel] = os.clock() to avoid ping-ponging on 1 mob
+    local gatherScanRadius = 520
+    local clusterMaxDist = 240
+    local packedRadiusXZ = 24
+    local packedMaxDY = 20
 
     local function setConqStatus(msg)
         S.haki.conqFarmStatus = msg
@@ -7305,28 +7309,50 @@ do
         end
     end
 
+    local function destroyHoverPad()
+        if hoverPad then
+            pcall(function() hoverPad:Destroy() end)
+            hoverPad = nil
+        end
+    end
+
+    local function ensureHoverPad(pos)
+        if not hoverPad or not hoverPad.Parent then
+            destroyHoverPad()
+            local p = Instance.new("Part")
+            p.Name = "BeverlyConqHoverPad"
+            p.Size = Vector3.new(10, 1, 10)
+            p.Anchored = true
+            p.CanCollide = true
+            p.CanTouch = false
+            p.CanQuery = false
+            p.Transparency = 1
+            p.Parent = Workspace
+            hoverPad = p
+        end
+        hoverPad.CFrame = CFrame.new(pos.X, pos.Y - 3.35, pos.Z)
+    end
+
     local function releaseConqHoldSafely()
         if isCharging then
             isCharging = false
             pcall(function() fireCharRemote("Conqueror", "Release") end)
         end
-        if holdCF then
-            local lastPos = holdCF.Position
-            holdCF = nil
-            local char = getChar()
-            local hrp = getHRP(char)
-            if hrp then
-                local rp = RaycastParams.new()
-                rp.FilterType = Enum.RaycastFilterType.Exclude
-                rp.FilterDescendantsInstances = { char }
-                local hit = Workspace:Raycast(Vector3.new(lastPos.X, lastPos.Y + 40, lastPos.Z), Vector3.new(0, -100, 0), rp)
-                local safeY = hit and (hit.Position.Y + 4.5) or (lastPos.Y + 9.0)
-                hrp.AssemblyLinearVelocity = Vector3.zero
-                hrp.AssemblyAngularVelocity = Vector3.zero
-                hrp.CFrame = CFrame.new(lastPos.X, safeY, lastPos.Z)
-            end
-            restoreCollisions()
+        targetPos = nil
+        destroyHoverPad()
+        table.clear(pokedAt)
+        local char = getChar()
+        local hrp = getHRP(char)
+        if hrp then
+            hrp.AssemblyLinearVelocity = Vector3.zero
+            hrp.AssemblyAngularVelocity = Vector3.zero
         end
+    end
+
+    local function horizDist(a, b)
+        local dx = a.X - b.X
+        local dz = a.Z - b.Z
+        return math.sqrt(dx * dx + dz * dz)
     end
 
     local function collectNearbyMobs(myPos)
@@ -7338,8 +7364,16 @@ do
                 local pos = getModelPosition(m)
                 if pos then
                     local d = (pos - myPos).Magnitude
-                    if d <= gatherScanRadius and math.abs(pos.Y - myPos.Y) <= 120 then
-                        table.insert(list, { model = m, pos = pos, dist = d })
+                    if d <= gatherScanRadius and math.abs(pos.Y - myPos.Y) <= 160 then
+                        local st = tostring(m:GetAttribute("ServerState") or "Idle")
+                        table.insert(list, {
+                            model = m,
+                            pos = pos,
+                            dist = d,
+                            hdist = horizDist(pos, myPos),
+                            state = st,
+                            aggro = (st ~= "Idle" and st ~= "Resting"),
+                        })
                     end
                 end
             end
@@ -7348,13 +7382,37 @@ do
         return list
     end
 
-    local function pickBestAnchor(mobs, minMobs)
+    local function getPackedAround(mobs, centerPos)
+        local packed = {}
+        local sumX, sumZ, maxY = 0, 0, -math.huge
+        for _, item in ipairs(mobs) do
+            if item.model and item.model.Parent and isEntityAlive(item.model) then
+                local p = getModelPosition(item.model)
+                if p then
+                    item.pos = p
+                    if horizDist(p, centerPos) <= packedRadiusXZ and math.abs(p.Y - centerPos.Y) <= packedMaxDY then
+                        table.insert(packed, item)
+                        sumX = sumX + p.X
+                        sumZ = sumZ + p.Z
+                        if p.Y > maxY then maxY = p.Y end
+                    end
+                end
+            end
+        end
+        local n = #packed
+        if n > 0 then
+            return packed, Vector3.new(sumX / n, maxY, sumZ / n)
+        end
+        return packed, centerPos
+    end
+
+    local function pickBestCluster(mobs, minMobs)
         if #mobs < minMobs then return nil, {} end
         local bestAnchor, bestGroup = nil, nil
         for _, cand in ipairs(mobs) do
             local grp = {}
             for _, other in ipairs(mobs) do
-                if (other.pos - cand.pos).Magnitude <= clusterMaxDist then
+                if horizDist(other.pos, cand.pos) <= clusterMaxDist and math.abs(other.pos.Y - cand.pos.Y) <= 80 then
                     table.insert(grp, other)
                 end
             end
@@ -7367,43 +7425,52 @@ do
         end
         if not bestAnchor then return nil, {} end
         table.sort(bestGroup, function(a, b)
-            return (a.pos - bestAnchor.pos).Magnitude < (b.pos - bestAnchor.pos).Magnitude
+            return horizDist(a.pos, bestAnchor.pos) < horizDist(b.pos, bestAnchor.pos)
         end)
         return bestAnchor, bestGroup
     end
 
-    local function getPackedMobs(group, centerPos)
-        local packed = {}
-        local sum = Vector3.zero
-        for _, item in ipairs(group) do
-            if item.model and item.model.Parent and isEntityAlive(item.model) then
-                local p = getModelPosition(item.model)
-                if p then
-                    item.pos = p
-                    if (p - centerPos).Magnitude <= packedRadius then
-                        table.insert(packed, item)
-                        sum = sum + p
-                    end
-                end
-            end
-        end
-        local centroid = (#packed > 0) and (sum / #packed) or centerPos
-        return packed, centroid
-    end
-
-    addConn(RunService.Heartbeat:Connect(function()
+    -- Smooth upright glide & stable anti-jitter hover above +8 studs
+    addConn(RunService.Heartbeat:Connect(function(dt)
         if not S.live or S.unloading or E.FourBluesLoadEpoch ~= loadEpoch then return end
-        if S.haki.autoConqFarm and holdCF then
+        if S.haki.autoConqFarm and targetPos then
             local char = getChar()
             local hrp = getHRP(char)
             if hrp then
-                setCharNoclip()
+                local cur = hrp.Position
+                local delta = targetPos - cur
+                local dist = delta.Magnitude
+                local step = math.min(dist, math.max(25, glideSpeed) * math.clamp(dt, 0.005, 0.05))
+                local nextPos = (dist <= 0.35 or dist > 260) and targetPos or (cur + delta.Unit * step)
+                ensureHoverPad(nextPos)
+                -- Preserve current horizontal yaw (keep character cleanly upright!)
+                local lv = hrp.CFrame.LookVector
+                local flatLook = Vector3.new(lv.X, 0, lv.Z)
+                local rotCF = (flatLook.Magnitude > 0.05) and CFrame.lookAt(Vector3.zero, flatLook.Unit) or CFrame.identity
                 hrp.AssemblyLinearVelocity = Vector3.zero
                 hrp.AssemblyAngularVelocity = Vector3.zero
-                hrp.CFrame = holdCF
+                hrp.CFrame = CFrame.new(nextPos) * rotCF
             end
+        elseif hoverPad then
+            destroyHoverPad()
         end
     end))
+
+    local function glideTo(destPos, speed, maxSec, stopCheckFn)
+        glideSpeed = speed or 140
+        targetPos = destPos
+        local deadline = os.clock() + (maxSec or 2.5)
+        while os.clock() < deadline and S.haki.autoConqFarm and S.live and not S.unloading do
+            if stopCheckFn and stopCheckFn() then return true end
+            local hrp = getHRP()
+            if not hrp then return false end
+            if (hrp.Position - destPos).Magnitude <= 2.5 then
+                return true
+            end
+            task.wait(0.05)
+        end
+        return false
+    end
 
     spawnLoop("AutoConqFarm", function()
         if not S.haki.autoConqFarm then
@@ -7420,58 +7487,106 @@ do
         local char = getChar()
         local hrp = getHRP(char)
         if not hrp or not isEntityAlive(char) then
-            holdCF = nil
+            targetPos = nil
+            destroyHoverPad()
             setConqStatus("Waiting character...")
             task.wait(0.4)
             return
         end
 
         local minMobs = math.max(1, math.floor(tonumber(S.haki.conqMinMobs) or 4))
-        local depth = math.clamp(tonumber(S.haki.conqFarmDepth) or 7.2, 4.5, 11.0)
+        local hoverH = math.clamp(tonumber(S.haki.conqHoverHeight) or 8.0, 5.0, 15.0)
         local chargeSec = math.clamp(tonumber(S.haki.conqChargeSec) or 1.5, 0.3, 4.0)
 
         local mobs = collectNearbyMobs(hrp.Position)
-        local anchor, group = pickBestAnchor(mobs, minMobs)
-        if not anchor then
-            holdCF = nil
+        if #mobs < minMobs then
+            targetPos = nil
+            destroyHoverPad()
             setConqStatus(string.format("Need %d mobs (found %d)", minMobs, #mobs))
             task.wait(0.6)
             return
         end
 
-        -- Use anchor position as rally point to pull >= minMobs tightly together
-        local rallyPos = anchor.pos
-        local packed, centroid = getPackedMobs(group, rallyPos)
+        -- Check how many mobs are ALREADY stacked right below us!
+        local packed, centroid = getPackedAround(mobs, hrp.Position)
 
-        -- Phase 1: Gather until at least minMobs (default 4) are stacked within packedRadius
+        -- Phase 1: Smart Magnet Gather until >= minMobs are stacked tightly within packedRadiusXZ
         if #packed < minMobs then
-            setConqStatus(string.format("Gathering %d/%d mobs...", #packed, minMobs))
-            local pullLimit = math.min(#group, minMobs + 2)
-            for i = 1, pullLimit do
-                if not S.haki.autoConqFarm or not S.live or S.unloading then break end
-                local item = group[i]
+            -- Determine our pack rally center: if we already have >=1 aggroed mob near us, anchor around them;
+            -- otherwise pick the densest cluster of >= minMobs.
+            local rallyCenter = centroid
+            local candidatePool = mobs
+            if #packed == 0 then
+                local anchor, grp = pickBestCluster(mobs, minMobs)
+                if not anchor then
+                    targetPos = nil
+                    destroyHoverPad()
+                    setConqStatus(string.format("No cluster of %d mobs", minMobs))
+                    task.wait(0.6)
+                    return
+                end
+                rallyCenter = anchor.pos
+                candidatePool = grp
+            end
+
+            -- Pick the closest un-packed mob to pull into our pack (prefer not recently poked)
+            local now = os.clock()
+            local nextPull = nil
+            local bestScore = math.huge
+            for _, item in ipairs(candidatePool) do
                 if item.model and item.model.Parent and isEntityAlive(item.model) then
-                    local mp = getModelPosition(item.model)
-                    if mp and (mp - rallyPos).Magnitude > (packedRadius * 0.75) then
-                        -- Briefly dip near mob to trigger aggro safely, then pull back to rally point
-                        holdCF = CFrame.new(mp.X, mp.Y - 4.2, mp.Z) * CFrame.Angles(math.rad(90), 0, 0)
-                        task.wait(0.28)
-                        -- Refresh rally point toward current centroid
-                        local curP, curC = getPackedMobs(group, rallyPos)
-                        if #curP >= minMobs then
-                            packed, centroid = curP, curC
-                            break
+                    local dToRally = horizDist(item.pos, rallyCenter)
+                    if dToRally > (packedRadiusXZ * 0.72) and dToRally <= clusterMaxDist then
+                        local recentPenalty = (pokedAt[item.model] and (now - pokedAt[item.model]) < 4.0) and 140 or 0
+                        local idleBonus = (not item.aggro) and -25 or 0
+                        local score = dToRally + recentPenalty + idleBonus
+                        if score < bestScore then
+                            bestScore = score
+                            nextPull = item
                         end
                     end
                 end
             end
-            -- Hold right under rally point so aggroed mobs walk in and stack on top of us
-            holdCF = CFrame.new(rallyPos.X, rallyPos.Y - depth, rallyPos.Z) * CFrame.Angles(math.rad(90), 0, 0)
-            local waitUntil = os.clock() + 1.15
-            while os.clock() < waitUntil and S.haki.autoConqFarm and S.live and not S.unloading do
-                packed, centroid = getPackedMobs(group, rallyPos)
+
+            if nextPull then
+                pokedAt[nextPull.model] = now
+                setConqStatus(string.format("Pulling %d/%d (%dm)...", #packed, minMobs, math.floor(nextPull.hdist)))
+                -- Glide smoothly above the mob (+6.5 studs) with clear LOS so it aggros immediately
+                local mp = getModelPosition(nextPull.model) or nextPull.pos
+                glideTo(Vector3.new(mp.X, mp.Y + math.min(hoverH, 6.8), mp.Z), 155, 2.2)
+
+                -- Wait briefly until mob aggros (state leaves Idle) or 0.55s max
+                local pokeEnd = os.clock() + 0.55
+                while os.clock() < pokeEnd and S.haki.autoConqFarm and S.live and not S.unloading do
+                    local st = tostring(nextPull.model:GetAttribute("ServerState") or "Idle")
+                    if st ~= "Idle" and st ~= "Resting" then break end
+                    local curP = getModelPosition(nextPull.model)
+                    if curP then
+                        targetPos = Vector3.new(curP.X, curP.Y + 6.0, curP.Z)
+                    end
+                    task.wait(0.08)
+                end
+
+                -- Smoothly escort the pulled mob back to rallyCenter at escort speed (56 studs/s) so it never loses aggro!
+                local escTarget = Vector3.new(rallyCenter.X, rallyCenter.Y + hoverH, rallyCenter.Z)
+                glideTo(escTarget, 58, 2.8, function()
+                    local mNow = collectNearbyMobs(hrp.Position)
+                    local pNow = getPackedAround(mNow, hrp.Position)
+                    return #pNow >= minMobs
+                end)
+            else
+                -- Move directly above rallyCenter and wait for chasing mobs to converge under us
+                glideTo(Vector3.new(rallyCenter.X, rallyCenter.Y + hoverH, rallyCenter.Z), 120, 1.8)
+            end
+
+            -- Hold calmly at +hoverH above pack center while chasing mobs run underneath us
+            local convergeUntil = os.clock() + 1.35
+            while os.clock() < convergeUntil and S.haki.autoConqFarm and S.live and not S.unloading do
+                mobs = collectNearbyMobs(hrp.Position)
+                packed, centroid = getPackedAround(mobs, hrp.Position)
                 if #packed > 0 then
-                    holdCF = CFrame.new(centroid.X, centroid.Y - depth, centroid.Z) * CFrame.Angles(math.rad(90), 0, 0)
+                    glideSpeed = 85
+                    targetPos = Vector3.new(centroid.X, centroid.Y + hoverH, centroid.Z)
                 end
                 setConqStatus(string.format("Gathering %d/%d mobs...", #packed, minMobs))
                 if #packed >= minMobs then break end
@@ -7482,35 +7597,56 @@ do
             end
         end
 
-        -- Phase 2: Attached safely beneath >= minMobs stacked mobs
-        holdCF = CFrame.new(centroid.X, centroid.Y - depth, centroid.Z) * CFrame.Angles(math.rad(90), 0, 0)
+        -- Phase 2: Stable Hover at +8 studs ABOVE the >= minMobs pack
+        glideSpeed = 80
+        targetPos = Vector3.new(centroid.X, centroid.Y + hoverH, centroid.Z)
 
         local now = os.clock()
-        local cdLeft = 20.5 - (now - (S.haki.lastConqAt or 0))
+        local cdLeft = 20.4 - (now - (S.haki.lastConqAt or 0))
         if cdLeft > 0 then
-            setConqStatus(string.format("Attached (%d mobs) | CD %.1fs", #packed, cdLeft))
-            task.wait(0.2)
+            setConqStatus(string.format("Above +%.0f (%d mobs) | CD %.1fs", hoverH, #packed, cdLeft))
+            task.wait(0.18)
             return
         end
 
-        -- Phase 3: Cast Spirit Domination -> hold exactly chargeSec (default 1.5s) while tracking centroid -> Release
+        -- Ensure character is cleanly settled at +hoverH and in Idle before casting
+        local settleUntil = os.clock() + 0.55
+        while os.clock() < settleUntil and S.haki.autoConqFarm and S.live and not S.unloading do
+            local st = tostring(char:GetAttribute("ServerState") or "Idle")
+            if st == "Idle" and (hrp.Position - targetPos).Magnitude <= 3.0 then
+                break
+            end
+            task.wait(0.05)
+        end
+
+        -- Re-verify >= minMobs are STILL stacked below before spending 20s cooldown!
+        mobs = collectNearbyMobs(hrp.Position)
+        packed, centroid = getPackedAround(mobs, hrp.Position)
+        if #packed < minMobs then
+            return
+        end
+        targetPos = Vector3.new(centroid.X, centroid.Y + hoverH, centroid.Z)
+
+        -- Phase 3: Cast Spirit Domination -> hold exactly chargeSec (1.5s) while tracking centroid -> Release
         isCharging = true
         S.haki.lastConqAt = os.clock()
         fireCharRemote("Conqueror", "Cast", false)
         local releaseAt = os.clock() + chargeSec
         while os.clock() < releaseAt and S.haki.autoConqFarm and S.live and not S.unloading do
-            local pNow, cNow = getPackedMobs(group, centroid)
+            local mNow = collectNearbyMobs(hrp.Position)
+            local pNow, cNow = getPackedAround(mNow, hrp.Position)
             if #pNow > 0 then
                 packed, centroid = pNow, cNow
-                holdCF = CFrame.new(centroid.X, centroid.Y - depth, centroid.Z) * CFrame.Angles(math.rad(90), 0, 0)
+                glideSpeed = 70
+                targetPos = Vector3.new(centroid.X, centroid.Y + hoverH, centroid.Z)
             end
-            setConqStatus(string.format("Charging Conq %.1fs (%d mobs)", math.max(0, releaseAt - os.clock()), #packed))
+            setConqStatus(string.format("Charging %.1fs (%d mobs)", math.max(0, releaseAt - os.clock()), #packed))
             task.wait(0.05)
         end
         isCharging = false
         fireCharRemote("Conqueror", "Release")
         S.haki.lastConqAt = os.clock()
-        setConqStatus(string.format("Conq Released! (%d mobs)", #packed))
+        setConqStatus(string.format("Released! (%d mobs)", #packed))
         task.wait(0.35)
     end)
 
@@ -17751,6 +17887,16 @@ local function buildUI()
         Compact = true,
         Suffix = " s",
         Callback = function(v) S.haki.conqChargeSec = v end,
+    })
+    hakiLeft:AddSlider("FBConqHoverHeight", {
+        Text = "Hover Height Above Mobs",
+        Default = 8,
+        Min = 5,
+        Max = 14,
+        Rounding = 0,
+        Compact = true,
+        Suffix = " studs",
+        Callback = function(v) S.haki.conqHoverHeight = v end,
     })
     hakiLeft:AddDivider("Buso & Observation")
     hakiLeft:AddToggle("FBAutoEmission", {
