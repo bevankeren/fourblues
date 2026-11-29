@@ -2986,6 +2986,8 @@ do
                 ["117799759836794"] = true, ["120473407862992"] = true, ["127772350852109"] = true,
                 ["135174582239385"] = true, ["135232693398809"] = true, ["139713570893557"] = true,
                 ["74690316942787"]  = true, ["81081601073376"]  = true, ["119486934699817"] = true,
+                -- Sonnar & GoaCentipede spawn/intro/wake non-attacks (3)
+                ["132462828797874"] = true, ["85175034883848"]  = true, ["115231198731404"] = true,
             }
             local function isNonAttackKey(key)
                 local low = string.lower(tostring(key or ""))
@@ -3718,6 +3720,15 @@ do
                     ["100393207364350"] = { name = "SandCroc:DeathRollCatch", kind = "Skill", hitFrac = 0.36, fallbackSec = 0.38, range = 16.0, width = 9.0, lunge = 6.0, aoe = false, action = "Dodge", isSkill = true, isDashMove = true, multiHits = 1, multiInterval = 0, precision = true },
                     ["114679940525222"] = { name = "SandCroc:SandAmbush", kind = "Skill", hitFrac = 0.44, fallbackSec = 0.46, range = 18.0, width = 18.0, lunge = 4.0, aoe = true, action = "Block", isSkill = true, isDashMove = true, multiHits = 1, multiInterval = 0, precision = true },
                     ["129966519760742"] = { name = "SandCroc:TailClub", kind = "Skill", hitFrac = 0.44, fallbackSec = 0.42, range = 16.0, width = 12.0, lunge = 3.0, aoe = true, action = "Block", isSkill = true, isDashMove = false, multiHits = 1, multiInterval = 0, precision = true },
+                    -- Sonnar (Skypiea Cloud God Boss — PlaceVersion 1310 update) (8)
+                    ["93714326124901"]  = { name = "Sonnar:Bell Toll", kind = "Skill", hitFrac = 0.46, fallbackSec = 0.50, range = 36.0, width = 36.0, lunge = 0.0, aoe = true, action = "Block", isSkill = true, isDashMove = false, multiHits = 1, multiInterval = 0, precision = true },
+                    ["103885409753707"] = { name = "Sonnar:Chain Arc", kind = "Skill", hitFrac = 0.44, fallbackSec = 0.46, range = 52.0, width = 12.0, lunge = 0.0, projVel = 120, aoe = false, action = "Block", isSkill = true, isProjCast = true, isDashMove = false, multiHits = 1, multiInterval = 0, precision = true },
+                    ["84390789057920"]  = { name = "Sonnar:Final Toll", kind = "Skill", hitFrac = 0.58, fallbackSec = 0.72, range = 44.0, width = 44.0, lunge = 0.0, aoe = true, action = "Dodge", isSkill = true, isHeavy = true, isDashMove = false, multiHits = 1, multiInterval = 0, precision = true },
+                    ["132791734092051"] = { name = "Sonnar:Flash Step", kind = "Skill", hitFrac = 0.52, fallbackSec = 0.36, range = 40.0, width = 9.0, lunge = 28.0, aoe = false, action = "Block", isSkill = true, isDashMove = true, multiHits = 1, multiInterval = 0, precision = true },
+                    ["101947613079970"] = { name = "Sonnar:Fork Strike", kind = "Skill", hitFrac = 0.42, fallbackSec = 0.38, range = 18.0, width = 10.0, lunge = 6.0, aoe = false, action = "Block", isSkill = true, isDashMove = false, multiHits = 2, multiInterval = 0.24, precision = true },
+                    ["122140857736657"] = { name = "Sonnar:Six Bells Judgment", kind = "Skill", hitFrac = 0.52, fallbackSec = 0.65, range = 68.0, width = 22.0, lunge = 0.0, aoe = true, action = "Dodge", isSkill = true, isDashMove = false, multiHits = 3, multiInterval = 0.32, precision = true },
+                    ["109939789743799"] = { name = "Sonnar:Sky Lance", kind = "Skill", hitFrac = 0.46, fallbackSec = 0.48, range = 62.0, width = 12.0, lunge = 0.0, projVel = 135, aoe = true, action = "Block", isSkill = true, isProjCast = true, isDashMove = false, multiHits = 1, multiInterval = 0, precision = true },
+                    ["113339011882346"] = { name = "Sonnar:Thunder Serpent", kind = "Skill", hitFrac = 0.56, fallbackSec = 0.68, range = 68.0, width = 16.0, lunge = 0.0, projVel = 105, aoe = true, action = "Dodge", isSkill = true, isProjCast = true, isChargeSkill = true, isDashMove = false, multiHits = 1, multiInterval = 0, precision = true },
                 }
                 for idStr, info in pairs(tbl) do registerAnim(idStr, info, true) end
             end
@@ -5901,6 +5912,28 @@ do
                                 source = "Hassan:ScimitarFan", priority = 3, hasGroundGeo = false,
                                 range = 18, width = 14, lunge = 4, aoe = false, multiHits = 3, multiInterval = 0.28,
                             })
+                        end)
+
+                        -- Sonnar (Skypiea Cloud God Boss — 4 modules)
+                        hookModFn(findMod(mobFx, "Sonnar", "Six Bells Judgment"), "Lock", function(caster, pos, radius)
+                            if typeof(pos) == "Vector3" then
+                                scheduleFixedZone(caster, pos, os.clock() + 0.55, (tonumber(radius) or 10) + 2.5, "Sonnar:SixBellsLock", "Dodge")
+                            end
+                        end)
+                        hookModFn(findMod(mobFx, "Sonnar", "Final Toll"), "Drop", function(caster, pos, radius)
+                            if typeof(pos) == "Vector3" then
+                                scheduleFixedZone(caster, pos, os.clock() + 0.35, (tonumber(radius) or 18) + 3.0, "Sonnar:FinalTollDrop", "Dodge")
+                            end
+                        end)
+                        hookModFn(findMod(mobFx, "Sonnar", "Flash Step"), "Arrive", function(caster, pos, radius)
+                            if typeof(pos) == "Vector3" then
+                                scheduleFixedZone(caster, pos, os.clock() + 0.14, (tonumber(radius) or 10) + 4.0, "Sonnar:FlashStepJab", "Block")
+                            end
+                        end)
+                        hookModFn(findMod(mobFx, "Sonnar", "Bell Toll"), "Cast", function(caster, cf)
+                            if typeof(cf) == "CFrame" then
+                                scheduleFixedZone(caster, cf.Position, os.clock() + 0.42, 34, "Sonnar:BellTollCast", "Block")
+                            end
                         end)
 
                         -- Dren (2 modules)
@@ -12730,21 +12763,43 @@ do
         pcall(function()
             local mods = ReplicatedStorage:FindFirstChild("Modules")
             local shared = mods and mods:FindFirstChild("Shared")
-            local anims = shared and shared:FindFirstChild("Animations")
-            if not anims then return end
-            local styleMod = anims:FindFirstChild("StyleAnimations")
-            if styleMod and styleMod:IsA("ModuleScript") then
-                local ok, tbl = pcall(require, styleMod)
-                if ok and type(tbl) == "table" then
-                    walkStyleAnims(tbl, nil, 0)
+            local ah = shared and shared:FindFirstChild("AnimationHandler")
+            local anims = (ah and ah:FindFirstChild("Animations")) or (shared and shared:FindFirstChild("Animations"))
+            if anims then
+                local styleMod = anims:FindFirstChild("StyleAnimations")
+                if styleMod and styleMod:IsA("ModuleScript") then
+                    local ok, tbl = pcall(require, styleMod)
+                    if ok and type(tbl) == "table" then
+                        walkStyleAnims(tbl, nil, 0)
+                    end
+                end
+                local skillMod = anims:FindFirstChild("SkillAnimations")
+                if skillMod and skillMod:IsA("ModuleScript") then
+                    local ok, tbl = pcall(require, skillMod)
+                    if ok and type(tbl) == "table" then
+                        walkSkillAnims(tbl, nil, 0)
+                    end
                 end
             end
-            local skillMod = anims:FindFirstChild("SkillAnimations")
-            if skillMod and skillMod:IsA("ModuleScript") then
-                local ok, tbl = pcall(require, skillMod)
-                if ok and type(tbl) == "table" then
-                    walkSkillAnims(tbl, nil, 0)
+            -- Fallback: walk Animation instances directly under ReplicatedStorage.StyleAnimations / SkillAnimations
+            local function walkAnimFolder(folder, isSkill)
+                if not folder then return end
+                for _, grp in ipairs(folder:GetChildren()) do
+                    if not (isSkill and SKIP_SKILL_CATS[grp.Name]) then
+                        local lbl = cleanStyleLabel(grp.Name)
+                        if lbl then
+                            for _, desc in ipairs(grp:GetDescendants()) do
+                                if desc:IsA("Animation") and not SKIP_ANIM_KEYS[desc.Name] then
+                                    registerStyleAnim(desc.AnimationId, lbl, (not isSkill) and grp.Name == "Boxing")
+                                end
+                            end
+                        end
+                    end
                 end
+            end
+            if next(animToStyle) == nil then
+                walkAnimFolder(ReplicatedStorage:FindFirstChild("StyleAnimations"), false)
+                walkAnimFolder(ReplicatedStorage:FindFirstChild("SkillAnimations"), true)
             end
         end)
     end
@@ -15970,12 +16025,48 @@ local function updateHakiHudUI()
 
     local armL, armR, armC = formatAdvRow("Buso", adv and adv.Armament)
     local obsL, obsR, obsC = formatAdvRow("Obs", adv and adv.Observation)
-    local conqEntry = (adv and adv.Conqueror) or (snap and snap.Conqueror)
+    local awkConq = snap and snap.Awakening and snap.Awakening.Conqueror
+    local advConq = adv and adv.Conqueror
+    local wpData = snap and snap.Willpower
     local conqL, conqR, conqC
-    if type(conqEntry) == "table" then
-        conqL, conqR, conqC = formatAdvRow("Conq", conqEntry)
+    if type(awkConq) == "table" and awkConq.Unlocked ~= true then
+        if awkConq.Open == true then
+            local frac = math.clamp(tonumber(awkConq.Fraction) or 0, 0, 1)
+            local xp = math.floor(frac * 300 + 0.5)
+            local pct = math.floor(frac * 100 + 0.5)
+            local cd = getHudCooldownRemaining(awkConq)
+            conqL = string.format("Conq Awk (%d/300)", xp)
+            if cd > 0 then
+                conqR, conqC = "CD " .. formatHudCd(cd), Color3.fromRGB(255, 118, 98)
+            elseif awkConq.Ready == true or awkConq.Full == true then
+                conqR, conqC = "ERUPT!", Color3.fromRGB(255, 214, 92)
+            elseif frac >= 0.5 then
+                conqR, conqC = string.format("%d%% LIVE", pct), Color3.fromRGB(255, 165, 255)
+            else
+                conqR, conqC = string.format("%d%%", pct), Color3.fromRGB(198, 162, 255)
+            end
+        else
+            conqL, conqR, conqC = "Conq Awk", "NEED ADV", Color3.fromRGB(145, 150, 160)
+        end
+    elseif type(advConq) == "table" then
+        if advConq.Unlocked == true and type(wpData) == "table" then
+            conqL = string.format("Conq (WP Lv.%d)", math.floor(tonumber(wpData.Level) or 0))
+            conqR, conqC = "UNLOCKED", Color3.fromRGB(110, 235, 145)
+        else
+            conqL, conqR, conqC = formatAdvRow("Adv Conq", advConq)
+        end
     else
         conqL, conqR, conqC = "Conqueror", "LOCKED", Color3.fromRGB(145, 150, 160)
+    end
+
+    if not hasActive then
+        local armDone = adv and adv.Armament and adv.Armament.Unlocked == true
+        local obsDone = adv and adv.Observation and adv.Observation.Unlocked == true
+        if armDone and obsDone and type(awkConq) == "table" and awkConq.Open == true and awkConq.Unlocked ~= true then
+            hakiHudState.hintLbl.Text = "Conq XP: Boss+15 | KO+15 | Grip+10 (K)"
+        elseif armDone and obsDone and type(advConq) == "table" and advConq.Unlocked ~= true then
+            hakiHudState.hintLbl.Text = "Adv Conq: Spirit Domination (K) +10/hit"
+        end
     end
 
     local entries = {
@@ -15995,12 +16086,19 @@ local function updateHakiHudUI()
     if not hasActive then
         local armCd = adv and adv.Armament and getHudCooldownRemaining(adv.Armament) or 0
         local obsCd = adv and adv.Observation and getHudCooldownRemaining(adv.Observation) or 0
-        if (adv and adv.Armament and adv.Armament.Armed and armCd == 0) or (adv and adv.Observation and adv.Observation.Armed and obsCd == 0) then
-            hakiHudState.badgeLbl.Text = "ARMED"
+        local conqCd = (advConq and getHudCooldownRemaining(advConq) or 0) + (awkConq and getHudCooldownRemaining(awkConq) or 0)
+        if (adv and adv.Armament and adv.Armament.Armed and armCd == 0)
+            or (adv and adv.Observation and adv.Observation.Armed and obsCd == 0)
+            or (advConq and advConq.Armed and conqCd == 0)
+            or (awkConq and awkConq.Open and not awkConq.Unlocked and (awkConq.Ready or awkConq.Full) and conqCd == 0) then
+            hakiHudState.badgeLbl.Text = "READY"
             hakiHudState.badgeLbl.TextColor3 = Color3.fromRGB(255, 214, 92)
-        elseif armCd > 0 or obsCd > 0 then
+        elseif armCd > 0 or obsCd > 0 or conqCd > 0 then
             hakiHudState.badgeLbl.Text = "COOLDOWN"
             hakiHudState.badgeLbl.TextColor3 = Color3.fromRGB(255, 118, 98)
+        elseif awkConq and awkConq.Open and not awkConq.Unlocked then
+            hakiHudState.badgeLbl.Text = "CONQ AWK"
+            hakiHudState.badgeLbl.TextColor3 = Color3.fromRGB(198, 162, 255)
         else
             hakiHudState.badgeLbl.Text = "GRIND"
             hakiHudState.badgeLbl.TextColor3 = Color3.fromRGB(165, 170, 180)
