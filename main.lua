@@ -7287,12 +7287,13 @@ spawnLoop("HakiAndStats", function()
 end)
 
 -- ============================================================================
--- AUTO CONQUEROR MOB FARM v2 (SMART MAGNET GATHER >=4 MOBS -> ABOVE +8 STUDS -> 1.5s CHARGE)
+-- AUTO CONQUEROR MOB FARM v3 (BEHIND-MOB 1-HIT AGGRO PULL -> ABOVE +8 STUDS -> 1.5s CHARGE)
 -- ============================================================================
 S._conqFarm = {}
 do
     local targetPos = nil       -- desired world Vector3 for HRP
-    local glideSpeed = 140      -- current smooth glide speed (studs/s)
+    local targetLookPos = nil   -- optional Vector3 to face horizontally (used during behind-mob 1-hit pull)
+    local glideSpeed = 155      -- current smooth glide speed (studs/s)
     local hoverPad = nil        -- invisible client-side solid sky pad so char stands cleanly upright
     local isCharging = false
     local wasActive = false
@@ -7339,6 +7340,7 @@ do
             pcall(function() fireCharRemote("Conqueror", "Release") end)
         end
         targetPos = nil
+        targetLookPos = nil
         destroyHoverPad()
         table.clear(pokedAt)
         local char = getChar()
@@ -7353,6 +7355,21 @@ do
         local dx = a.X - b.X
         local dz = a.Z - b.Z
         return math.sqrt(dx * dx + dz * dz)
+    end
+
+    local function getBehindMobPos(mobModel, backDist)
+        local mhrp = mobModel and mobModel:FindFirstChild("HumanoidRootPart")
+        if mhrp and mhrp:IsA("BasePart") then
+            local lv = mhrp.CFrame.LookVector
+            local flat = Vector3.new(lv.X, 0, lv.Z)
+            local dir = (flat.Magnitude > 0.05) and flat.Unit or Vector3.new(0, 0, -1)
+            return mhrp.Position - dir * (backDist or 4.5), mhrp.Position
+        end
+        local mp = getModelPosition(mobModel)
+        if mp then
+            return mp + Vector3.new(0, 0, backDist or 4.5), mp
+        end
+        return nil, nil
     end
 
     local function collectNearbyMobs(myPos)
@@ -7430,7 +7447,7 @@ do
         return bestAnchor, bestGroup
     end
 
-    -- Smooth upright glide & stable anti-jitter hover above +8 studs
+    -- Smooth upright glide & stable anti-jitter hover (faces mob during behind-pull, upright at +8 studs for Conq)
     addConn(RunService.Heartbeat:Connect(function(dt)
         if not S.live or S.unloading or E.FourBluesLoadEpoch ~= loadEpoch then return end
         if S.haki.autoConqFarm and targetPos then
@@ -7443,10 +7460,15 @@ do
                 local step = math.min(dist, math.max(25, glideSpeed) * math.clamp(dt, 0.005, 0.05))
                 local nextPos = (dist <= 0.35 or dist > 260) and targetPos or (cur + delta.Unit * step)
                 ensureHoverPad(nextPos)
-                -- Preserve current horizontal yaw (keep character cleanly upright!)
-                local lv = hrp.CFrame.LookVector
-                local flatLook = Vector3.new(lv.X, 0, lv.Z)
-                local rotCF = (flatLook.Magnitude > 0.05) and CFrame.lookAt(Vector3.zero, flatLook.Unit) or CFrame.identity
+                local rotCF
+                if targetLookPos then
+                    local aim = Vector3.new(targetLookPos.X - nextPos.X, 0, targetLookPos.Z - nextPos.Z)
+                    rotCF = (aim.Magnitude > 0.05) and CFrame.lookAt(Vector3.zero, aim.Unit) or CFrame.identity
+                else
+                    local lv = hrp.CFrame.LookVector
+                    local flatLook = Vector3.new(lv.X, 0, lv.Z)
+                    rotCF = (flatLook.Magnitude > 0.05) and CFrame.lookAt(Vector3.zero, flatLook.Unit) or CFrame.identity
+                end
                 hrp.AssemblyLinearVelocity = Vector3.zero
                 hrp.AssemblyAngularVelocity = Vector3.zero
                 hrp.CFrame = CFrame.new(nextPos) * rotCF
@@ -7457,19 +7479,78 @@ do
     end))
 
     local function glideTo(destPos, speed, maxSec, stopCheckFn)
-        glideSpeed = speed or 140
+        glideSpeed = speed or 155
         targetPos = destPos
         local deadline = os.clock() + (maxSec or 2.5)
         while os.clock() < deadline and S.haki.autoConqFarm and S.live and not S.unloading do
             if stopCheckFn and stopCheckFn() then return true end
             local hrp = getHRP()
             if not hrp then return false end
-            if (hrp.Position - destPos).Magnitude <= 2.5 then
+            if (hrp.Position - destPos).Magnitude <= 2.4 then
                 return true
             end
             task.wait(0.05)
         end
         return false
+    end
+
+    local function pullMobFromBehind(char, mobModel, hoverH)
+        if not (mobModel and mobModel.Parent and isEntityAlive(mobModel)) then return false end
+        local mHum = mobModel:FindFirstChildOfClass("Humanoid")
+        local startHP = mHum and mHum.Health or 0
+        if S._ensureWeaponEquipped then pcall(S._ensureWeaponEquipped, char) end
+
+        -- Glide behind mob's back (4.5 studs behind, facing mob) and land 1 clean M1 hit to guarantee aggro
+        local behindP, mobP = getBehindMobPos(mobModel, 4.5)
+        if not behindP then return false end
+        targetLookPos = mobP
+        glideTo(behindP, 185, 2.0)
+
+        local hitConfirmed = false
+        for attempt = 1, 2 do
+            if not (S.haki.autoConqFarm and S.live and not S.unloading and mobModel.Parent and isEntityAlive(mobModel)) then
+                break
+            end
+            local bP, mP = getBehindMobPos(mobModel, 4.2)
+            if not bP then break end
+            targetPos = bP
+            targetLookPos = mP
+            glideSpeed = 185
+            task.wait(0.06)
+            if S._fastM1 and S._fastM1.firePulse then
+                S._fastM1.firePulse(char, 0.04)
+            else
+                fireCharRemote("Attack", true, false, false, nil, false, nil, nil)
+                task.delay(0.02, function() fireCharRemote("Attack", false) end)
+            end
+            -- Stay glued behind mob's back while M1 connects, confirm via HP drop or state leaving Idle
+            local checkUntil = os.clock() + 0.42
+            while os.clock() < checkUntil and S.haki.autoConqFarm and S.live and not S.unloading do
+                local b2, m2 = getBehindMobPos(mobModel, 4.2)
+                if b2 then
+                    targetPos = b2
+                    targetLookPos = m2
+                end
+                local curHP = mHum and mHum.Health or startHP
+                local st = tostring(mobModel:GetAttribute("ServerState") or "Idle")
+                if (startHP > 0 and curHP < startHP - 0.5) or (st ~= "Idle" and st ~= "Resting") then
+                    hitConfirmed = true
+                    break
+                end
+                task.wait(0.05)
+            end
+            if hitConfirmed then break end
+        end
+
+        -- Pop cleanly up to +hoverH above the mob right after tagging it
+        targetLookPos = nil
+        local endP = getModelPosition(mobModel)
+        if endP then
+            glideSpeed = 160
+            targetPos = Vector3.new(endP.X, endP.Y + hoverH, endP.Z)
+            task.wait(0.1)
+        end
+        return hitConfirmed
     end
 
     spawnLoop("AutoConqFarm", function()
@@ -7488,6 +7569,7 @@ do
         local hrp = getHRP(char)
         if not hrp or not isEntityAlive(char) then
             targetPos = nil
+            targetLookPos = nil
             destroyHoverPad()
             setConqStatus("Waiting character...")
             task.wait(0.4)
@@ -7501,25 +7583,25 @@ do
         local mobs = collectNearbyMobs(hrp.Position)
         if #mobs < minMobs then
             targetPos = nil
+            targetLookPos = nil
             destroyHoverPad()
             setConqStatus(string.format("Need %d mobs (found %d)", minMobs, #mobs))
             task.wait(0.6)
             return
         end
 
-        -- Check how many mobs are ALREADY stacked right below us!
+        -- Check how many mobs are ALREADY stacked right below us
         local packed, centroid = getPackedAround(mobs, hrp.Position)
 
-        -- Phase 1: Smart Magnet Gather until >= minMobs are stacked tightly within packedRadiusXZ
+        -- Phase 1: Pull Idle/un-packed mobs via 1-hit from behind, then escort back above +hoverH
         if #packed < minMobs then
-            -- Determine our pack rally center: if we already have >=1 aggroed mob near us, anchor around them;
-            -- otherwise pick the densest cluster of >= minMobs.
             local rallyCenter = centroid
             local candidatePool = mobs
             if #packed == 0 then
                 local anchor, grp = pickBestCluster(mobs, minMobs)
                 if not anchor then
                     targetPos = nil
+                    targetLookPos = nil
                     destroyHoverPad()
                     setConqStatus(string.format("No cluster of %d mobs", minMobs))
                     task.wait(0.6)
@@ -7529,7 +7611,6 @@ do
                 candidatePool = grp
             end
 
-            -- Pick the closest un-packed mob to pull into our pack (prefer not recently poked)
             local now = os.clock()
             local nextPull = nil
             local bestScore = math.huge
@@ -7537,8 +7618,8 @@ do
                 if item.model and item.model.Parent and isEntityAlive(item.model) then
                     local dToRally = horizDist(item.pos, rallyCenter)
                     if dToRally > (packedRadiusXZ * 0.72) and dToRally <= clusterMaxDist then
-                        local recentPenalty = (pokedAt[item.model] and (now - pokedAt[item.model]) < 4.0) and 140 or 0
-                        local idleBonus = (not item.aggro) and -25 or 0
+                        local recentPenalty = (pokedAt[item.model] and (now - pokedAt[item.model]) < 4.5) and 150 or 0
+                        local idleBonus = (not item.aggro) and -30 or 0
                         local score = dToRally + recentPenalty + idleBonus
                         if score < bestScore then
                             bestScore = score
@@ -7550,37 +7631,26 @@ do
 
             if nextPull then
                 pokedAt[nextPull.model] = now
-                setConqStatus(string.format("Pulling %d/%d (%dm)...", #packed, minMobs, math.floor(nextPull.hdist)))
-                -- Glide smoothly above the mob (+6.5 studs) with clear LOS so it aggros immediately
-                local mp = getModelPosition(nextPull.model) or nextPull.pos
-                glideTo(Vector3.new(mp.X, mp.Y + math.min(hoverH, 6.8), mp.Z), 155, 2.2)
+                setConqStatus(string.format("Aggro hit %d/%d (%dm)...", #packed, minMobs, math.floor(nextPull.hdist)))
+                pullMobFromBehind(char, nextPull.model, hoverH)
 
-                -- Wait briefly until mob aggros (state leaves Idle) or 0.55s max
-                local pokeEnd = os.clock() + 0.55
-                while os.clock() < pokeEnd and S.haki.autoConqFarm and S.live and not S.unloading do
-                    local st = tostring(nextPull.model:GetAttribute("ServerState") or "Idle")
-                    if st ~= "Idle" and st ~= "Resting" then break end
-                    local curP = getModelPosition(nextPull.model)
-                    if curP then
-                        targetPos = Vector3.new(curP.X, curP.Y + 6.0, curP.Z)
-                    end
-                    task.wait(0.08)
-                end
-
-                -- Smoothly escort the pulled mob back to rallyCenter at escort speed (56 studs/s) so it never loses aggro!
+                -- Escort pulled mob smoothly back to rallyCenter at +hoverH so it chases straight into the pack
+                targetLookPos = nil
                 local escTarget = Vector3.new(rallyCenter.X, rallyCenter.Y + hoverH, rallyCenter.Z)
-                glideTo(escTarget, 58, 2.8, function()
+                setConqStatus(string.format("Escorting %d/%d...", #packed, minMobs))
+                glideTo(escTarget, 62, 2.8, function()
                     local mNow = collectNearbyMobs(hrp.Position)
                     local pNow = getPackedAround(mNow, hrp.Position)
                     return #pNow >= minMobs
                 end)
             else
-                -- Move directly above rallyCenter and wait for chasing mobs to converge under us
-                glideTo(Vector3.new(rallyCenter.X, rallyCenter.Y + hoverH, rallyCenter.Z), 120, 1.8)
+                targetLookPos = nil
+                glideTo(Vector3.new(rallyCenter.X, rallyCenter.Y + hoverH, rallyCenter.Z), 130, 1.8)
             end
 
-            -- Hold calmly at +hoverH above pack center while chasing mobs run underneath us
-            local convergeUntil = os.clock() + 1.35
+            -- Hold steadily at +hoverH above pack center while chasing mobs converge underneath
+            targetLookPos = nil
+            local convergeUntil = os.clock() + 1.4
             while os.clock() < convergeUntil and S.haki.autoConqFarm and S.live and not S.unloading do
                 mobs = collectNearbyMobs(hrp.Position)
                 packed, centroid = getPackedAround(mobs, hrp.Position)
@@ -7597,7 +7667,8 @@ do
             end
         end
 
-        -- Phase 2: Stable Hover at +8 studs ABOVE the >= minMobs pack
+        -- Phase 2: Stable Hover at +8 studs ABOVE the >= minMobs pack (for Conq only!)
+        targetLookPos = nil
         glideSpeed = 80
         targetPos = Vector3.new(centroid.X, centroid.Y + hoverH, centroid.Z)
 
@@ -7619,7 +7690,7 @@ do
             task.wait(0.05)
         end
 
-        -- Re-verify >= minMobs are STILL stacked below before spending 20s cooldown!
+        -- Re-verify >= minMobs are STILL stacked below before spending 20s cooldown
         mobs = collectNearbyMobs(hrp.Position)
         packed, centroid = getPackedAround(mobs, hrp.Position)
         if #packed < minMobs then
