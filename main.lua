@@ -335,6 +335,11 @@ local S = {
         autoBuso = false,
         autoKen = false,
         autoConqueror = false,
+        autoConqFarm = false,
+        conqMinMobs = 4,
+        conqChargeSec = 1.5,
+        conqFarmDepth = 7.2,
+        conqFarmStatus = "Idle",
         autoEmission = false,
         autoObsTrial = false,
         trialHud = false,
@@ -7252,11 +7257,17 @@ spawnLoop("HakiAndStats", function()
             end
         end
 
-        if S.haki.autoConqueror and (now - S.haki.lastConqAt >= 5.0) then
+        if S.haki.autoConqueror and not S.haki.autoConqFarm and (now - S.haki.lastConqAt >= 20.5) then
             local hasConq = inv.GetItem and inv:GetItem("Spirit Domination")
             if hasConq then
                 S.haki.lastConqAt = now
+                local holdSec = math.clamp(tonumber(S.haki.conqChargeSec) or 1.5, 0.3, 4.0)
                 fireCharRemote("Conqueror", "Cast", false)
+                task.delay(holdSec, function()
+                    if S.live and not S.unloading then
+                        fireCharRemote("Conqueror", "Release")
+                    end
+                end)
             end
         end
     end
@@ -7274,6 +7285,237 @@ spawnLoop("HakiAndStats", function()
 
     task.wait(math.max(0.5, S.haki.statInterval or 1.0))
 end)
+
+-- ============================================================================
+-- AUTO CONQUEROR MOB FARM (GATHER >=4 MOBS -> UNDER-ATTACH -> 1.5s CHARGE)
+-- ============================================================================
+S._conqFarm = {}
+do
+    local holdCF = nil
+    local isCharging = false
+    local wasActive = false
+    local gatherScanRadius = 460
+    local clusterMaxDist = 230
+    local packedRadius = 23
+
+    local function setConqStatus(msg)
+        S.haki.conqFarmStatus = msg
+        if S._factionUI and S._factionUI.conqFarmStatus then
+            pcall(function() S._factionUI.conqFarmStatus:SetText("Conq Farm: " .. msg) end)
+        end
+    end
+
+    local function releaseConqHoldSafely()
+        if isCharging then
+            isCharging = false
+            pcall(function() fireCharRemote("Conqueror", "Release") end)
+        end
+        if holdCF then
+            local lastPos = holdCF.Position
+            holdCF = nil
+            local char = getChar()
+            local hrp = getHRP(char)
+            if hrp then
+                local rp = RaycastParams.new()
+                rp.FilterType = Enum.RaycastFilterType.Exclude
+                rp.FilterDescendantsInstances = { char }
+                local hit = Workspace:Raycast(Vector3.new(lastPos.X, lastPos.Y + 40, lastPos.Z), Vector3.new(0, -100, 0), rp)
+                local safeY = hit and (hit.Position.Y + 4.5) or (lastPos.Y + 9.0)
+                hrp.AssemblyLinearVelocity = Vector3.zero
+                hrp.AssemblyAngularVelocity = Vector3.zero
+                hrp.CFrame = CFrame.new(lastPos.X, safeY, lastPos.Z)
+            end
+            restoreCollisions()
+        end
+    end
+
+    local function collectNearbyMobs(myPos)
+        local ent = Workspace:FindFirstChild("Entities")
+        if not ent then return {} end
+        local list = {}
+        for _, m in ipairs(ent:GetChildren()) do
+            if isMobEntity(m) and isEntityAlive(m) and not isBossEntity(m) then
+                local pos = getModelPosition(m)
+                if pos then
+                    local d = (pos - myPos).Magnitude
+                    if d <= gatherScanRadius and math.abs(pos.Y - myPos.Y) <= 120 then
+                        table.insert(list, { model = m, pos = pos, dist = d })
+                    end
+                end
+            end
+        end
+        table.sort(list, function(a, b) return a.dist < b.dist end)
+        return list
+    end
+
+    local function pickBestAnchor(mobs, minMobs)
+        if #mobs < minMobs then return nil, {} end
+        local bestAnchor, bestGroup = nil, nil
+        for _, cand in ipairs(mobs) do
+            local grp = {}
+            for _, other in ipairs(mobs) do
+                if (other.pos - cand.pos).Magnitude <= clusterMaxDist then
+                    table.insert(grp, other)
+                end
+            end
+            if #grp >= minMobs then
+                if not bestGroup or #grp > #bestGroup or (#grp == #bestGroup and cand.dist < bestAnchor.dist) then
+                    bestAnchor = cand
+                    bestGroup = grp
+                end
+            end
+        end
+        if not bestAnchor then return nil, {} end
+        table.sort(bestGroup, function(a, b)
+            return (a.pos - bestAnchor.pos).Magnitude < (b.pos - bestAnchor.pos).Magnitude
+        end)
+        return bestAnchor, bestGroup
+    end
+
+    local function getPackedMobs(group, centerPos)
+        local packed = {}
+        local sum = Vector3.zero
+        for _, item in ipairs(group) do
+            if item.model and item.model.Parent and isEntityAlive(item.model) then
+                local p = getModelPosition(item.model)
+                if p then
+                    item.pos = p
+                    if (p - centerPos).Magnitude <= packedRadius then
+                        table.insert(packed, item)
+                        sum = sum + p
+                    end
+                end
+            end
+        end
+        local centroid = (#packed > 0) and (sum / #packed) or centerPos
+        return packed, centroid
+    end
+
+    addConn(RunService.Heartbeat:Connect(function()
+        if not S.live or S.unloading or E.FourBluesLoadEpoch ~= loadEpoch then return end
+        if S.haki.autoConqFarm and holdCF then
+            local char = getChar()
+            local hrp = getHRP(char)
+            if hrp then
+                setCharNoclip()
+                hrp.AssemblyLinearVelocity = Vector3.zero
+                hrp.AssemblyAngularVelocity = Vector3.zero
+                hrp.CFrame = holdCF
+            end
+        end
+    end))
+
+    spawnLoop("AutoConqFarm", function()
+        if not S.haki.autoConqFarm then
+            if wasActive then
+                wasActive = false
+                releaseConqHoldSafely()
+                setConqStatus("Idle")
+            end
+            task.wait(0.35)
+            return
+        end
+        wasActive = true
+
+        local char = getChar()
+        local hrp = getHRP(char)
+        if not hrp or not isEntityAlive(char) then
+            holdCF = nil
+            setConqStatus("Waiting character...")
+            task.wait(0.4)
+            return
+        end
+
+        local minMobs = math.max(1, math.floor(tonumber(S.haki.conqMinMobs) or 4))
+        local depth = math.clamp(tonumber(S.haki.conqFarmDepth) or 7.2, 4.5, 11.0)
+        local chargeSec = math.clamp(tonumber(S.haki.conqChargeSec) or 1.5, 0.3, 4.0)
+
+        local mobs = collectNearbyMobs(hrp.Position)
+        local anchor, group = pickBestAnchor(mobs, minMobs)
+        if not anchor then
+            holdCF = nil
+            setConqStatus(string.format("Need %d mobs (found %d)", minMobs, #mobs))
+            task.wait(0.6)
+            return
+        end
+
+        -- Use anchor position as rally point to pull >= minMobs tightly together
+        local rallyPos = anchor.pos
+        local packed, centroid = getPackedMobs(group, rallyPos)
+
+        -- Phase 1: Gather until at least minMobs (default 4) are stacked within packedRadius
+        if #packed < minMobs then
+            setConqStatus(string.format("Gathering %d/%d mobs...", #packed, minMobs))
+            local pullLimit = math.min(#group, minMobs + 2)
+            for i = 1, pullLimit do
+                if not S.haki.autoConqFarm or not S.live or S.unloading then break end
+                local item = group[i]
+                if item.model and item.model.Parent and isEntityAlive(item.model) then
+                    local mp = getModelPosition(item.model)
+                    if mp and (mp - rallyPos).Magnitude > (packedRadius * 0.75) then
+                        -- Briefly dip near mob to trigger aggro safely, then pull back to rally point
+                        holdCF = CFrame.new(mp.X, mp.Y - 4.2, mp.Z) * CFrame.Angles(math.rad(90), 0, 0)
+                        task.wait(0.28)
+                        -- Refresh rally point toward current centroid
+                        local curP, curC = getPackedMobs(group, rallyPos)
+                        if #curP >= minMobs then
+                            packed, centroid = curP, curC
+                            break
+                        end
+                    end
+                end
+            end
+            -- Hold right under rally point so aggroed mobs walk in and stack on top of us
+            holdCF = CFrame.new(rallyPos.X, rallyPos.Y - depth, rallyPos.Z) * CFrame.Angles(math.rad(90), 0, 0)
+            local waitUntil = os.clock() + 1.15
+            while os.clock() < waitUntil and S.haki.autoConqFarm and S.live and not S.unloading do
+                packed, centroid = getPackedMobs(group, rallyPos)
+                if #packed > 0 then
+                    holdCF = CFrame.new(centroid.X, centroid.Y - depth, centroid.Z) * CFrame.Angles(math.rad(90), 0, 0)
+                end
+                setConqStatus(string.format("Gathering %d/%d mobs...", #packed, minMobs))
+                if #packed >= minMobs then break end
+                task.wait(0.12)
+            end
+            if #packed < minMobs then
+                return
+            end
+        end
+
+        -- Phase 2: Attached safely beneath >= minMobs stacked mobs
+        holdCF = CFrame.new(centroid.X, centroid.Y - depth, centroid.Z) * CFrame.Angles(math.rad(90), 0, 0)
+
+        local now = os.clock()
+        local cdLeft = 20.5 - (now - (S.haki.lastConqAt or 0))
+        if cdLeft > 0 then
+            setConqStatus(string.format("Attached (%d mobs) | CD %.1fs", #packed, cdLeft))
+            task.wait(0.2)
+            return
+        end
+
+        -- Phase 3: Cast Spirit Domination -> hold exactly chargeSec (default 1.5s) while tracking centroid -> Release
+        isCharging = true
+        S.haki.lastConqAt = os.clock()
+        fireCharRemote("Conqueror", "Cast", false)
+        local releaseAt = os.clock() + chargeSec
+        while os.clock() < releaseAt and S.haki.autoConqFarm and S.live and not S.unloading do
+            local pNow, cNow = getPackedMobs(group, centroid)
+            if #pNow > 0 then
+                packed, centroid = pNow, cNow
+                holdCF = CFrame.new(centroid.X, centroid.Y - depth, centroid.Z) * CFrame.Angles(math.rad(90), 0, 0)
+            end
+            setConqStatus(string.format("Charging Conq %.1fs (%d mobs)", math.max(0, releaseAt - os.clock()), #packed))
+            task.wait(0.05)
+        end
+        isCharging = false
+        fireCharRemote("Conqueror", "Release")
+        S.haki.lastConqAt = os.clock()
+        setConqStatus(string.format("Conq Released! (%d mobs)", #packed))
+        task.wait(0.35)
+    end)
+
+    S._conqFarm.stop = releaseConqHoldSafely
+end
 
 -- ============================================================================
 -- AUTO MAIN QUEST / STORY ENGINE v2 (SEAMLESS, ALL-ARC, NON-STUCKABLE)
@@ -12488,6 +12730,7 @@ do
         { tbl = S.fish,       key = "enabled",          toggle = "FBAutoFish" },
         { tbl = S.quest,      key = "autoQuest",        toggle = nil },
         { tbl = S.haki,       key = "autoObsTrial",     toggle = "FBAutoObsTrial" },
+        { tbl = S.haki,       key = "autoConqFarm",     toggle = "FBAutoConqFarm" },
         { tbl = S.movement,   key = "flyEnabled",       toggle = "FBFly" },
         { tbl = S.movement,   key = "walkSpeedEnabled", toggle = "FBWalkSpeedOn" },
         { tbl = S.movement,   key = "jumpHeightEnabled",toggle = "FBJumpOn" },
@@ -16150,6 +16393,8 @@ function API.Unload()
     if S._ship and S._ship.resetHelm then S._ship.resetHelm() end
     S.fish.enabled = false
     S.haki.autoObsTrial = false
+    S.haki.autoConqFarm = false
+    if S._conqFarm and S._conqFarm.stop then pcall(S._conqFarm.stop) end
     S.haki.autoEmission = false
     S.world.autoHopLoot = false
     S.world.dealerScanning = false
@@ -17471,10 +17716,43 @@ local function buildUI()
         end,
     })
     hakiLeft:AddToggle("FBAutoConq", {
-        Text = "Auto Conqueror",
+        Text = "Auto Conqueror (Standstill)",
         Default = false,
         Callback = function(v) S.haki.autoConqueror = v end,
     })
+    hakiLeft:AddDivider("Auto Conqueror Mob Farm")
+    S._factionUI.conqFarmStatus = hakiLeft:AddLabel("Conq Farm: Idle", true)
+    hakiLeft:AddToggle("FBAutoConqFarm", {
+        Text = "Auto Conq Farm (Gather & Attach)",
+        Default = false,
+        Tooltip = "Gathers at least Min Mobs together, attaches safely underneath, charges Conqueror for Conq Charge Time (1.5s), and releases.",
+        Callback = function(v)
+            S.haki.autoConqFarm = v
+            if not v and S._conqFarm and S._conqFarm.stop then
+                pcall(S._conqFarm.stop)
+            end
+        end,
+    })
+    hakiLeft:AddSlider("FBConqMinMobs", {
+        Text = "Min Mobs to Gather",
+        Default = 4,
+        Min = 1,
+        Max = 8,
+        Rounding = 0,
+        Compact = true,
+        Callback = function(v) S.haki.conqMinMobs = v end,
+    })
+    hakiLeft:AddSlider("FBConqChargeSec", {
+        Text = "Conq Charge Time",
+        Default = 1.5,
+        Min = 0.4,
+        Max = 3.5,
+        Rounding = 1,
+        Compact = true,
+        Suffix = " s",
+        Callback = function(v) S.haki.conqChargeSec = v end,
+    })
+    hakiLeft:AddDivider("Buso & Observation")
     hakiLeft:AddToggle("FBAutoEmission", {
         Text = "Auto Emission (Heavy / M1)",
         Default = false,
