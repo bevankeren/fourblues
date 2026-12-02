@@ -157,6 +157,7 @@ local S = {
     hookedQTE = {},
     hookedCE = nil,
     hookedDialogue = nil,
+    hookedLockOn = nil,
     origNamecall = nil,
     uiPrefs = {
         theme = "Graphite Silver",
@@ -309,6 +310,34 @@ local S = {
         qteCount = 0,
         parryingUntil = 0,
         lastSource = "None",
+    },
+    lockOn = {
+        enabled = false,
+        cameraLock = true,
+        faceTarget = true,
+        skillAim = true,
+        silentPitch = true,
+        targetMode = "Players & Mobs", -- "Players & Mobs" | "Players Only" | "Mobs Only" | "Bosses Only"
+        priority = "Cursor / Crosshair", -- "Cursor / Crosshair" | "Nearest Distance" | "Lowest HP"
+        aimPart = "HumanoidRootPart", -- "HumanoidRootPart" | "Head" | "Torso"
+        onTargetLost = "Switch Next", -- "Switch Next" | "Unlock" | "Wait Reacquire"
+        maxRange = 250,
+        useFov = true,
+        fovRadius = 240,
+        camSmooth = 42, -- 5..100 (100 = instant hard lock)
+        camHeightOffset = 0.4,
+        prediction = true,
+        autoPingPred = true,
+        predictionSec = 0.11,
+        ignoreFriends = true,
+        skipSameFaction = false,
+        skipDowned = false,
+        wallCheck = false,
+        showHighlight = true,
+        showBillboard = true,
+        showTracer = true,
+        showFovCircle = false,
+        status = "Unlocked",
     },
     story = {
         enabled = false,
@@ -7227,6 +7256,930 @@ do
         installVisualizer()
     end
     _initParryEngine()
+end
+
+-- ============================================================================
+-- LOCK-ON & TARGET AIM SYSTEM (CAMERA LOCK, FACE TARGET, SKILL/3D AIM)
+-- ============================================================================
+S._lockOn = {}
+do
+    local GuiService = game:GetService("GuiService")
+    local StatsService = game:GetService("Stats")
+    local CoreGui = game:GetService("CoreGui")
+
+    local LOCK_CAM_BIND = "BeverlyLockOnCam"
+    local LOCK_FACE_BIND = "BeverlyLockOnFace"
+
+    local TargetLockMod, MouseMod, ConcealmentMod, InitiationMod
+    pcall(function()
+        local mods = ReplicatedStorage:WaitForChild("Modules", 5)
+        local client = mods and mods:FindFirstChild("Client")
+        local shared = mods and mods:FindFirstChild("Shared")
+        if client and client:FindFirstChild("TargetLock") then
+            TargetLockMod = require(client.TargetLock)
+        end
+        if shared then
+            if shared:FindFirstChild("Mouse") then MouseMod = require(shared.Mouse) end
+            if shared:FindFirstChild("Concealment") then ConcealmentMod = require(shared.Concealment) end
+            if shared:FindFirstChild("InitiationIsolation") then InitiationMod = require(shared.InitiationIsolation) end
+        end
+    end)
+
+    local currentTarget = nil
+    local friendCache = {} -- [userId] = { val = bool, at = os.clock() }
+    local friendPending = {}
+    local cameraModuleCache = nil
+    local camBound = false
+    local faceBound = false
+    local wrappedReqCF = nil
+    local hasDrawingLocal = type(Drawing) == "table" or type(Drawing) == "function"
+
+    local lockHighlight = nil
+    local lockBillboard = nil
+    local lockTitleLbl = nil
+    local lockSubLbl = nil
+    local fovCircle = nil
+    local tracerLine = nil
+
+    local function getAccentColor()
+        local scheme = S.library and S.library.Scheme
+        if scheme and typeof(scheme.AccentColor) == "Color3" then
+            return scheme.AccentColor
+        end
+        return Color3.fromRGB(186, 187, 192)
+    end
+
+    local function getVisualParent()
+        local p = nil
+        pcall(function()
+            if type(gethui) == "function" then p = gethui() end
+        end)
+        if not p then p = CoreGui end
+        if not p then p = LocalPlayer:FindFirstChildOfClass("PlayerGui") end
+        return p
+    end
+
+    local function getPingSeconds()
+        local ok, val = pcall(function()
+            local item = StatsService and StatsService.Network and StatsService.Network.ServerStatsItem and StatsService.Network.ServerStatsItem["Data Ping"]
+            return item and item:GetValue() or 0
+        end)
+        if ok and type(val) == "number" and val == val then
+            return math.clamp(val / 1000, 0, 0.5)
+        end
+        return 0
+    end
+
+    local function isPlayerFriendCached(plr)
+        if not plr then return false end
+        local uid = plr.UserId
+        if not uid or uid <= 0 then return false end
+        local now = os.clock()
+        local rec = friendCache[uid]
+        if rec and (now - rec.at) < 60 then
+            return rec.val
+        end
+        if not friendPending[uid] then
+            friendPending[uid] = true
+            task.spawn(function()
+                local ok, res = pcall(function()
+                    return LocalPlayer:IsFriendsWith(uid)
+                end)
+                friendCache[uid] = { val = (ok and res == true), at = os.clock() }
+                friendPending[uid] = nil
+            end)
+        end
+        return rec and rec.val or false
+    end
+
+    local function getAimPart(entity)
+        if not entity or not entity.Parent then return nil end
+        local mode = S.lockOn.aimPart
+        if mode == "Head" then
+            return entity:FindFirstChild("Head") or entity:FindFirstChild("HumanoidRootPart")
+        elseif mode == "Torso" then
+            return entity:FindFirstChild("UpperTorso") or entity:FindFirstChild("Torso") or entity:FindFirstChild("HumanoidRootPart")
+        end
+        return entity:FindFirstChild("HumanoidRootPart")
+    end
+
+    local function getPredictedAimPos(entity, clampRange)
+        local part = getAimPart(entity)
+        if not part or not part:IsA("BasePart") then return nil end
+        local basePos = part.Position
+        local aimPos = basePos
+        if S.lockOn.prediction then
+            local hrp = entity:FindFirstChild("HumanoidRootPart")
+            if hrp and hrp:IsA("BasePart") then
+                local vel = hrp.AssemblyLinearVelocity
+                local horiz = Vector3.new(vel.X, 0, vel.Z)
+                if horiz.Magnitude > 140 then
+                    horiz = horiz.Unit * 140
+                end
+                local vy = math.clamp(vel.Y, -70, 70) * 0.45
+                local lead = math.clamp(tonumber(S.lockOn.predictionSec) or 0.11, 0, 0.5)
+                if S.lockOn.autoPingPred then
+                    lead = lead + math.clamp(getPingSeconds() * 0.65, 0, 0.18)
+                end
+                aimPos = basePos + Vector3.new(horiz.X, vy, horiz.Z) * lead
+            end
+        end
+        if aimPos.Magnitude ~= aimPos.Magnitude then
+            aimPos = basePos
+        end
+        if type(clampRange) == "number" then
+            local myHRP = getHRP()
+            if myHRP then
+                local delta = aimPos - myHRP.Position
+                local safeMax = math.max(1, clampRange - 0.15)
+                if delta.Magnitude > safeMax then
+                    aimPos = myHRP.Position + delta.Unit * safeMax
+                end
+            end
+        end
+        return aimPos
+    end
+
+    local function isLineOfSightClear(targetHRP)
+        local cam = Workspace.CurrentCamera
+        if not cam or not targetHRP then return true end
+        local excludes = {}
+        for _, name in ipairs({ "Entities", "Effects" }) do
+            local f = Workspace:FindFirstChild(name)
+            if f then table.insert(excludes, f) end
+        end
+        local myChar = getChar()
+        if myChar then table.insert(excludes, myChar) end
+        local rp = RaycastParams.new()
+        rp.FilterType = Enum.RaycastFilterType.Exclude
+        rp.FilterDescendantsInstances = excludes
+        rp.IgnoreWater = true
+        rp.RespectCanCollide = true
+        local origin = cam.CFrame.Position
+        local hit = Workspace:Raycast(origin, targetHRP.Position - origin, rp)
+        local inst = hit and hit.Instance
+        if inst and inst:IsA("BasePart") and inst.CanCollide and inst.Transparency < 0.5 then
+            return false
+        end
+        return true
+    end
+
+    local function isValidLockCandidate(entity, maxDist, isCurrentTarget)
+        if not entity or not entity.Parent then return false end
+        local entitiesFolder = Workspace:FindFirstChild("Entities")
+        if entitiesFolder and entity.Parent ~= entitiesFolder then return false end
+        local myChar = getChar()
+        if not myChar or entity == myChar or entity.Name == LocalPlayer.Name then return false end
+
+        local myHum = getHum(myChar)
+        local myHRP = getHRP(myChar)
+        if not myHum or myHum.Health <= 0 or myHum:GetState() == Enum.HumanoidStateType.Dead or not myHRP then
+            return false
+        end
+
+        local hum = entity:FindFirstChildOfClass("Humanoid")
+        local hrp = entity:FindFirstChild("HumanoidRootPart")
+        if not hum or hum.Health <= 0 or hum:GetState() == Enum.HumanoidStateType.Dead then return false end
+        if not hrp or not hrp:IsA("BasePart") then return false end
+
+        local st = entity:GetAttribute("ServerState")
+        if st == "Carried" or st == "Dying" then return false end
+        if S.lockOn.skipDowned and (st == "Unconscious" or st == "KnockedDown") then
+            return false
+        end
+
+        if ConcealmentMod and type(ConcealmentMod.IsConcealedFrom) == "function" then
+            local okC, concealed = pcall(ConcealmentMod.IsConcealedFrom, entity, LocalPlayer)
+            if okC and concealed then return false end
+        end
+        if InitiationMod and type(InitiationMod.IsForeignNpc) == "function" then
+            local okF, foreign = pcall(InitiationMod.IsForeignNpc, LocalPlayer, entity)
+            if okF and foreign then return false end
+        else
+            local privOwner = entity:GetAttribute("QuestPrivateOwnerId")
+            if privOwner ~= nil and privOwner ~= LocalPlayer.UserId then return false end
+        end
+
+        local plr = Players:GetPlayerFromCharacter(entity)
+        local isBoss = entity:GetAttribute("BossFatigueMax") ~= nil
+            or entity:GetAttribute("BossBarOpen") == true
+            or entity:GetAttribute("BossShares") ~= nil
+
+        local mode = S.lockOn.targetMode
+        if mode == "Players Only" and not plr then return false end
+        if mode == "Mobs Only" and plr then return false end
+        if mode == "Bosses Only" and (plr or not isBoss) then return false end
+
+        if plr then
+            if S.lockOn.ignoreFriends and isPlayerFriendCached(plr) then
+                return false
+            end
+            if S.lockOn.skipSameFaction then
+                local myFac = LocalPlayer:GetAttribute("Faction")
+                local otherFac = plr:GetAttribute("Faction")
+                if myFac and otherFac and myFac == otherFac then
+                    return false
+                end
+            end
+        elseif S.lockOn.skipSameFaction and S._faction and type(S._faction.shouldSkipMob) == "function" then
+            if S._faction.shouldSkipMob(entity, false) then
+                return false
+            end
+        end
+
+        local limit = tonumber(maxDist) or tonumber(S.lockOn.maxRange) or 250
+        if isCurrentTarget then
+            limit = limit + 15
+        end
+        if (hrp.Position - myHRP.Position).Magnitude > limit then
+            return false
+        end
+
+        if S.lockOn.wallCheck and not isCurrentTarget then
+            if not isLineOfSightClear(hrp) then
+                return false
+            end
+        end
+
+        return true
+    end
+
+    local function getAimRefScreenPoint()
+        local cam = Workspace.CurrentCamera
+        if not cam then return Vector2.new(0, 0) end
+        if UserInputService.MouseBehavior == Enum.MouseBehavior.LockCenter then
+            return cam.ViewportSize * 0.5
+        end
+        return UserInputService:GetMouseLocation()
+    end
+
+    local function shouldYieldControl()
+        if S.farm.enabled or S.farm.autoBoss or S.islandBoss.enabled
+            or S.story.enabled or S.ship.enabled or S.outpost.enabled
+            or S.world.autoHopLoot or S.haki.autoConqFarm or S.movement.flyEnabled then
+            return true
+        end
+        if S._parryEngine and S._parryEngine.faceLockActive then
+            return true
+        end
+        local char = getChar()
+        local hum = getHum(char)
+        local hrp = getHRP(char)
+        if not char or not hum or not hrp or hum.Health <= 0 then return true end
+        if hrp.Anchored or hum.SeatPart or hum.PlatformStand then return true end
+        local hState = hum:GetState()
+        if hState == Enum.HumanoidStateType.Swimming or hState == Enum.HumanoidStateType.Climbing or hState == Enum.HumanoidStateType.Dead then
+            return true
+        end
+        local st = char:GetAttribute("ServerState")
+        if st == "Unconscious" or st == "KnockedDown" or st == "Carried" or st == "Dying" then
+            return true
+        end
+        return false
+    end
+
+    local function updateStatusLabel()
+        local txt
+        if not S.lockOn.enabled then
+            txt = "Lock-On: Unlocked"
+        elseif currentTarget and currentTarget.Parent then
+            local hrp = currentTarget:FindFirstChild("HumanoidRootPart")
+            local myHRP = getHRP()
+            local dist = (hrp and myHRP) and math.floor((hrp.Position - myHRP.Position).Magnitude + 0.5) or 0
+            local disp = currentTarget:GetAttribute("IngameName") or currentTarget.Name
+            txt = string.format("Locked: %s (%dm)", tostring(disp), dist)
+        else
+            txt = "Lock-On: Searching..."
+        end
+        S.lockOn.status = txt
+        if S._factionUI and S._factionUI.lockOnStatus then
+            pcall(function() S._factionUI.lockOnStatus:SetText(txt) end)
+        end
+    end
+
+    local function ensureVisuals()
+        local parent = getVisualParent()
+        local accent = getAccentColor()
+        if not lockHighlight or not lockHighlight.Parent then
+            lockHighlight = Instance.new("Highlight")
+            lockHighlight.Name = "BeverlyLockHighlight"
+            lockHighlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+            lockHighlight.FillColor = accent
+            lockHighlight.OutlineColor = Color3.new(1, 1, 1)
+            lockHighlight.FillTransparency = 0.72
+            lockHighlight.OutlineTransparency = 0.1
+            lockHighlight.Enabled = false
+            lockHighlight.Parent = parent
+        end
+        if not lockBillboard or not lockBillboard.Parent then
+            lockBillboard = Instance.new("BillboardGui")
+            lockBillboard.Name = "BeverlyLockBillboard"
+            lockBillboard.AlwaysOnTop = true
+            lockBillboard.Size = UDim2.fromOffset(170, 44)
+            lockBillboard.StudsOffset = Vector3.new(0, 3.8, 0)
+            lockBillboard.LightInfluence = 0
+            lockBillboard.ResetOnSpawn = false
+            lockBillboard.Enabled = false
+
+            local frame = Instance.new("Frame")
+            frame.Name = "Box"
+            frame.Size = UDim2.fromScale(1, 1)
+            frame.BackgroundColor3 = Color3.fromRGB(16, 16, 20)
+            frame.BackgroundTransparency = 0.28
+            frame.BorderSizePixel = 0
+            frame.Parent = lockBillboard
+
+            local corner = Instance.new("UICorner")
+            corner.CornerRadius = UDim.new(0, 5)
+            corner.Parent = frame
+
+            local stroke = Instance.new("UIStroke")
+            stroke.Name = "AccentStroke"
+            stroke.Color = accent
+            stroke.Thickness = 1.4
+            stroke.Parent = frame
+
+            lockTitleLbl = Instance.new("TextLabel")
+            lockTitleLbl.Size = UDim2.new(1, -8, 0, 20)
+            lockTitleLbl.Position = UDim2.fromOffset(4, 2)
+            lockTitleLbl.BackgroundTransparency = 1
+            lockTitleLbl.Font = Enum.Font.GothamBold
+            lockTitleLbl.TextSize = 12
+            lockTitleLbl.TextColor3 = Color3.new(1, 1, 1)
+            lockTitleLbl.TextStrokeTransparency = 0.4
+            lockTitleLbl.TextTruncate = Enum.TextTruncate.AtEnd
+            lockTitleLbl.Parent = frame
+
+            lockSubLbl = Instance.new("TextLabel")
+            lockSubLbl.Size = UDim2.new(1, -8, 0, 18)
+            lockSubLbl.Position = UDim2.fromOffset(4, 22)
+            lockSubLbl.BackgroundTransparency = 1
+            lockSubLbl.Font = Enum.Font.GothamMedium
+            lockSubLbl.TextSize = 11
+            lockSubLbl.TextColor3 = accent
+            lockSubLbl.TextStrokeTransparency = 0.4
+            lockSubLbl.Parent = frame
+
+            lockBillboard.Parent = parent
+        end
+        if hasDrawing then
+            if not fovCircle then
+                local ok, c = pcall(Drawing.new, "Circle")
+                if ok and c then
+                    c.Visible = false
+                    c.Filled = false
+                    c.Thickness = 1.4
+                    c.NumSides = 64
+                    c.Transparency = 0.75
+                    c.Color = accent
+                    fovCircle = c
+                end
+            end
+            if not tracerLine then
+                local ok, l = pcall(Drawing.new, "Line")
+                if ok and l then
+                    l.Visible = false
+                    l.Thickness = 1.5
+                    l.Transparency = 0.85
+                    l.Color = accent
+                    tracerLine = l
+                end
+            end
+        end
+    end
+
+    local function hideVisuals()
+        if lockHighlight then
+            lockHighlight.Enabled = false
+            lockHighlight.Adornee = nil
+        end
+        if lockBillboard then
+            lockBillboard.Enabled = false
+            lockBillboard.Adornee = nil
+        end
+        if tracerLine then tracerLine.Visible = false end
+        if fovCircle then
+            fovCircle.Visible = S.live and not S.unloading and S.lockOn.showFovCircle and S.lockOn.useFov
+            if fovCircle.Visible then
+                fovCircle.Position = getAimRefScreenPoint()
+                fovCircle.Radius = tonumber(S.lockOn.fovRadius) or 240
+                fovCircle.Color = getAccentColor()
+            end
+        end
+    end
+
+    function S._lockOn.destroyVisuals()
+        if lockHighlight then pcall(function() lockHighlight:Destroy() end) lockHighlight = nil end
+        if lockBillboard then pcall(function() lockBillboard:Destroy() end) lockBillboard = nil end
+        lockTitleLbl = nil
+        lockSubLbl = nil
+        if fovCircle then pcall(function() fovCircle:Remove() end) fovCircle = nil end
+        if tracerLine then pcall(function() tracerLine:Remove() end) tracerLine = nil end
+    end
+
+    function S._lockOn.refreshTheme()
+        local accent = getAccentColor()
+        if lockHighlight then lockHighlight.FillColor = accent end
+        if lockBillboard then
+            local box = lockBillboard:FindFirstChild("Box")
+            local stroke = box and box:FindFirstChild("AccentStroke")
+            if stroke then stroke.Color = accent end
+        end
+        if lockSubLbl then lockSubLbl.TextColor3 = accent end
+        if fovCircle then fovCircle.Color = accent end
+        if tracerLine then tracerLine.Color = accent end
+    end
+
+    local function updateVisuals()
+        if not S.live or S.unloading then
+            hideVisuals()
+            return
+        end
+        ensureVisuals()
+        local accent = getAccentColor()
+
+        if fovCircle then
+            local showFov = S.lockOn.showFovCircle and S.lockOn.useFov
+            fovCircle.Visible = showFov
+            if showFov then
+                fovCircle.Position = getAimRefScreenPoint()
+                fovCircle.Radius = tonumber(S.lockOn.fovRadius) or 240
+                fovCircle.Color = accent
+            end
+        end
+
+        if not S.lockOn.enabled or not currentTarget or not currentTarget.Parent then
+            if lockHighlight then lockHighlight.Enabled = false; lockHighlight.Adornee = nil end
+            if lockBillboard then lockBillboard.Enabled = false; lockBillboard.Adornee = nil end
+            if tracerLine then tracerLine.Visible = false end
+            return
+        end
+
+        if lockHighlight then
+            lockHighlight.Adornee = currentTarget
+            lockHighlight.FillColor = accent
+            lockHighlight.Enabled = S.lockOn.showHighlight == true
+        end
+
+        local hrp = currentTarget:FindFirstChild("HumanoidRootPart")
+        local hum = currentTarget:FindFirstChildOfClass("Humanoid")
+        if lockBillboard and hrp then
+            lockBillboard.Adornee = hrp
+            lockBillboard.Enabled = S.lockOn.showBillboard == true
+            if lockBillboard.Enabled and lockTitleLbl and lockSubLbl then
+                local disp = currentTarget:GetAttribute("IngameName") or currentTarget.Name
+                local myHRP = getHRP()
+                local dist = myHRP and math.floor((hrp.Position - myHRP.Position).Magnitude + 0.5) or 0
+                local hpPct = (hum and hum.MaxHealth > 0) and math.floor((hum.Health / hum.MaxHealth) * 100 + 0.5) or 0
+                local posVal = tonumber(currentTarget:GetAttribute("Posture"))
+                local posMax = tonumber(currentTarget:GetAttribute("PostureMax"))
+                lockTitleLbl.Text = string.format("%s  [%dm]", tostring(disp), dist)
+                if posVal and posMax and posMax > 0 then
+                    lockSubLbl.Text = string.format("HP %d%% | Pos %d%%", hpPct, math.floor((posVal / posMax) * 100 + 0.5))
+                else
+                    lockSubLbl.Text = string.format("HP %d%%", hpPct)
+                end
+            end
+        end
+
+        if tracerLine then
+            local cam = Workspace.CurrentCamera
+            local part = getAimPart(currentTarget)
+            if S.lockOn.showTracer and cam and part then
+                local vp, onScreen = cam:WorldToViewportPoint(part.Position)
+                if onScreen and vp.Z > 0 then
+                    tracerLine.From = getAimRefScreenPoint()
+                    tracerLine.To = Vector2.new(vp.X, vp.Y)
+                    tracerLine.Color = accent
+                    tracerLine.Visible = true
+                else
+                    tracerLine.Visible = false
+                end
+            else
+                tracerLine.Visible = false
+            end
+        end
+    end
+
+    local function collectCandidates()
+        local entities = Workspace:FindFirstChild("Entities")
+        local cam = Workspace.CurrentCamera
+        local myHRP = getHRP()
+        if not entities or not cam or not myHRP then return {} end
+
+        local refPt = getAimRefScreenPoint()
+        local fovR = tonumber(S.lockOn.fovRadius) or 240
+        local list = {}
+
+        for _, ent in ipairs(entities:GetChildren()) do
+            if ent:IsA("Model") and isValidLockCandidate(ent, S.lockOn.maxRange, false) then
+                local hrp = ent:FindFirstChild("HumanoidRootPart")
+                local hum = ent:FindFirstChildOfClass("Humanoid")
+                local part = getAimPart(ent) or hrp
+                if hrp and hum and part then
+                    local vp, onScreen = cam:WorldToViewportPoint(part.Position)
+                    local sDist = (Vector2.new(vp.X, vp.Y) - refPt).Magnitude
+                    local wDist = (hrp.Position - myHRP.Position).Magnitude
+                    local passFov = (not S.lockOn.useFov) or (onScreen and vp.Z > 0 and sDist <= fovR)
+                    if passFov then
+                        table.insert(list, {
+                            entity = ent,
+                            screenX = vp.X,
+                            onScreen = onScreen and vp.Z > 0,
+                            screenDist = sDist,
+                            worldDist = wDist,
+                            health = hum.Health,
+                        })
+                    end
+                end
+            end
+        end
+        return list
+    end
+
+    local function acquireBestTarget(excludeEntity)
+        local list = collectCandidates()
+        local best, bestScore = nil, math.huge
+        local prio = S.lockOn.priority
+
+        for _, item in ipairs(list) do
+            if item.entity ~= excludeEntity then
+                local score
+                if prio == "Nearest Distance" then
+                    score = item.worldDist
+                elseif prio == "Lowest HP" then
+                    score = item.health + item.worldDist * 0.25
+                else
+                    if not item.onScreen then
+                        score = 1e6 + item.worldDist
+                    else
+                        score = item.screenDist + item.worldDist * 0.35
+                    end
+                end
+                if score < bestScore then
+                    bestScore = score
+                    best = item.entity
+                end
+            end
+        end
+        currentTarget = best
+        updateStatusLabel()
+        updateVisuals()
+        return best
+    end
+
+    function S._lockOn.cycle(dir)
+        local list = collectCandidates()
+        if #list == 0 then
+            if S.library then pcall(function() S.library:Notify("Lock-On: No target in range", 1.8) end) end
+            return nil
+        end
+        table.sort(list, function(a, b) return a.screenX < b.screenX end)
+        local idx = nil
+        for i, item in ipairs(list) do
+            if item.entity == currentTarget then
+                idx = i
+                break
+            end
+        end
+        local step = dir or 1
+        local nextItem
+        if idx then
+            nextItem = list[(idx - 1 + step) % #list + 1]
+        else
+            nextItem = (step >= 0) and list[1] or list[#list]
+        end
+        currentTarget = nextItem and nextItem.entity or nil
+        if currentTarget and not S.lockOn.enabled then
+            if S.library and S.library.Toggles and S.library.Toggles.FBLockOn then
+                pcall(function() S.library.Toggles.FBLockOn:SetValue(true) end)
+            else
+                S.lockOn.enabled = true
+            end
+        end
+        updateStatusLabel()
+        updateVisuals()
+        return currentTarget
+    end
+
+    function S._lockOn.getTarget()
+        if S.lockOn.enabled and currentTarget and isValidLockCandidate(currentTarget, S.lockOn.maxRange, true) then
+            return currentTarget
+        end
+        return nil
+    end
+
+    function S._lockOn.clear()
+        currentTarget = nil
+        updateStatusLabel()
+        hideVisuals()
+    end
+
+    local function syncCameraControllerTransform(cam)
+        if not cameraModuleCache then
+            pcall(function()
+                local ps = LocalPlayer:FindFirstChild("PlayerScripts")
+                local pm = ps and ps:FindFirstChild("PlayerModule")
+                if pm and pm:IsA("ModuleScript") then
+                    cameraModuleCache = require(pm):GetCameras()
+                end
+            end)
+        end
+        local ctrl = cameraModuleCache and cameraModuleCache.activeCameraController
+        if ctrl and ctrl.lastCameraTransform then
+            ctrl.lastCameraTransform = cam.CFrame
+        end
+    end
+
+    local function bindLoops()
+        if not camBound then
+            camBound = true
+            pcall(function() RunService:UnbindFromRenderStep(LOCK_CAM_BIND) end)
+            RunService:BindToRenderStep(LOCK_CAM_BIND, Enum.RenderPriority.Camera.Value + 2, function(dt)
+                if not S.live or S.unloading or E.FourBluesLoadEpoch ~= loadEpoch then
+                    S._lockOn.unbindLoops()
+                    return
+                end
+                if not S.lockOn.enabled then
+                    updateVisuals()
+                    return
+                end
+
+                if currentTarget and not isValidLockCandidate(currentTarget, S.lockOn.maxRange, true) then
+                    local lost = S.lockOn.onTargetLost
+                    if lost == "Switch Next" then
+                        acquireBestTarget(currentTarget)
+                    elseif lost == "Unlock" then
+                        currentTarget = nil
+                        S.lockOn.enabled = false
+                        if S.library and S.library.Toggles and S.library.Toggles.FBLockOn then
+                            pcall(function() S.library.Toggles.FBLockOn:SetValue(false) end)
+                        end
+                        updateStatusLabel()
+                        updateVisuals()
+                        return
+                    else
+                        currentTarget = nil
+                    end
+                end
+
+                if not currentTarget then
+                    acquireBestTarget(nil)
+                end
+
+                if currentTarget and S.lockOn.cameraLock and not shouldYieldControl() then
+                    local cam = Workspace.CurrentCamera
+                    if cam and cam.CameraType == Enum.CameraType.Custom then
+                        local aimPos = getPredictedAimPos(currentTarget, nil)
+                        if aimPos then
+                            local lookPos = aimPos + Vector3.new(0, tonumber(S.lockOn.camHeightOffset) or 0.4, 0)
+                            local camPos = cam.CFrame.Position
+                            if (lookPos - camPos).Magnitude > 0.5 then
+                                local desiredCF = CFrame.lookAt(camPos, lookPos)
+                                local smoothVal = tonumber(S.lockOn.camSmooth) or 42
+                                local alpha = 1
+                                if smoothVal < 99 then
+                                    local rate = 0.12 + (math.clamp(smoothVal, 1, 99) / 100) * 32
+                                    alpha = 1 - math.exp(-rate * math.clamp(dt, 1 / 240, 0.1))
+                                end
+                                cam.CFrame = cam.CFrame:Lerp(desiredCF, alpha)
+                                syncCameraControllerTransform(cam)
+                            end
+                        end
+                    end
+                end
+
+                updateVisuals()
+            end)
+        end
+
+        if not faceBound then
+            faceBound = true
+            pcall(function() RunService:UnbindFromRenderStep(LOCK_FACE_BIND) end)
+            RunService:BindToRenderStep(LOCK_FACE_BIND, Enum.RenderPriority.Character.Value + 4, function()
+                if not S.live or S.unloading or E.FourBluesLoadEpoch ~= loadEpoch then return end
+                if not S.lockOn.enabled or not S.lockOn.faceTarget or not currentTarget then return end
+                if shouldYieldControl() then return end
+                if not isValidLockCandidate(currentTarget, S.lockOn.maxRange, true) then return end
+
+                local hrp = getHRP()
+                local aimPos = getPredictedAimPos(currentTarget, nil)
+                if not hrp or not aimPos then return end
+                local flat = Vector3.new(aimPos.X, hrp.Position.Y, aimPos.Z)
+                if (flat - hrp.Position).Magnitude > 0.45 then
+                    hrp.CFrame = CFrame.lookAt(hrp.Position, flat)
+                end
+            end)
+        end
+    end
+
+    function S._lockOn.unbindLoops()
+        if camBound then
+            camBound = false
+            pcall(function() RunService:UnbindFromRenderStep(LOCK_CAM_BIND) end)
+        end
+        if faceBound then
+            faceBound = false
+            pcall(function() RunService:UnbindFromRenderStep(LOCK_FACE_BIND) end)
+        end
+    end
+
+    local function hookRequestCFrame()
+        if type(getcallbackvalue) ~= "function" then return end
+        local reqCF = Remotes and Remotes:FindFirstChild("RequestCFrame")
+        if not reqCF or not reqCF:IsA("RemoteFunction") then return end
+        local ok, curCb = pcall(getcallbackvalue, reqCF, "OnClientInvoke")
+        if not ok or type(curCb) ~= "function" or curCb == wrappedReqCF then return end
+
+        local origCb = curCb
+        S.hookedLockOn = S.hookedLockOn or {}
+        S.hookedLockOn.reqCFRemote = reqCF
+        S.hookedLockOn.origReqCF = origCb
+
+        wrappedReqCF = function(...)
+            local buf = origCb(...)
+            if typeof(buf) == "buffer" and buffer.len(buf) >= 18
+                and S.live and not S.unloading
+                and S.lockOn.enabled and S.lockOn.skillAim and S.lockOn.silentPitch
+                and currentTarget and not shouldYieldControl()
+                and isValidLockCandidate(currentTarget, S.lockOn.maxRange, true) then
+                local px = buffer.readf32(buf, 0)
+                local py = buffer.readf32(buf, 4)
+                local pz = buffer.readf32(buf, 8)
+                local aimPos = getPredictedAimPos(currentTarget, nil)
+                if aimPos then
+                    local dir = aimPos - Vector3.new(px, py, pz)
+                    if dir.Magnitude > 0.5 and dir.Magnitude <= (tonumber(S.lockOn.maxRange) or 250) + 25 then
+                        local u = dir.Unit
+                        buffer.writei16(buf, 12, math.clamp(math.round(u.X * 10000), -10000, 10000))
+                        buffer.writei16(buf, 14, math.clamp(math.round(u.Y * 10000), -10000, 10000))
+                        buffer.writei16(buf, 16, math.clamp(math.round(u.Z * 10000), -10000, 10000))
+                    end
+                end
+            end
+            return buf
+        end
+        S.hookedLockOn.wrappedReqCF = wrappedReqCF
+        reqCF.OnClientInvoke = wrappedReqCF
+    end
+
+    local function installLockOnHooks()
+        if S.hookedLockOn and S.hookedLockOn.installed then
+            hookRequestCFrame()
+            return
+        end
+        local rec = { installed = true }
+        S.hookedLockOn = rec
+
+        if MouseMod and type(MouseMod.GetTargetFromMouse) == "function" then
+            rec.mouseMod = MouseMod
+            rec.origGetTarget = MouseMod.GetTargetFromMouse
+            MouseMod.GetTargetFromMouse = function(range, screenRadius, groundCheck, forceCentre)
+                if S.live and not S.unloading and S.lockOn.enabled and S.lockOn.skillAim and currentTarget then
+                    if isValidLockCandidate(currentTarget, nil, true) then
+                        local myHRP = getHRP()
+                        local tHRP = currentTarget:FindFirstChild("HumanoidRootPart")
+                        local maxR = tonumber(range) or 500
+                        if myHRP and tHRP and (tHRP.Position - myHRP.Position).Magnitude <= (maxR - 0.15) then
+                            if not groundCheck then
+                                return currentTarget
+                            end
+                            local rp = RaycastParams.new()
+                            rp.FilterType = Enum.RaycastFilterType.Exclude
+                            rp.FilterDescendantsInstances = { currentTarget, getChar() }
+                            if not Workspace:Raycast(tHRP.Position, Vector3.new(0, -3.5, 0), rp) then
+                                return currentTarget
+                            end
+                        end
+                    end
+                end
+                return rec.origGetTarget(range, screenRadius, groundCheck, forceCentre)
+            end
+        end
+
+        if MouseMod and type(MouseMod.GetMousePosition) == "function" then
+            rec.mouseMod = MouseMod
+            rec.origGetMousePos = MouseMod.GetMousePosition
+            MouseMod.GetMousePosition = function(range, ignoreLock, useCamera)
+                if S.live and not S.unloading and S.lockOn.enabled and S.lockOn.skillAim and not ignoreLock and currentTarget then
+                    if isValidLockCandidate(currentTarget, nil, true) then
+                        local maxR = tonumber(range) or 1000
+                        local myHRP = getHRP()
+                        local tHRP = currentTarget:FindFirstChild("HumanoidRootPart")
+                        if myHRP and tHRP and (tHRP.Position - myHRP.Position).Magnitude <= maxR then
+                            local pos = getPredictedAimPos(currentTarget, maxR)
+                            if pos then return pos end
+                        end
+                    end
+                end
+                return rec.origGetMousePos(range, ignoreLock, useCamera)
+            end
+        end
+
+        if TargetLockMod and type(TargetLockMod.GetTarget) == "function" then
+            rec.tlMod = TargetLockMod
+            rec.origTLGetTarget = TargetLockMod.GetTarget
+            rec.origTLIsLocked = TargetLockMod.IsLocked
+            TargetLockMod.GetTarget = function()
+                if S.live and not S.unloading and S.lockOn.enabled and S.lockOn.skillAim and currentTarget then
+                    if isValidLockCandidate(currentTarget, nil, true) then
+                        return currentTarget
+                    end
+                end
+                return rec.origTLGetTarget()
+            end
+            if type(rec.origTLIsLocked) == "function" then
+                TargetLockMod.IsLocked = function()
+                    if S.live and not S.unloading and S.lockOn.enabled and S.lockOn.skillAim and currentTarget then
+                        if isValidLockCandidate(currentTarget, nil, true) then
+                            return true
+                        end
+                    end
+                    return rec.origTLIsLocked()
+                end
+            end
+        end
+
+        hookRequestCFrame()
+        addConn(LocalPlayer.CharacterAdded:Connect(function()
+            task.delay(1.2, function()
+                if S.live and not S.unloading then
+                    hookRequestCFrame()
+                end
+            end)
+        end))
+    end
+
+    function S._lockOn.restoreHooks()
+        local rec = S.hookedLockOn
+        if not rec then return end
+        if rec.mouseMod then
+            if type(rec.origGetTarget) == "function" then
+                pcall(function() rec.mouseMod.GetTargetFromMouse = rec.origGetTarget end)
+            end
+            if type(rec.origGetMousePos) == "function" then
+                pcall(function() rec.mouseMod.GetMousePosition = rec.origGetMousePos end)
+            end
+        end
+        if rec.tlMod then
+            if type(rec.origTLGetTarget) == "function" then
+                pcall(function() rec.tlMod.GetTarget = rec.origTLGetTarget end)
+            end
+            if type(rec.origTLIsLocked) == "function" then
+                pcall(function() rec.tlMod.IsLocked = rec.origTLIsLocked end)
+            end
+        end
+        if rec.reqCFRemote and rec.origReqCF and rec.wrappedReqCF and type(getcallbackvalue) == "function" then
+            pcall(function()
+                if getcallbackvalue(rec.reqCFRemote, "OnClientInvoke") == rec.wrappedReqCF then
+                    rec.reqCFRemote.OnClientInvoke = rec.origReqCF
+                end
+            end)
+        end
+        S.hookedLockOn = nil
+    end
+
+    function S._lockOn.setEnabled(v)
+        S.lockOn.enabled = (v == true)
+        if S.lockOn.enabled then
+            installLockOnHooks()
+            bindLoops()
+            acquireBestTarget(nil)
+        else
+            currentTarget = nil
+            updateStatusLabel()
+            hideVisuals()
+        end
+    end
+
+    function S._lockOn.revalidate()
+        if S.lockOn.enabled and currentTarget and not isValidLockCandidate(currentTarget, S.lockOn.maxRange, true) then
+            acquireBestTarget(nil)
+        else
+            updateStatusLabel()
+            updateVisuals()
+        end
+    end
+
+    function S._lockOn.updateVisuals()
+        updateVisuals()
+    end
+
+    function S._lockOn.updateStatus()
+        updateStatusLabel()
+    end
+
+    function S._lockOn.shutdown()
+        S.lockOn.enabled = false
+        currentTarget = nil
+        S._lockOn.unbindLoops()
+        S._lockOn.destroyVisuals()
+        S._lockOn.restoreHooks()
+    end
+
+    API.LockOn = S._lockOn
+    installLockOnHooks()
+    bindLoops()
 end
 
 -- ============================================================================
@@ -16673,6 +17626,12 @@ function API.Unload()
         end
     end
 
+    -- Shutdown Lock-On camera/face loops, visuals & hooks
+    S.lockOn.enabled = false
+    if S._lockOn and type(S._lockOn.shutdown) == "function" then
+        pcall(S._lockOn.shutdown)
+    end
+
     -- Restore Projectiles.Simulation hooks (Simulate + Steer + ApplySteer)
     if S.hookedProjSim and type(S.hookedProjSim.mod) == "table" then
         if type(S.hookedProjSim.orig) == "function" then
@@ -16769,6 +17728,7 @@ local function buildUI()
         pcall(function() library:UpdateColorsUsingRegistry() end)
         pcall(S._radar.refreshTheme)
         pcall(S._hakiHud.refreshTheme)
+        pcall(function() if S._lockOn and S._lockOn.refreshTheme then S._lockOn.refreshTheme() end end)
     end
     applyTheme(S.uiPrefs.theme)
 
@@ -17221,6 +18181,7 @@ local function buildUI()
 
     local catCombat = window:AddCategory("Combat & Haki")
     local parryTab = catCombat:AddTab("Parry & Defense", "shield", "Auto Parry, Dodge & QTE")
+    local lockTab = catCombat:AddTab("Lock-On", "crosshair", "Camera Lock, Character Face, Silent Skill Aim & Target Selector")
     local hakiTab = catCombat:AddTab("Haki & Stats", "flame", "Buso, Ken, Emission, Obs Orb & Stats")
 
     local catWorld = window:AddCategory("World & Visuals")
@@ -17911,6 +18872,241 @@ local function buildUI()
     end)
 
     -- ========================================================================
+    -- 4B. LOCK-ON & TARGET AIM
+    -- ========================================================================
+    local lockLeft = lockTab:AddGroupbox({ Side = "Left", Name = "Target Lock-On", IconName = "crosshair" })
+    S._factionUI.lockOnStatus = lockLeft:AddLabel("Lock-On: Unlocked", true)
+    lockLeft:AddToggle("FBLockOn", {
+        Text = "Enable Lock-On",
+        Default = false,
+        Tooltip = "Locks camera, character facing, and skill/projectile aim onto the selected target.",
+        Callback = function(v)
+            if S._lockOn and S._lockOn.setEnabled then
+                S._lockOn.setEnabled(v)
+            else
+                S.lockOn.enabled = v
+            end
+        end,
+    }):AddKeyPicker("FBLockOnKey", {
+        Default = "T",
+        Mode = "Toggle",
+        SyncToggleState = true,
+        Text = "Lock-On",
+    })
+    lockLeft:AddButton("Switch Next Target", function()
+        if S._lockOn and S._lockOn.cycle then
+            S._lockOn.cycle(1)
+        end
+    end):AddKeyPicker("FBLockCycleKey", {
+        Default = "Y",
+        Mode = "Press",
+        Text = "Switch Target",
+        Callback = function()
+            if S._lockOn and S._lockOn.cycle then
+                S._lockOn.cycle(1)
+            end
+        end,
+    })
+    lockLeft:AddButton("Unlock / Clear Target", function()
+        if S.library and S.library.Toggles and S.library.Toggles.FBLockOn then
+            S.library.Toggles.FBLockOn:SetValue(false)
+        elseif S._lockOn and S._lockOn.setEnabled then
+            S._lockOn.setEnabled(false)
+        end
+    end)
+
+    lockLeft:AddDivider("Lock Modes")
+    lockLeft:AddToggle("FBLockCamera", {
+        Text = "Camera Lock",
+        Default = true,
+        Callback = function(v) S.lockOn.cameraLock = v end,
+    })
+    lockLeft:AddToggle("FBLockFace", {
+        Text = "Character Face Target",
+        Default = true,
+        Callback = function(v) S.lockOn.faceTarget = v end,
+    })
+    lockLeft:AddToggle("FBLockSkillAim", {
+        Text = "Skill & Projectile Aim Redirect",
+        Default = true,
+        Tooltip = "Redirects Mouse.GetTargetFromMouse, Mouse.GetMousePosition, TargetLock, Soru & projectiles to the locked target.",
+        Callback = function(v) S.lockOn.skillAim = v end,
+    })
+    lockLeft:AddToggle("FBLockSilentPitch", {
+        Text = "3D Aerial Aim (RequestCFrame)",
+        Default = true,
+        Tooltip = "Adjusts server RequestCFrame LookVector pitch toward mid-air / Geppo locked targets.",
+        Callback = function(v) S.lockOn.silentPitch = v end,
+    })
+
+    lockLeft:AddDivider("Target Filtering")
+    lockLeft:AddDropdown("FBLockTargetMode", {
+        Text = "Target Type",
+        Values = { "Players & Mobs", "Players Only", "Mobs Only", "Bosses Only" },
+        Default = "Players & Mobs",
+        Callback = function(v)
+            S.lockOn.targetMode = v
+            if S._lockOn and S._lockOn.revalidate then S._lockOn.revalidate() end
+        end,
+    })
+    lockLeft:AddDropdown("FBLockPriority", {
+        Text = "Target Priority",
+        Values = { "Cursor / Crosshair", "Nearest Distance", "Lowest HP" },
+        Default = "Cursor / Crosshair",
+        Callback = function(v) S.lockOn.priority = v end,
+    })
+    lockLeft:AddDropdown("FBLockAimPart", {
+        Text = "Aim Part",
+        Values = { "HumanoidRootPart", "Head", "Torso" },
+        Default = "HumanoidRootPart",
+        Callback = function(v) S.lockOn.aimPart = v end,
+    })
+    lockLeft:AddDropdown("FBLockOnLost", {
+        Text = "On Target Lost / Dead",
+        Values = { "Switch Next", "Unlock", "Wait Reacquire" },
+        Default = "Switch Next",
+        Callback = function(v) S.lockOn.onTargetLost = v end,
+    })
+    lockLeft:AddToggle("FBLockIgnoreFriends", {
+        Text = "Ignore Roblox Friends",
+        Default = true,
+        Callback = function(v)
+            S.lockOn.ignoreFriends = v
+            if S._lockOn and S._lockOn.revalidate then S._lockOn.revalidate() end
+        end,
+    })
+    lockLeft:AddToggle("FBLockSkipFaction", {
+        Text = "Skip Same Faction",
+        Default = false,
+        Callback = function(v)
+            S.lockOn.skipSameFaction = v
+            if S._lockOn and S._lockOn.revalidate then S._lockOn.revalidate() end
+        end,
+    })
+    lockLeft:AddToggle("FBLockSkipDowned", {
+        Text = "Skip Downed / Knocked",
+        Default = false,
+        Callback = function(v)
+            S.lockOn.skipDowned = v
+            if S._lockOn and S._lockOn.revalidate then S._lockOn.revalidate() end
+        end,
+    })
+    lockLeft:AddToggle("FBLockWallCheck", {
+        Text = "Wall Check On Lock",
+        Default = false,
+        Callback = function(v) S.lockOn.wallCheck = v end,
+    })
+
+    local lockRight = lockTab:AddGroupbox({ Side = "Right", Name = "Tuning, Prediction & Visuals", IconName = "sliders-horizontal" })
+    lockRight:AddSlider("FBLockRange", {
+        Text = "Max Lock Distance",
+        Default = 250,
+        Min = 30,
+        Max = 600,
+        Rounding = 0,
+        Compact = true,
+        Suffix = " studs",
+        Callback = function(v) S.lockOn.maxRange = v end,
+    })
+    lockRight:AddToggle("FBLockUseFov", {
+        Text = "Require Inside FOV",
+        Default = true,
+        Callback = function(v)
+            S.lockOn.useFov = v
+            if S._lockOn and S._lockOn.updateVisuals then S._lockOn.updateVisuals() end
+        end,
+    })
+    lockRight:AddSlider("FBLockFov", {
+        Text = "FOV Radius",
+        Default = 240,
+        Min = 40,
+        Max = 600,
+        Rounding = 0,
+        Compact = true,
+        Suffix = " px",
+        Callback = function(v)
+            S.lockOn.fovRadius = v
+            if S._lockOn and S._lockOn.updateVisuals then S._lockOn.updateVisuals() end
+        end,
+    })
+    lockRight:AddSlider("FBLockSmooth", {
+        Text = "Camera Smoothness",
+        Default = 42,
+        Min = 5,
+        Max = 100,
+        Rounding = 0,
+        Compact = true,
+        Suffix = "%",
+        Callback = function(v) S.lockOn.camSmooth = v end,
+    })
+    lockRight:AddSlider("FBLockCamOffset", {
+        Text = "Camera Aim Y Offset",
+        Default = 0.4,
+        Min = -3.0,
+        Max = 3.0,
+        Rounding = 1,
+        Compact = true,
+        Suffix = " studs",
+        Callback = function(v) S.lockOn.camHeightOffset = v end,
+    })
+
+    lockRight:AddDivider("Velocity Prediction")
+    lockRight:AddToggle("FBLockPrediction", {
+        Text = "Movement Prediction",
+        Default = true,
+        Callback = function(v) S.lockOn.prediction = v end,
+    })
+    lockRight:AddToggle("FBLockAutoPing", {
+        Text = "Auto Ping Compensation",
+        Default = true,
+        Callback = function(v) S.lockOn.autoPingPred = v end,
+    })
+    lockRight:AddSlider("FBLockPredSec", {
+        Text = "Base Prediction",
+        Default = 0.11,
+        Min = 0.00,
+        Max = 0.35,
+        Rounding = 2,
+        Compact = true,
+        Suffix = " s",
+        Callback = function(v) S.lockOn.predictionSec = v end,
+    })
+
+    lockRight:AddDivider("Visual Indicators")
+    lockRight:AddToggle("FBLockHighlight", {
+        Text = "Target Highlight (Chams)",
+        Default = true,
+        Callback = function(v)
+            S.lockOn.showHighlight = v
+            if S._lockOn and S._lockOn.updateVisuals then S._lockOn.updateVisuals() end
+        end,
+    })
+    lockRight:AddToggle("FBLockBillboard", {
+        Text = "Target Info Reticle",
+        Default = true,
+        Callback = function(v)
+            S.lockOn.showBillboard = v
+            if S._lockOn and S._lockOn.updateVisuals then S._lockOn.updateVisuals() end
+        end,
+    })
+    lockRight:AddToggle("FBLockTracer", {
+        Text = "Target Tracer Line",
+        Default = true,
+        Callback = function(v)
+            S.lockOn.showTracer = v
+            if S._lockOn and S._lockOn.updateVisuals then S._lockOn.updateVisuals() end
+        end,
+    })
+    lockRight:AddToggle("FBLockFovCircle", {
+        Text = "Show FOV Circle",
+        Default = false,
+        Callback = function(v)
+            S.lockOn.showFovCircle = v
+            if S._lockOn and S._lockOn.updateVisuals then S._lockOn.updateVisuals() end
+        end,
+    })
+
+    -- ========================================================================
     -- 5. HAKI & STATS
     -- ========================================================================
     local hakiLeft = hakiTab:AddGroupbox({ Side = "Left", Name = "Haki Automation", IconName = "flame" })
@@ -18579,6 +19775,9 @@ local function buildUI()
                     S._parryEngine.lastPingMs or 0
                 ))
             end
+            if S._lockOn and S._lockOn.updateStatus then
+                S._lockOn.updateStatus()
+            end
             lblAutoLive:SetText("[" .. ft.mode .. "] Status: " .. statusLine)
             lblIslandBoss:SetText(string.format("Island Boss: %s | Kills: %d | Chests: %d", tostring(S.islandBoss.status), S.islandBoss.killed, S.islandBoss.chestsLooted))
             lblStoryLive:SetText(string.format("Quest: %s | %s | Done: %d", tostring(S.story.currentQuest), tostring(S.story.currentTask), S.story.completedCount or 0))
@@ -18631,6 +19830,7 @@ local function buildUI()
                     "FBAutoHopLoot",
                     "FBAutoFish",
                     "FBAutoObsTrial",
+                    "FBLockOn",
                     "FBMarineAutoArrest",
                     "FBMarineAutoRepeatable",
                 })
