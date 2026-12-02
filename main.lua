@@ -1,5 +1,5 @@
--- Beverly Hub | THE FOUR BLUES v2.2.0
--- Built with BeverlyLIB + SaveManager (aligned with Growblox architecture)
+-- Beverly Hub | THE FOUR BLUES v2.3.0
+-- Built with BeverlyLIB + SaveManager (Modular src/ -> Single-File Bundle)
 -- Dual Faction Mode: Pirate & Marine (Auto-Detect + Manual Override)
 
 local E = getgenv()
@@ -147,9 +147,10 @@ end
 
 -- State
 local S = {
-    version = "2.2.0",
+    version = "2.3.0",
     live = true,
     unloading = false,
+    diagnostics = { errors = {}, counts = {} },
     connections = {},
     tasks = {},
     espDrawings = {},
@@ -461,7 +462,7 @@ local S = {
         customFov = false,
         fovValue = 70,
         nameSpoof = false,
-        playerRadar = true,
+        playerRadar = false,
         radarLiveOnly = true,
         radarMaxRows = 5,
         radarMaxRange = 15000,
@@ -490,6 +491,33 @@ local S = {
 
 local API = { State = S }
 E.FourBluesHub = API
+
+local function safePcall(tag, fn, ...)
+    local ok, res = pcall(fn, ...)
+    if not ok then
+        local diag = S.diagnostics
+        local key = tostring(tag or "General")
+        diag.counts[key] = (diag.counts[key] or 0) + 1
+        local msg = tostring(res)
+        local dup = false
+        for _, item in ipairs(diag.errors) do
+            if item.tag == key and item.err == msg then
+                item.count = (item.count or 1) + 1
+                item.at = os.clock()
+                dup = true
+                break
+            end
+        end
+        if not dup then
+            if #diag.errors >= 15 then
+                table.remove(diag.errors, 1)
+            end
+            table.insert(diag.errors, { tag = key, err = msg, at = os.clock(), count = 1 })
+        end
+    end
+    return ok, res
+end
+API.GetDiagnostics = function() return S.diagnostics end
 
 local function addConn(conn)
     if conn then
@@ -6922,8 +6950,8 @@ do
                     end
                 end
 
-                pcall(installSkillAndCritHooks)
-                pcall(installMobAndBossHooks)
+                safePcall("SkillHooks", installSkillAndCritHooks)
+                safePcall("MobBossHooks", installMobAndBossHooks)
                 if #hooked > 0 then S.hookedSkillFx = hooked end
             end
             installExtraEffectHooks()
@@ -7625,7 +7653,7 @@ do
                 end
             end))
         end
-        installProjectiles()
+        safePcall("Projectiles", installProjectiles)
 
         -- ====================================================================
         -- 7. FLOATING PARRY LOG HUD (Draggable Live Millisecond Telemetry Overlay)
@@ -18545,7 +18573,7 @@ function API.Unload()
 end
 
 -- ============================================================================
--- BEVERLYLIB UI BUILDER (v2.0.0 CLEAN SEPARATED SIDEBAR ARCHITECTURE)
+-- BEVERLYLIB UI BUILDER (v2.3.0 STREAMLINED UX, RICHTEXT & PROGRESSIVE DISCLOSURE)
 -- ============================================================================
 local function buildUI()
     -- Destroy any lingering duplicate hub ScreenGui from previous executions
@@ -18566,6 +18594,33 @@ local function buildUI()
     if library.ScreenGui then
         library.ScreenGui.Enabled = true
         library.ScreenGui:SetAttribute("BeverlyHubOwner", "FourBlues")
+    end
+
+    local function escRich(str)
+        return tostring(str or "-"):gsub("&", "&amp;"):gsub("<", "&lt;"):gsub(">", "&gt;")
+    end
+
+    local function fmtBadge(key, val, sub)
+        local out = string.format('<font color="#8e8e96">%s</font>  <b>%s</b>', escRich(key), escRich(val))
+        if sub and sub ~= "" then
+            out = out .. string.format('  <font color="#8e8e96">·  %s</font>', escRich(sub))
+        end
+        return out
+    end
+
+    local function bindMulti(box, idx, info, applyMap)
+        info.Multi = true
+        local userCb = info.Callback
+        info.Callback = function(map)
+            local m = type(map) == "table" and map or {}
+            applyMap(m)
+            if userCb then userCb(m) end
+        end
+        local dd = box:AddDropdown(idx, info)
+        if dd and type(dd.Value) == "table" then
+            pcall(applyMap, dd.Value)
+        end
+        return dd
     end
 
     local function applyTheme(themeName)
@@ -18650,14 +18705,14 @@ local function buildUI()
         S.world.lastDealerPos = pos
         S.world.lastDealerRegion = regionName
         S.world.lastDealerSeenAt = os.clock()
-        library:Notify("Found Dorran Pith on " .. tostring(regionName) .. "!", 4)
+        library:Notify("Found Dorran Pith on " .. tostring(regionName), 4)
         pcall(function()
             local sm = require(LocalPlayer.PlayerGui.MainGui.Store)
             if sm and type(sm.Open) == "function" then sm.Open("FruitDealer") end
         end)
     end
 
-    -- Live Watcher: alert immediately whenever Dorran Pith streams in near you!
+    -- Live Watcher: alert immediately whenever Dorran Pith streams in near you
     do
         local lastDealerAlertAt = 0
         local function onPossibleDealer(inst)
@@ -18682,7 +18737,7 @@ local function buildUI()
                     local now = os.clock()
                     if now - lastDealerAlertAt >= 20 then
                         lastDealerAlertAt = now
-                        library:Notify("Dorran Pith (Fruit Dealer) spotted on " .. tostring(regName) .. "! Click TP -> Fruit Dealer.", 6)
+                        library:Notify("Fruit Dealer spotted on " .. tostring(regName), 6)
                     end
                 end)
             end
@@ -18696,7 +18751,7 @@ local function buildUI()
     local function findAndTPToFruitDealer()
         if S.world.dealerScanning then
             S.world.dealerScanning = false
-            library:Notify("Stopped Fruit Dealer scan.", 2)
+            library:Notify("Fruit Dealer scan cancelled", 2)
             return
         end
 
@@ -18710,7 +18765,6 @@ local function buildUI()
         local hrp = getHRP()
         local savedCF = hrp and hrp.CFrame or nil
 
-        -- Check recently spotted spot first if within 90s
         if S.world.lastDealerPos and (os.clock() - (S.world.lastDealerSeenAt or 0)) <= 90 then
             setUnderHold(CFrame.new(S.world.lastDealerPos + Vector3.new(0, 12, 0)))
             task.wait(0.8)
@@ -18722,7 +18776,6 @@ local function buildUI()
             end
         end
 
-        -- Build deduplicated zero-gap grid: known docks/shores FIRST, then full 680-stud Corners grid per island
         local grid = {}
         local function addGridPoint(rName, pt)
             for _, ex in ipairs(grid) do
@@ -18738,7 +18791,6 @@ local function buildUI()
             for _, r in ipairs(regions:GetChildren()) do regMap[r.Name] = r end
         end
 
-        -- Pass 1: high-probability spots (Dorran default Goa spot + main island docks/towns/yards)
         addGridPoint("Goa Kingdom", Vector3.new(-1905, 45, 160))
         addGridPoint("Armament Island", Vector3.new(-4838, 435, 11294))
         addGridPoint("Observation Island", Vector3.new(1186, 600, 8983))
@@ -18747,7 +18799,6 @@ local function buildUI()
             addGridPoint(rn, hi.pos + Vector3.new(0, 30, 0))
         end
 
-        -- Pass 2: full Corners bounding box per island (680-stud step matches 512-stud StreamingTargetRadius with zero gaps)
         for _, rName in ipairs(order) do
             local r = regMap[rName]
             local corners = r and r:FindFirstChild("Corners")
@@ -18779,7 +18830,7 @@ local function buildUI()
             end
         end
 
-        library:Notify(string.format("Scanning %d points across 12 islands (proper streaming dwell; click again to stop)...", #grid), 4)
+        library:Notify(string.format("Scanning %d points across 12 islands (click again to stop)...", #grid), 4)
 
         local lastRegionName = nil
         local rayParams = RaycastParams.new()
@@ -18791,13 +18842,11 @@ local function buildUI()
             if not S.live or S.unloading or not S.world.dealerScanning then break end
             local isNewIsland = (cell.name ~= lastRegionName)
             lastRegionName = cell.name
-            -- Non-blocking streaming hint (never freezes even over empty sea/sky)
             task.spawn(function()
                 pcall(LocalPlayer.RequestStreamAroundAsync, LocalPlayer, cell.pos)
             end)
             setUnderHold(CFrame.new(cell.pos))
 
-            -- Proper streaming dwell: 1.25s on new island jump, 0.70s on same-island land, 0.40s if pure empty ocean
             local maxDwell = isNewIsland and 1.25 or 0.70
             local t0 = os.clock()
             local landChecked = false
@@ -18816,10 +18865,7 @@ local function buildUI()
             end
             if pos then break end
             if isNewIsland then
-                local rFolder = regMap[cell.name]
-                local ppFolder = rFolder and rFolder:FindFirstChild("ProximityPrompts")
-                local streamedCount = ppFolder and #ppFolder:GetDescendants() or 0
-                S.world.dealerStatus = string.format("Scan %s (%d/%d | %d loaded)", cell.name, idx, #grid, streamedCount)
+                S.world.dealerStatus = string.format("Scanning %s (%d/%d)", cell.name, idx, #grid)
             end
         end
 
@@ -18828,31 +18874,31 @@ local function buildUI()
             landFacingDealer(pos, mdl, regionName)
         else
             releaseUnderHoldSafely(savedCF)
-            library:Notify("Dorran Pith not currently landed on any shore (roaming / between stops).", 4)
+            library:Notify("Dorran Pith is currently roaming between islands", 4)
         end
     end
 
     local function getActiveStatusLine()
         if S.farm.healingNow then
-            return "Heal In Sky..."
+            return "Sky Heal"
         elseif S.ship.enabled then
-            return "Ship: " .. tostring(S.ship.status)
+            return "Ship · " .. tostring(S.ship.status)
         elseif S.islandBoss.enabled then
-            return "Island Boss: " .. tostring(S.islandBoss.status)
+            return "Island Boss · " .. tostring(S.islandBoss.status)
         elseif S.fish.enabled then
-            return "Fish: " .. tostring(S.fish.status)
+            return "Fishing · " .. tostring(S.fish.status)
         elseif S.outpost.enabled then
-            return "Outpost: " .. tostring(S.outpost.status)
+            return "Outpost · " .. tostring(S.outpost.status)
         elseif S.story.enabled then
-            return "Story: " .. tostring(S.story.status)
+            return "Story · " .. tostring(S.story.status)
         elseif S.mission.enabled then
-            return "Mission: " .. tostring(S.mission.status)
+            return "Mission · " .. tostring(S.mission.status)
         elseif S.world.autoHopLoot then
-            return "Loot: " .. tostring(S.world.hopStatus)
+            return "Loot · " .. tostring(S.world.hopStatus)
         elseif S.farm.autoBoss then
-            return "Boss: " .. tostring(S.farm.specificBoss)
+            return "Boss · " .. tostring(S.farm.specificBoss)
         elseif S.farm.enabled then
-            return "Farm: " .. tostring(S.farm.mode)
+            return "Farm · " .. tostring(S.farm.mode)
         end
         return "Idle"
     end
@@ -18875,9 +18921,9 @@ local function buildUI()
         GlobalSearch = true,
         Badge = "v" .. S.version,
         Footer = "",
-        FooterLeft = "RightShift: Menu   Ctrl+K: Search",
+        FooterLeft = "RightShift · Menu    Ctrl+K · Search",
         FooterRight = "v" .. S.version,
-        Size = UDim2.fromOffset(780, 515),
+        Size = UDim2.fromOffset(825, 555),
         Center = true,
         AutoShow = true,
         CornerRadius = 10,
@@ -18895,164 +18941,37 @@ local function buildUI()
     end
 
     -- ========================================================================
-    -- SIDEBAR CATEGORIES (CLEAN SINGLE-PURPOSE TABS)
+    -- SIDEBAR NAVIGATION (10 FOCUSED TABS ACROSS 5 CATEGORIES)
     -- ========================================================================
     S._factionUI = {}
+
     local catFarm = window:AddCategory("Auto Farm")
-    do
-        local factionTab = catFarm:AddTab("Faction Mode", "shield", "Pirate / Marine mode switcher, rank & Haki gate tracker, arrest & requisition tools")
-        local facLeft = factionTab:AddGroupbox({ Side = "Left", Name = "Faction Mode & Progress", IconName = "compass" })
-        S._factionUI.header = facLeft:AddLabel("Mode: Auto | Account: - | Tags: 0", true)
-        facLeft:AddDropdown("FBFactionMode", {
-            Text = "Active Script Mode",
-            Values = { "Auto (Detect)", "Marine", "Pirate" },
-            Default = S.faction.mode,
-            Tooltip = "Auto detects your account faction. Switch manually to Marine or Pirate mode anytime.",
-            Callback = function(v)
-                S.faction.mode = v
-                local resolved = S._faction.getActiveMode()
-                if resolved == "Marine" and S._faction.getActual() == "Marine" then
-                    S._faction.syncTakedownSetting(S.faction.marineTakedownJail)
-                end
-                currentFarmTarget = nil
-                syncWindowStatus()
-            end,
-        })
-        facLeft:AddButton("Marine Mode", function()
-            API.ApplyFactionPreset("Marine")
-        end):AddButton("Pirate Mode", function()
-            API.ApplyFactionPreset("Pirate")
-        end)
-        facLeft:AddButton("Auto-Detect Account Faction", function()
-            API.ApplyFactionPreset("Auto (Detect)")
-        end)
-        facLeft:AddDivider("Live Faction Tracker")
-        S._factionUI.prog = facLeft:AddLabel("Loading faction telemetry...", true)
-        S._factionUI.hakiGate = facLeft:AddLabel("Haki Gate: -", true)
-
-        local marineRight = factionTab:AddGroupbox({ Side = "Right", Name = "Marine Mode Controls", IconName = "shield-check" })
-        marineRight:AddToggle("FBMarineSkipFriendly", {
-            Text = "Skip Friendly Marine NPCs",
-            Default = true,
-            Tooltip = "In Marine Mode, skips NPCs tagged Faction = Marine (patrols/guards) in Auto Farm, Story & Ship fallback scans.",
-            Callback = function(v)
-                S.faction.skipFriendlyMarineMobs = v
-                currentFarmTarget = nil
-            end,
-        })
-        marineRight:AddToggle("FBMarinePrioPirate", {
-            Text = "Prioritize Pirate NPCs",
-            Default = true,
-            Tooltip = "Gives Pirate NPCs targeting priority in Auto Farm to speed up Pirate NPC Eliminations for Marine promotions.",
-            Callback = function(v)
-                S.faction.prioritizePirateMobs = v
-                currentFarmTarget = nil
-            end,
-        })
-        marineRight:AddToggle("FBMarineMisconductGuard", {
-            Text = "Misconduct Guard (Clean Record)",
-            Default = true,
-            Tooltip = "Blocks Auto-Execute/Grip on friendly Marine players (-1,500 Merit) and low-level players (-750 Merit).",
-            Callback = function(v) S.faction.marineMisconductGuard = v end,
-        })
-        marineRight:AddToggle("FBMarineTakedownJail", {
-            Text = "Marine Takedown = Jail (Arrest)",
-            Default = LocalPlayer:GetAttribute("MarineTakedownJail") ~= false,
-            Tooltip = "Syncs the game's Marine Takedowns setting: ON = Jail (counts toward Pirate Player Arrests), OFF = Grip.",
-            Callback = function(v)
-                S._faction.syncTakedownSetting(v)
-            end,
-        })
-        marineRight:AddToggle("FBMarineAutoArrest", {
-            Text = "Auto Arrest Downed Pirates",
-            Default = false,
-            Tooltip = "In Marine Mode, automatically arrests/jails nearby downed Pirate players (within 14 studs) when Jail mode is ON.",
-            Callback = function(v) S.faction.autoArrestDownedPirates = v end,
-        })
-        marineRight:AddToggle("FBMarineAutoRepeatable", {
-            Text = "Auto Repeatable Commissions",
-            Default = false,
-            Tooltip = "Automatically accepts, completes, and claims Goa/Shells repeatable commissions (Rocxerre, Helena, Miro, Tomas) for Marine promotions & Merit.",
-            Callback = function(v)
-                S.faction.autoRepeatable = v
-                if not v then S.faction.repeatableStatus = "Idle" end
-                syncWindowStatus()
-            end,
-        })
-        S._factionUI.commStatus = marineRight:AddLabel("Commissions: Idle | Claimed: 0", true)
-        marineRight:AddDivider("Marine Quick Actions")
-        marineRight:AddButton("Claim Requisition Crate", function()
-            task.spawn(API.ClaimRequisitionNow)
-        end):AddButton("Report Bounty Tags", function()
-            task.spawn(function() API.TurnInBountyTagsNow("Marine") end)
-        end)
-        marineRight:AddButton("TP -> Marine Outpost", function()
-            moveToCFrame(CFrame.new(Vector3.new(-2634, 24, 4130)), true)
-            library:Notify("TP -> Marine Outpost", 2)
-        end):AddButton("TP -> Captain Smoker", function()
-            moveToCFrame(CFrame.new(Vector3.new(5903, 32, 851)), true)
-            library:Notify("TP -> Loguetown (Captain Smoker)", 2)
-        end)
-
-        local pirateRight = factionTab:AddGroupbox({ Side = "Right", Name = "Pirate Mode Controls", IconName = "skull" })
-        pirateRight:AddToggle("FBPiratePrioMarine", {
-            Text = "Prioritize Marine NPCs",
-            Default = false,
-            Tooltip = "In Pirate Mode, prioritizes Marine NPCs in Auto Farm.",
-            Callback = function(v)
-                S.faction.prioritizeMarineMobs = v
-                currentFarmTarget = nil
-            end,
-        })
-        pirateRight:AddDivider("Pirate Quick Actions")
-        pirateRight:AddButton("Cash In Bounty Tags", function()
-            task.spawn(function() API.TurnInBountyTagsNow("Pirate") end)
-        end):AddButton("TP -> Cutlass Yara", function()
-            moveToCFrame(CFrame.new(Vector3.new(-2122, 22, 18)), true)
-            library:Notify("TP -> Cutlass Yara (Goa Kingdom)", 2)
-        end)
-        pirateRight:AddButton("TP -> Hunt Order Board", function()
-            task.spawn(function()
-                if S._ship and S._ship.glideToDock then
-                    S._ship.glideToDock(function() return S.live and not S.unloading end)
-                else
-                    moveToCFrame(CFrame.new(Vector3.new(6546, 20, 1092)), true)
-                end
-                library:Notify("TP -> Loguetown Harbour Hunt Board", 2)
-            end)
-        end):AddButton("TP -> Nana Sorae", function()
-            moveToCFrame(CFrame.new(Vector3.new(-7746, 24, 738)), true)
-            library:Notify("TP -> Shells Town (Skypiean Master)", 2)
-        end)
-    end
-    local mobTab = catFarm:AddTab("Mob & Boss", "swords", "Mob & Boss farming, positioning & sky heal")
-    local questTab = catFarm:AddTab("Quests & Outpost", "flag", "Main Story, Missions & Outpost capture")
-    local shipTab = catFarm:AddTab("Ship Farm", "ship", "Auto Ship Hunt, sailing, boarding, under-farm & chest loot")
-    local fishTab = catFarm:AddTab("Fishing", "anchor", "Auto Fish, bait shop & dock spot")
+    local mobTab = catFarm:AddTab("Mob & Boss", "swords", "Mob & Boss farming, shared combat profile, Island Boss & InstaKill")
+    local questTab = catFarm:AddTab("Quests & Faction", "compass", "Main Story, Missions, Outposts & Pirate/Marine rank progression")
+    local seaTab = catFarm:AddTab("Sea & Fishing", "ship", "Naval Hunt Orders, ship boarding & Auto Fishing")
 
     local catCombat = window:AddCategory("Combat & Haki")
-    local parryTab = catCombat:AddTab("Parry & Defense", "shield", "Auto Parry, Dodge & QTE")
-    local lockTab = catCombat:AddTab("Lock-On", "crosshair", "Camera Lock, Character Face, Silent Skill Aim & Target Selector")
-    local hakiTab = catCombat:AddTab("Haki & Stats", "flame", "Buso, Ken, Emission, Obs Orb & Stats")
+    local parryTab = catCombat:AddTab("Parry & Defense", "shield", "Precision Auto Parry, Smart Evade, 3D Hitbox & Combat Log")
+    local lockTab = catCombat:AddTab("Lock-On", "crosshair", "Camera Lock, Face Target, Skill Aim Redirect & Reticle")
+    local hakiTab = catCombat:AddTab("Haki & Stats", "flame", "Buso, Ken, Emission, Conqueror Farm, Obs Trial & Stat Points")
 
     local catWorld = window:AddCategory("World & Visuals")
-    local lootTab = catWorld:AddTab("Loot & Dealer", "gem", "Chest & Fruit sweep and Fruit Dealer")
-    local tpTab = catWorld:AddTab("Teleports", "map-pin", "Fast Travel, Islands, NPCs & Haki Masters")
-    local espTab = catWorld:AddTab("ESP & Camera", "eye", "Player, Mob, Chest, Fruit ESP & Lighting")
+    local worldTab = catWorld:AddTab("World & Teleports", "map-pin", "Stealth Chest/Fruit sweep, Fruit Notifier, Dealer & Teleports")
+    local espTab = catWorld:AddTab("ESP & Visuals", "eye", "Drawing ESP, Camera & Lighting mods, and Player Radar")
 
     local catPlayer = window:AddCategory("Player & Safety")
-    local moveTab = catPlayer:AddTab("Movement & QOL", "wind", "Movement mods, survival & travel speed")
-    local safeTab = catPlayer:AddTab("Safety & Server", "shield-check", "Staff alerts, retreat, server hop & webhooks")
+    local playerTab = catPlayer:AddTab("Player & Safety", "shield-check", "Mobility, Survival QoL, Staff Guard, Server Hop & Webhooks")
 
     local catSys = window:AddCategory("System")
-    local settingsTab = catSys:AddTab("Settings", "settings", "Configs, themes, codes & account telemetry")
+    local settingsTab = catSys:AddTab("Settings", "settings", "Configs, Themes, Redeem Codes & Account Summary")
 
     -- ========================================================================
-    -- 1. MOB & BOSS FARM
+    -- 1. MOB & BOSS FARM (+ SHARED COMBAT PROFILE, ISLAND BOSS & INSTAKILL)
     -- ========================================================================
-    local mobBox = mobTab:AddGroupbox({ Side = "Left", Name = "Mob Farm", IconName = "zap" })
-    local lblAutoLive = mobBox:AddLabel("Status: Idle", true)
-    mobBox:AddToggle("FBAutoFarm", {
+    local mobBox = mobTab:AddGroupbox({ Side = "Left", Name = "Mob & Boss Farm", IconName = "zap" })
+    local lblAutoLive = mobBox:AddLabel({ Text = fmtBadge("Status", "Idle"), DoesWrap = false, Size = 13 })
+
+    local tglAutoFarm = mobBox:AddToggle("FBAutoFarm", {
         Text = "Auto Farm Mob",
         Default = false,
         Callback = function(v)
@@ -19063,14 +18982,16 @@ local function buildUI()
             end
             syncWindowStatus()
         end,
-    }):AddKeyPicker("FBAutoFarmKey", {
+    })
+    tglAutoFarm:AddKeyPicker("FBAutoFarmKey", {
         Default = "None",
         Mode = "Toggle",
         SyncToggleState = true,
         Text = "Auto Farm Mob",
     })
-    mobBox:AddDropdown("FBFarmMode", {
-        Text = "Mob Mode",
+
+    local ddFarmMode = mobBox:AddDropdown("FBFarmMode", {
+        Text = "Target Mode",
         Values = { "Nearest Mob", "Quest Target", "Specific Mob", "Bosses Only" },
         Default = "Nearest Mob",
         Callback = function(v)
@@ -19078,8 +18999,10 @@ local function buildUI()
             currentFarmTarget = nil
         end,
     })
-    local mobDrop = mobBox:AddDropdown("FBSpecificMob", {
-        Text = "Specific Mob",
+
+    local depSpecMob = mobBox:AddDependencyBox()
+    local mobDrop = depSpecMob:AddDropdown("FBSpecificMob", {
+        Text = "Mob Type",
         Values = getAvailableMobTypes(),
         Default = 1,
         Searchable = true,
@@ -19088,8 +19011,10 @@ local function buildUI()
             currentFarmTarget = nil
         end,
     })
+    depSpecMob:SetupDependencies({ { ddFarmMode, "Specific Mob" } })
+
     mobBox:AddDropdown("FBFarmPos", {
-        Text = "Position Mode",
+        Text = "Attack Position",
         Values = { "Below", "Above", "Behind" },
         Default = "Above",
         Callback = function(v) S.farm.positionMode = v end,
@@ -19105,21 +19030,22 @@ local function buildUI()
         Callback = function(v) S.farm.distance = v end,
     })
     mobBox:AddSlider("FBFarmRange", {
-        Text = "Farm Range (1500=All)",
+        Text = "Scan Radius",
         Default = 50,
         Min = 25,
         Max = 1500,
         Rounding = 0,
         Compact = true,
         Suffix = " studs",
+        Tooltip = "Maximum distance to acquire mobs. Set to 1500 studs to scan the entire streamed island.",
         Callback = function(v)
             S.farm.maxRange = v
             currentFarmTarget = nil
         end,
     })
 
-    local bossBox = mobTab:AddGroupbox({ Side = "Right", Name = "Boss & Combat", IconName = "swords" })
-    bossBox:AddToggle("FBAutoBoss", {
+    mobBox:AddDivider("Boss Target")
+    mobBox:AddToggle("FBAutoBoss", {
         Text = "Auto Farm Boss",
         Default = false,
         Callback = function(v)
@@ -19131,8 +19057,8 @@ local function buildUI()
             syncWindowStatus()
         end,
     })
-    local bossDrop = bossBox:AddDropdown("FBSpecificBoss", {
-        Text = "Boss Target",
+    local bossDrop = mobBox:AddDropdown("FBSpecificBoss", {
+        Text = "Boss Selection",
         Values = getAvailableBosses(),
         Default = "Any Nearest Boss",
         Searchable = true,
@@ -19141,21 +19067,24 @@ local function buildUI()
             currentFarmTarget = nil
         end,
     })
-    bossBox:AddToggle("FBBossHop", {
-        Text = "Auto Hop When No Boss",
+    mobBox:AddToggle("FBBossHop", {
+        Text = "Server Hop If Unspawned",
         Default = false,
         Callback = function(v) S.farm.bossServerHop = v end,
     })
-    bossBox:AddToggle("FBHealSky", {
-        Text = "Heal In Sky",
+
+    local tglSkyHeal = mobBox:AddToggle("FBHealSky", {
+        Text = "Sky Retreat Heal",
         Default = false,
+        Tooltip = "Temporarily retreats high above enemies until HP recovers when health drops below threshold.",
         Callback = function(v)
             S.farm.healInSky = v
             if not v then S.farm.healingNow = false end
         end,
     })
-    bossBox:AddSlider("FBHealPct", {
-        Text = "Heal Below HP%",
+    local depSkyHeal = mobBox:AddDependencyBox()
+    depSkyHeal:AddSlider("FBHealPct", {
+        Text = "Retreat Below HP",
         Default = 35,
         Min = 10,
         Max = 75,
@@ -19164,91 +19093,40 @@ local function buildUI()
         Suffix = "%",
         Callback = function(v) S.farm.healThreshold = v end,
     })
-    bossBox:AddDivider("Combat Actions")
-    bossBox:AddToggle("FBAutoM1", {
-        Text = "Auto M1",
-        Default = true,
-        Callback = function(v) S.farm.autoM1 = v end,
-    })
-    bossBox:AddToggle("FBFastM1", {
-        Text = "Fast M1 (Zero-Gap)",
-        Default = true,
-        Tooltip = "Removes M1 client wait and chains the next swing the instant ServerState returns to Idle (speeds up Auto Farm & manual Hold-LMB).",
-        Callback = function(v) S.farm.fastM1 = v end,
-    })
-    bossBox:AddToggle("FBAutoCrit", {
-        Text = "Auto Critical (R)",
-        Default = false,
-        Callback = function(v) S.farm.autoCritical = v end,
-    })
-    bossBox:AddToggle("FBAutoSkills", {
-        Text = "Auto Skills",
-        Default = false,
-        Callback = function(v) S.farm.autoSkills = v end,
-    })
-    bossBox:AddToggle("FBAutoEquip", {
-        Text = "Auto Equip Weapon",
-        Default = false,
-        Callback = function(v) S.farm.autoEquipWeapon = v end,
-    })
-    bossBox:AddToggle("FBAutoExecute", {
-        Text = "Auto Execute",
-        Default = false,
-        Callback = function(v) S.farm.autoExecute = v end,
-    })
-    bossBox:AddDivider("InstaKill (Network Ownership)")
-    S._factionUI.instaKillStatus = bossBox:AddLabel("InstaKill: Off | Owned: 0/0 | Kills: 0", true)
-    bossBox:AddToggle("FBInstaKill", {
-        Text = "InstaKill (Owned Mobs)",
-        Default = false,
-        Tooltip = "Instantly kills mobs whose Network Ownership is on your client once their HP% drops to or below the threshold. Skips server-owned mobs to avoid client desync.",
-        Callback = function(v) S.farm.instaKill = v end,
-    })
-    bossBox:AddToggle("FBViewNetOwner", {
-        Text = "View Network Ownership",
-        Default = false,
-        Tooltip = "Highlights nearby mobs by Network Ownership: GREEN = Owned by you (InstaKill works), RED = Server/Other owned.",
-        Callback = function(v)
-            S.farm.viewNetOwner = v
-            if not v and S._instaKill and S._instaKill.clearHighlights then
-                S._instaKill.clearHighlights()
-            end
-        end,
-    })
-    bossBox:AddSlider("FBInstaKillThreshold", {
-        Text = "InstaKill HP Threshold",
-        Default = 80,
-        Min = 10,
-        Max = 100,
-        Rounding = 0,
-        Compact = true,
-        Suffix = "%",
-        Callback = function(v) S.farm.instaKillThreshold = v end,
-    })
-    bossBox:AddDropdown("FBInstaKillMethod", {
-        Text = "InstaKill Method",
-        Values = { "Health (0)", "Void (-5000)", "Hybrid (Health + Void)" },
-        Default = "Health (0)",
-        Callback = function(v) S.farm.instaKillMethod = v end,
-    })
-    bossBox:AddSlider("FBInstaKillRange", {
-        Text = "InstaKill Scan Range",
-        Default = 150,
-        Min = 30,
-        Max = 400,
-        Rounding = 0,
-        Compact = true,
-        Suffix = " studs",
-        Callback = function(v) S.farm.instaKillRange = v end,
-    })
-    bossBox:AddButton({ Text = "Stop All Automation", Risky = true, Func = stopAllAutomations })
+    depSkyHeal:SetupDependencies({ { tglSkyHeal, true } })
 
-    local islandBossBox = mobTab:AddGroupbox({ Side = "Right", Name = "Auto Island Boss", IconName = "skull" })
-    local lblIslandBoss = islandBossBox:AddLabel("Island Boss: Idle | Kills: 0 | Chests: 0", true)
-    islandBossBox:AddToggle("FBAutoIslandBoss", {
+    -- Right Top: Unified Combat Profile
+    local combatBox = mobTab:AddGroupbox({ Side = "Right", Name = "Combat Profile", IconName = "swords" })
+    bindMulti(combatBox, "FBCombatActions", {
+        Text = "Combat Actions",
+        Values = { "Auto M1", "Fast M1", "Auto Critical", "Auto Skills", "Auto Equip Weapon", "Auto Execute" },
+        Default = { "Auto M1", "Fast M1", "Auto Equip Weapon" },
+        Tooltip = "Shared combat behavior across Mob Farm, Boss Farm, Island Boss & Ship Boarding. Fast M1 removes client swing cooldown gaps.",
+    }, function(m)
+        S.farm.autoM1 = m["Auto M1"] == true
+        S.farm.fastM1 = m["Fast M1"] == true
+        S.farm.autoCritical = m["Auto Critical"] == true
+        local skills = m["Auto Skills"] == true
+        local equip = m["Auto Equip Weapon"] == true
+        S.farm.autoSkills = skills
+        S.islandBoss.useSkills = skills
+        S.ship.useSkills = skills
+        S.farm.autoEquipWeapon = equip
+        S.ship.autoEquipWeapon = equip
+        S.farm.autoExecute = m["Auto Execute"] == true
+    end)
+    combatBox:AddButton({ Text = "Stop All Automation", Risky = true, Func = stopAllAutomations })
+
+    -- Right Bottom: Island Boss & InstaKill Tabbox
+    local bossTabbox = mobTab:AddTabbox({ Side = "Right" })
+    local ibTab = bossTabbox:AddTab("Island Boss", "skull")
+    local ikTab = bossTabbox:AddTab("InstaKill", "flame")
+
+    local lblIslandBoss = ibTab:AddLabel({ Text = fmtBadge("Route", "Idle", "0 Kills"), DoesWrap = false, Size = 13 })
+    ibTab:AddToggle("FBAutoIslandBoss", {
         Text = "Auto Island Boss",
         Default = false,
-        Tooltip = "Automatically hops across islands to find bosses, fights them from below (facing up), and loots their Boss War Chest.",
+        Tooltip = "Streams across islands, activates boss Sigils, fights safely from below, and loots Boss War Chests.",
         Callback = function(v)
             S.islandBoss.enabled = v
             if not v then
@@ -19260,13 +19138,22 @@ local function buildUI()
             syncWindowStatus()
         end,
     })
-    islandBossBox:AddDropdown("FBIslandBossTarget", {
+    ibTab:AddDropdown("FBIslandBossTarget", {
         Text = "Boss Route",
         Values = (S._islandBoss and S._islandBoss.getTargetValues and S._islandBoss.getTargetValues()) or { "All Island Bosses" },
         Default = "All Island Bosses",
         Callback = function(v) S.islandBoss.target = v end,
     })
-    islandBossBox:AddSlider("FBIslandBossDepth", {
+    bindMulti(ibTab, "FBIslandBossOpts", {
+        Text = "Route Options",
+        Values = { "Activate Boss Sigils", "Loot Boss Chest", "Server Hop When Cleared" },
+        Default = { "Activate Boss Sigils", "Loot Boss Chest" },
+    }, function(m)
+        S.islandBoss.autoActivateSigil = m["Activate Boss Sigils"] == true
+        S.islandBoss.lootChest = m["Loot Boss Chest"] == true
+        S.islandBoss.serverHopIfAllDead = m["Server Hop When Cleared"] == true
+    end)
+    ibTab:AddSlider("FBIslandBossDepth", {
         Text = "Under-Boss Depth",
         Default = 8.5,
         Min = 5.0,
@@ -19276,47 +19163,80 @@ local function buildUI()
         Suffix = " studs",
         Callback = function(v) S.islandBoss.underDepth = v end,
     })
-    islandBossBox:AddToggle("FBIslandBossSkills", {
-        Text = "Use Skills On Boss",
-        Default = true,
-        Callback = function(v) S.islandBoss.useSkills = v end,
-    })
-    islandBossBox:AddToggle("FBIslandBossSigil", {
-        Text = "Auto Activate Boss Sigils",
-        Default = true,
-        Tooltip = "Automatically activates boss summon Sigils (e.g. Axe-Hand Morgan Sigil) if the boss is not spawned yet.",
-        Callback = function(v) S.islandBoss.autoActivateSigil = v end,
-    })
-    islandBossBox:AddToggle("FBIslandBossLoot", {
-        Text = "Auto Loot Boss Chest",
-        Default = true,
-        Callback = function(v) S.islandBoss.lootChest = v end,
-    })
-    islandBossBox:AddSlider("FBIslandBossPostWait", {
-        Text = "Post-Kill Chest Wait",
+    ibTab:AddSlider("FBIslandBossPostWait", {
+        Text = "Chest Loot Wait",
         Default = 5,
         Min = 1,
         Max = 15,
         Rounding = 0,
         Compact = true,
-        Suffix = "s",
+        Suffix = " s",
         Callback = function(v) S.islandBoss.postKillWait = v end,
     })
-    islandBossBox:AddToggle("FBIslandBossHop", {
-        Text = "Server Hop When All Dead",
+
+    S._factionUI.instaKillStatus = ikTab:AddLabel({ Text = fmtBadge("InstaKill", "Off", "0 Owned"), DoesWrap = false, Size = 13 })
+    local tglInstaKill = ikTab:AddToggle("FBInstaKill", {
+        Text = "InstaKill Owned Mobs",
         Default = false,
-        Callback = function(v) S.islandBoss.serverHopIfAllDead = v end,
+        Tooltip = "Instantly eliminates mobs under your client's Network Ownership once HP drops below threshold.",
+        Callback = function(v) S.farm.instaKill = v end,
     })
+    local depInstaKill = ikTab:AddDependencyBox()
+    depInstaKill:AddToggle("FBViewNetOwner", {
+        Text = "Highlight Network Ownership",
+        Default = false,
+        Tooltip = "Green = Owned by you (InstaKill active), Red = Server/Other player owned.",
+        Callback = function(v)
+            S.farm.viewNetOwner = v
+            if not v and S._instaKill and S._instaKill.clearHighlights then
+                S._instaKill.clearHighlights()
+            end
+        end,
+    })
+    depInstaKill:AddSlider("FBInstaKillThreshold", {
+        Text = "Trigger Below HP",
+        Default = 80,
+        Min = 10,
+        Max = 100,
+        Rounding = 0,
+        Compact = true,
+        Suffix = "%",
+        Callback = function(v) S.farm.instaKillThreshold = v end,
+    })
+    local IK_METHOD_MAP = {
+        ["Zero Health"] = "Health (0)",
+        ["Void Drop"] = "Void (-5000)",
+        ["Hybrid"] = "Hybrid (Health + Void)",
+    }
+    depInstaKill:AddDropdown("FBInstaKillMethod", {
+        Text = "Elimination Method",
+        Values = { "Zero Health", "Void Drop", "Hybrid" },
+        Default = "Zero Health",
+        Tooltip = "Zero Health sets Humanoid.Health = 0; Void Drop teleports owned root to Y = -5000.",
+        Callback = function(v) S.farm.instaKillMethod = IK_METHOD_MAP[v] or "Health (0)" end,
+    })
+    depInstaKill:AddSlider("FBInstaKillRange", {
+        Text = "Ownership Scan Radius",
+        Default = 150,
+        Min = 30,
+        Max = 400,
+        Rounding = 0,
+        Compact = true,
+        Suffix = " studs",
+        Callback = function(v) S.farm.instaKillRange = v end,
+    })
+    depInstaKill:SetupDependencies({ { tglInstaKill, true } })
 
     -- ========================================================================
-    -- 2. QUESTS & OUTPOST
+    -- 2. QUESTS & FACTION (STORY, MISSIONS, OUTPOST & FACTION RANKING)
     -- ========================================================================
-    local storyBox = questTab:AddGroupbox({ Side = "Left", Name = "Story & Missions", IconName = "compass" })
-    local lblStoryLive = storyBox:AddLabel("Quest: - | Task: - | Done: 0", true)
+    local storyBox = questTab:AddGroupbox({ Side = "Left", Name = "Story, Missions & Outpost", IconName = "flag" })
+    local lblStoryLive = storyBox:AddLabel({ Text = fmtBadge("Quest", "Idle", "0 Done"), DoesWrap = true, Size = 13 })
+
     storyBox:AddToggle("FBAutoStory", {
         Text = "Auto Main Story",
         Default = false,
-        Tooltip = "Seamless all-arc story runner: smart dialogue, 7 minigames, cutscene skip, safe sky glide, under-farm combat & 4-stage anti-stuck.",
+        Tooltip = "All-arc story runner: dialogue, 7 minigames, cutscene skip, safe glide, under-farm combat & anti-stuck recovery.",
         Callback = function(v)
             S.story.enabled = v
             if v then
@@ -19334,44 +19254,34 @@ local function buildUI()
         Default = "Auto (Active / Next Story)",
         Callback = function(v) S.story.arc = v end,
     })
+    bindMulti(storyBox, "FBStoryAssists", {
+        Text = "Story Assists",
+        Values = { "Complete Minigames", "Skip Cutscenes", "Under-Farm Bosses", "Anti-Stuck Skip" },
+        Default = { "Complete Minigames", "Skip Cutscenes", "Under-Farm Bosses", "Anti-Stuck Skip" },
+        Tooltip = "Automates all 7 story minigames, skips cutscenes, fights duel bosses from below, and rotates past gated steps after 28s.",
+    }, function(m)
+        S.story.autoMinigames = m["Complete Minigames"] == true
+        S.story.autoSkipCutscene = m["Skip Cutscenes"] == true
+        S.story.useUnderFarm = m["Under-Farm Bosses"] == true
+        S.story.antiStuckSkip = m["Anti-Stuck Skip"] == true
+    end)
     storyBox:AddToggle("FBStoryDialogue", {
-        Text = "Auto Skip Dialogue (Standalone)",
+        Text = "Always Skip Dialogue",
         Default = false,
+        Tooltip = "Automatically advances NPC dialogue even when Auto Main Story is turned off.",
         Callback = function(v) S.story.autoDialogue = v end,
     })
-    storyBox:AddToggle("FBStoryMinigames", {
-        Text = "Auto Complete Minigames",
-        Default = true,
-        Tooltip = "Auto-completes RockSmash, Balance, CircleClick, Pickpocket, Lockpick, RiceballShaping & React.",
-        Callback = function(v) S.story.autoMinigames = v end,
-    })
-    storyBox:AddToggle("FBStoryCutscene", {
-        Text = "Auto Skip Cutscenes",
-        Default = true,
-        Callback = function(v) S.story.autoSkipCutscene = v end,
-    })
-    storyBox:AddToggle("FBStoryUnderFarm", {
-        Text = "Under-Farm Story Mobs",
-        Default = true,
-        Tooltip = "Fights story bosses & duel mobs from safely underneath facing straight up + Sky Heal.",
-        Callback = function(v) S.story.useUnderFarm = v end,
-    })
-    storyBox:AddToggle("FBStoryAntiStuck", {
-        Text = "Anti-Stuck Auto-Skip",
-        Default = true,
-        Tooltip = "Automatically resyncs, fast-travels, or temporarily rotates past level/PvP-gated quests after 28s.",
-        Callback = function(v) S.story.antiStuckSkip = v end,
-    })
     storyBox:AddButton({
-        Text = "Reset Skipped Quests",
+        Text = "Clear Skipped Quests",
         Func = function()
             if S._story and S._story.clearSkips then S._story.clearSkips() end
             library:Notify("Story skip cooldowns cleared", 2)
         end,
     })
-    storyBox:AddDivider("Missions")
-    storyBox:AddToggle("FBAutoMission", {
-        Text = "Auto Farm Mission",
+
+    storyBox:AddDivider("Missions & Outposts")
+    local tglMission = storyBox:AddToggle("FBAutoMission", {
+        Text = "Auto Mission Queue",
         Default = false,
         Callback = function(v)
             S.mission.enabled = v
@@ -19384,18 +19294,19 @@ local function buildUI()
             syncWindowStatus()
         end,
     })
-    storyBox:AddDropdown("FBMissionMode", {
-        Text = "Mission Mode",
+    local depMission = storyBox:AddDependencyBox()
+    depMission:AddDropdown("FBMissionMode", {
+        Text = "Mission Queue Type",
         Values = { "PvE", "PvP" },
         Default = "PvE",
         Callback = function(v) S.mission.mode = v end,
     })
+    depMission:SetupDependencies({ { tglMission, true } })
 
-    local outpostBox = questTab:AddGroupbox({ Side = "Right", Name = "Outpost Capture", IconName = "flag" })
-    local lblQuestLive = outpostBox:AddLabel("Story: Idle | Outpost: Idle", true)
-    outpostBox:AddToggle("FBAutoOutpost", {
+    local tglOutpost = storyBox:AddToggle("FBAutoOutpost", {
         Text = "Auto Capture Outpost",
         Default = false,
+        Tooltip = "Captures faction outposts stealthily from below ground and auto-claims spoils.",
         Callback = function(v)
             S.outpost.enabled = v
             if not v then
@@ -19406,14 +19317,15 @@ local function buildUI()
             syncWindowStatus()
         end,
     })
-    outpostBox:AddDropdown("FBOutpostTarget", {
-        Text = "Outpost Target",
+    local depOutpost = storyBox:AddDependencyBox()
+    depOutpost:AddDropdown("FBOutpostTarget", {
+        Text = "Outpost Selection",
         Values = getOutpostDropdownList(),
         Default = "Auto (Best Purse)",
         Callback = function(v) S.outpost.target = v end,
     })
-    outpostBox:AddSlider("FBOutpostDepth", {
-        Text = "Outpost Hang Depth",
+    depOutpost:AddSlider("FBOutpostDepth", {
+        Text = "Stealth Hang Depth",
         Default = 9,
         Min = 4,
         Max = 22,
@@ -19422,17 +19334,136 @@ local function buildUI()
         Suffix = " studs",
         Callback = function(v) S.outpost.hangDepth = v end,
     })
+    depOutpost:SetupDependencies({ { tglOutpost, true } })
+
+    -- Right: Faction Mode & Rank Controls
+    local facRight = questTab:AddGroupbox({ Side = "Right", Name = "Faction & Rank", IconName = "shield" })
+    S._factionUI.header = facRight:AddLabel({ Text = fmtBadge("Faction", "Auto"), DoesWrap = true, Size = 13 })
+    S._factionUI.prog = facRight:AddLabel({ Text = "Loading faction progression...", DoesWrap = true, Size = 12 })
+
+    facRight:AddDropdown("FBFactionMode", {
+        Text = "Faction Mode",
+        Values = { "Auto (Detect)", "Marine", "Pirate" },
+        Default = S.faction.mode,
+        Tooltip = "Automatically detects your account faction, or manually overrides targeting rules.",
+        Callback = function(v)
+            S.faction.mode = v
+            local resolved = S._faction.getActiveMode()
+            if resolved == "Marine" and S._faction.getActual() == "Marine" then
+                S._faction.syncTakedownSetting(S.faction.marineTakedownJail)
+            end
+            currentFarmTarget = nil
+            syncWindowStatus()
+        end,
+    })
+    facRight:AddButton("Apply Recommended Faction Preset", function()
+        API.ApplyFactionPreset(S.faction.mode)
+    end)
+
+    local facTabbox = questTab:AddTabbox({ Side = "Right" })
+    local marineSub = facTabbox:AddTab("Marine", "shield-check")
+    local pirateSub = facTabbox:AddTab("Pirate", "skull")
+
+    marineSub:AddToggle("FBMarineSkipFriendly", {
+        Text = "Skip Friendly Marines",
+        Default = true,
+        Tooltip = "Skips Marine patrol/guard NPCs during Auto Farm, Story & Ship scans.",
+        Callback = function(v)
+            S.faction.skipFriendlyMarineMobs = v
+            currentFarmTarget = nil
+        end,
+    })
+    marineSub:AddToggle("FBMarinePrioPirate", {
+        Text = "Prioritize Pirate Mobs",
+        Default = true,
+        Tooltip = "Targets Pirate NPCs first to speed up promotion requirements.",
+        Callback = function(v)
+            S.faction.prioritizePirateMobs = v
+            currentFarmTarget = nil
+        end,
+    })
+    marineSub:AddToggle("FBMarineMisconductGuard", {
+        Text = "Misconduct Guard",
+        Default = true,
+        Tooltip = "Prevents accidental grips on friendly Marines (-1,500 Merit) and low-level players (-750 Merit).",
+        Callback = function(v) S.faction.marineMisconductGuard = v end,
+    })
+    marineSub:AddToggle("FBMarineTakedownJail", {
+        Text = "Jail Takedown Mode",
+        Default = LocalPlayer:GetAttribute("MarineTakedownJail") ~= false,
+        Tooltip = "Syncs in-game Marine Takedowns: ON = Arrest/Jail, OFF = Lethal Grip.",
+        Callback = function(v) S._faction.syncTakedownSetting(v) end,
+    })
+    marineSub:AddToggle("FBMarineAutoArrest", {
+        Text = "Auto Arrest Downed Pirates",
+        Default = false,
+        Tooltip = "Automatically jails downed Pirate players within 14 studs.",
+        Callback = function(v) S.faction.autoArrestDownedPirates = v end,
+    })
+    marineSub:AddToggle("FBMarineAutoRepeatable", {
+        Text = "Auto Repeatable Commissions",
+        Default = false,
+        Tooltip = "Runs Goa & Shells Town repeatable commissions (Rocxerre, Helena, Miro, Tomas) for Merit.",
+        Callback = function(v)
+            S.faction.autoRepeatable = v
+            if not v then S.faction.repeatableStatus = "Idle" end
+            syncWindowStatus()
+        end,
+    })
+    S._factionUI.commStatus = marineSub:AddLabel({ Text = fmtBadge("Commissions", "Idle", "0 Claimed"), DoesWrap = false, Size = 12 })
+    marineSub:AddDivider("Marine Actions & Spots")
+    marineSub:AddButton("Claim Requisition", function()
+        task.spawn(API.ClaimRequisitionNow)
+    end):AddButton("Report Bounty Tags", function()
+        task.spawn(function() API.TurnInBountyTagsNow("Marine") end)
+    end)
+    marineSub:AddButton("Marine Outpost", function()
+        moveToCFrame(CFrame.new(Vector3.new(-2634, 24, 4130)), true)
+        library:Notify("Teleported to Marine Outpost", 2)
+    end):AddButton("Captain Smoker", function()
+        moveToCFrame(CFrame.new(Vector3.new(5903, 32, 851)), true)
+        library:Notify("Teleported to Captain Smoker", 2)
+    end)
+
+    pirateSub:AddToggle("FBPiratePrioMarine", {
+        Text = "Prioritize Marine Mobs",
+        Default = false,
+        Callback = function(v)
+            S.faction.prioritizeMarineMobs = v
+            currentFarmTarget = nil
+        end,
+    })
+    pirateSub:AddDivider("Pirate Actions & Spots")
+    pirateSub:AddButton("Cash In Bounty Tags", function()
+        task.spawn(function() API.TurnInBountyTagsNow("Pirate") end)
+    end):AddButton("Cutlass Yara", function()
+        moveToCFrame(CFrame.new(Vector3.new(-2122, 22, 18)), true)
+        library:Notify("Teleported to Cutlass Yara", 2)
+    end)
+    pirateSub:AddButton("Hunt Order Board", function()
+        task.spawn(function()
+            if S._ship and S._ship.glideToDock then
+                S._ship.glideToDock(function() return S.live and not S.unloading end)
+            else
+                moveToCFrame(CFrame.new(Vector3.new(6546, 20, 1092)), true)
+            end
+            library:Notify("Teleported to Harbour Hunt Board", 2)
+        end)
+    end):AddButton("Nana Sorae", function()
+        moveToCFrame(CFrame.new(Vector3.new(-7746, 24, 738)), true)
+        library:Notify("Teleported to Nana Sorae", 2)
+    end)
 
     -- ========================================================================
-    -- 2B. AUTO SHIP FARM (HUNT ORDERS)
+    -- 3. SEA & FISHING (AUTO SHIP HUNT + AUTO FISHING)
     -- ========================================================================
-    local shipLeft = shipTab:AddGroupbox({ Side = "Left", Name = "Auto Ship Farm", IconName = "ship" })
-    local lblShipLive = shipLeft:AddLabel("Ship: Idle | Cycles: 0 | Chests: 0", true)
-    S._factionUI.shipFaction = shipLeft:AddLabel("Mode: - | Orders: -", true)
+    local shipLeft = seaTab:AddGroupbox({ Side = "Left", Name = "Ship Hunt Farm", IconName = "ship" })
+    local lblShipLive = shipLeft:AddLabel({ Text = fmtBadge("Ship", "Idle", "0 Cycles"), DoesWrap = false, Size = 13 })
+
     shipLeft:AddToggle("FBAutoShipFarm", {
         Text = "Auto Ship Farm",
         Default = false,
-        Tooltip = "Recall/Spawn ship -> Take Hunt Order -> Sail -> Board enemy ship -> Farm crew from below -> Loot chests -> Wait & repeat.",
+        Tooltip = "Spawns ship, takes Hunt Order, sails, boards enemy deck from below, loots chests & repeats.",
         Callback = function(v)
             S.ship.enabled = v
             if not v then
@@ -19447,19 +19478,11 @@ local function buildUI()
         end,
     })
     local shipBoatDrop = shipLeft:AddDropdown("FBShipBoat", {
-        Text = "Ship to Spawn",
+        Text = "Ship Model",
         Values = (S._ship and S._ship.getBoatValues and S._ship.getBoatValues()) or { "Auto (Best Owned)" },
         Default = "Auto (Best Owned)",
         Callback = function(v) S.ship.boatId = v end,
     })
-    shipLeft:AddButton("Refresh Owned Ships", function()
-        pcall(function()
-            if S._ship and S._ship.getBoatValues then
-                shipBoatDrop:SetValues(S._ship.getBoatValues())
-            end
-        end)
-        library:Notify("Ship list refreshed", 1.8)
-    end)
     shipLeft:AddDropdown("FBShipOrderTier", {
         Text = "Hunt Order Tier",
         Values = { "Highest Open", "Tier 1", "Tier 2", "Tier 3", "Tier 4" },
@@ -19472,9 +19495,16 @@ local function buildUI()
         Default = "Renown",
         Callback = function(v) S.ship.boardingChoice = v end,
     })
-
-    local shipRight = shipTab:AddGroupbox({ Side = "Right", Name = "Combat, Loot & Dock", IconName = "anchor" })
-    shipRight:AddSlider("FBShipUnderDepth", {
+    bindMulti(shipLeft, "FBShipOpts", {
+        Text = "Sailing & Loot Options",
+        Values = { "Boost While Sailing", "Loot Sea Chest" },
+        Default = { "Boost While Sailing", "Loot Sea Chest" },
+        Tooltip = "Uses ship speed boost while sailing and loots floating sea chests after sinking enemy ships.",
+    }, function(m)
+        S.ship.useBoost = m["Boost While Sailing"] == true
+        S.ship.lootSeaChest = m["Loot Sea Chest"] == true
+    end)
+    shipLeft:AddSlider("FBShipUnderDepth", {
         Text = "Under-Deck Depth",
         Default = 8.2,
         Min = 5.0,
@@ -19484,39 +19514,24 @@ local function buildUI()
         Suffix = " studs",
         Callback = function(v) S.ship.underDepth = v end,
     })
-    shipRight:AddSlider("FBShipLoopDelay", {
-        Text = "Loop Cooldown Delay",
+    shipLeft:AddSlider("FBShipLoopDelay", {
+        Text = "Cycle Cooldown",
         Default = 10,
         Min = 1,
         Max = 60,
         Rounding = 0,
         Compact = true,
-        Suffix = "s",
+        Suffix = " s",
         Callback = function(v) S.ship.loopDelay = v end,
     })
-    shipRight:AddToggle("FBShipBoost", {
-        Text = "Boost While Sailing",
-        Default = true,
-        Callback = function(v) S.ship.useBoost = v end,
-    })
-    shipRight:AddToggle("FBShipSkills", {
-        Text = "Use Skills On Deck Crew",
-        Default = true,
-        Callback = function(v) S.ship.useSkills = v end,
-    })
-    shipRight:AddToggle("FBShipAutoEquip", {
-        Text = "Auto Equip Weapon",
-        Default = true,
-        Callback = function(v) S.ship.autoEquipWeapon = v end,
-    })
-    shipRight:AddToggle("FBShipSeaChest", {
-        Text = "Loot Sea Hunt Chest Too",
-        Default = true,
-        Tooltip = "Also loot the HuntOrder sea chest that spawns after choosing Spoils/sinking the enemy ship.",
-        Callback = function(v) S.ship.lootSeaChest = v end,
-    })
-    shipRight:AddDivider("Quick Actions")
-    shipRight:AddButton("TP -> Harbour Board & Dock", function()
+    shipLeft:AddButton("Refresh Ships", function()
+        pcall(function()
+            if S._ship and S._ship.getBoatValues then
+                shipBoatDrop:SetValues(S._ship.getBoatValues())
+            end
+        end)
+        library:Notify("Owned ships refreshed", 1.8)
+    end):AddButton("Harbour Dock", function()
         task.spawn(function()
             if S._ship and S._ship.glideToDock then
                 S._ship.glideToDock(function() return S.live and not S.unloading end)
@@ -19524,26 +19539,20 @@ local function buildUI()
             library:Notify("Landed on Loguetown Harbour Dock", 2)
         end)
     end)
-    shipRight:AddButton("Recall & Spawn Ship Now", function()
+    shipLeft:AddButton("Recall & Spawn Ship", function()
         task.spawn(function()
             local b = (S._ship and S._ship.recallAndSpawn) and S._ship.recallAndSpawn(function() return S.live and not S.unloading end) or nil
             if not S.ship.enabled and not S.outpost.enabled and not S.world.autoHopLoot then
                 releaseUnderHoldSafely(CFrame.new(6546, 17, 1092))
             end
-            if b then
-                library:Notify("Ship ready: " .. tostring(b.Name), 2)
-            else
-                library:Notify("Ship spawn failed (check dock/cooldown)", 2.5)
-            end
+            library:Notify(b and ("Ship ready: " .. tostring(b.Name)) or "Ship spawn failed (check dock/cooldown)", 2.2)
         end)
     end)
 
-    -- ========================================================================
-    -- 3. FISHING
-    -- ========================================================================
-    local fishLeft = fishTab:AddGroupbox({ Side = "Left", Name = "Auto Fish", IconName = "anchor" })
-    local lblFishLive = fishLeft:AddLabel("Fish: Idle | Caught: 0", true)
-    fishLeft:AddToggle("FBAutoFish", {
+    local fishRight = seaTab:AddGroupbox({ Side = "Right", Name = "Auto Fishing", IconName = "anchor" })
+    local lblFishLive = fishRight:AddLabel({ Text = fmtBadge("Fishing", "Idle", "0 Caught"), DoesWrap = false, Size = 13 })
+
+    fishRight:AddToggle("FBAutoFish", {
         Text = "Auto Fish",
         Default = false,
         Callback = function(v)
@@ -19559,8 +19568,8 @@ local function buildUI()
             syncWindowStatus()
         end,
     })
-    fishLeft:AddDropdown("FBFishBait", {
-        Text = "Fish Bait",
+    fishRight:AddDropdown("FBFishBait", {
+        Text = "Bait Type",
         Values = { "Any (Auto)", "Worm Bait", "Minnow Lure", "Bloodworms", "Shrimp Bits", "Cut Squid" },
         Default = "Any (Auto)",
         Callback = function(v)
@@ -19568,21 +19577,22 @@ local function buildUI()
             fishLastBaitSynced = nil
         end,
     })
-    fishLeft:AddDropdown("FBFishMinTier", {
-        Text = "Min Fish Tier",
+    fishRight:AddDropdown("FBFishMinTier", {
+        Text = "Minimum Rarity",
         Values = { "All (Common+)", "Rare+", "Epic+", "Legendary+", "Mythic Only" },
         Default = "All (Common+)",
         Callback = function(v)
             S.fish.minTier = FISH_TIER_MAP[v] or 1
         end,
     })
-    fishLeft:AddToggle("FBFishAutoBuy", {
-        Text = "Auto Buy Bait (Fisherman)",
-        Default = true,
-        Callback = function(v) S.fish.autoBuyBait = v end,
-    })
-
-    local fishRight = fishTab:AddGroupbox({ Side = "Right", Name = "Tuning & Spot", IconName = "sliders-horizontal" })
+    bindMulti(fishRight, "FBFishOpts", {
+        Text = "Fishing Assists",
+        Values = { "Auto Buy Bait", "Perfect Catch Bonus" },
+        Default = { "Auto Buy Bait", "Perfect Catch Bonus" },
+    }, function(m)
+        S.fish.autoBuyBait = m["Auto Buy Bait"] == true
+        S.fish.perfectCatch = m["Perfect Catch Bonus"] == true
+    end)
     fishRight:AddSlider("FBFishDelay", {
         Text = "Reel Catch Delay",
         Default = 3.15,
@@ -19590,57 +19600,50 @@ local function buildUI()
         Max = 5.0,
         Rounding = 2,
         Compact = true,
-        Suffix = "s",
+        Suffix = " s",
         Callback = function(v) S.fish.catchDelay = math.max(3.05, tonumber(v) or 3.15) end,
     })
-    fishRight:AddToggle("FBFishPerfect", {
-        Text = "Perfect Catch Bonus",
-        Default = true,
-        Callback = function(v) S.fish.perfectCatch = v end,
-    })
-    fishRight:AddDivider("Dock Teleport")
-    fishRight:AddButton("TP -> Goa Fisherman", function()
+    fishRight:AddButton("Goa Fisherman Dock", function()
         tpToCFrame(CFrame.new(GOA_FISHERMAN_POS), true)
-        library:Notify("TP -> Goa Fisherman Dock", 2)
+        library:Notify("Teleported to Goa Fisherman Dock", 2)
     end)
 
     -- ========================================================================
     -- 4. PARRY & DEFENSE
     -- ========================================================================
     local parryLeft = parryTab:AddGroupbox({ Side = "Left", Name = "Auto Parry & Defense", IconName = "shield" })
-    S._factionUI.parryStatus = parryLeft:AddLabel("Parry: Idle | P:0 (Perf:0) D:0 | DB:0 Proj:0", true)
     parryLeft:AddToggle("FBAutoParry", {
         Text = "Auto Parry",
         Default = false,
-        Tooltip = "All-in-one Auto Parry (AnimID timing, projectiles, hitboxes, velocity prediction, ping compensation & smart evade active automatically).",
+        Tooltip = "Precision multi-layer Auto Parry: AnimID database, GroundTelegraph shapes, SkillEffects hooks, Projectiles & dash-intercept.",
         Callback = function(v) S.parry.autoParry = v end,
     })
     parryLeft:AddToggle("FBDodgeUnparry", {
         Text = "Auto Dodge Unparryables",
         Default = true,
-        Tooltip = "Spot Dodge / directional Smart Evade against unparryable, grab & massive AoE attacks.",
+        Tooltip = "Performs Spot Dodge & directional Smart Evade against unparryables, grabs & heavy AoEs.",
         Callback = function(v) S.parry.autoDodgeUnparryable = v end,
     })
     parryLeft:AddToggle("FBParryOrange", {
-        Text = "Parry Guardbreaks (Orange)",
+        Text = "Parry Guardbreaks",
         Default = true,
-        Tooltip = "ON = parry orange guardbreaks (auto-dodges when posture >= 72%); OFF = always dodge.",
+        Tooltip = "Parries orange guardbreak attacks when posture is safe; automatically dodges if posture >= 72%.",
         Callback = function(v) S.parry.parryOrange = v end,
     })
     parryLeft:AddToggle("FBParryFace", {
-        Text = "Auto Face Attacker",
+        Text = "Face Incoming Attacker",
         Default = true,
         Callback = function(v) S.parry.autoFace = v end,
     })
     parryLeft:AddToggle("FBAutoQTE", {
-        Text = "Auto QTE",
+        Text = "Auto Clash QTE",
         Default = false,
         Callback = function(v) S.parry.autoQTE = v end,
     })
 
-    local parryRight = parryTab:AddGroupbox({ Side = "Right", Name = "Timing & Visuals", IconName = "gauge" })
-    parryRight:AddSlider("FBParryRange", {
-        Text = "Parry Range",
+    parryLeft:AddDivider("Timing Calibration")
+    parryLeft:AddSlider("FBParryRange", {
+        Text = "Detection Range",
         Default = 28,
         Min = 10,
         Max = 60,
@@ -19649,7 +19652,7 @@ local function buildUI()
         Suffix = " studs",
         Callback = function(v) S.parry.range = v end,
     })
-    parryRight:AddSlider("FBParryLead", {
+    parryLeft:AddSlider("FBParryLead", {
         Text = "Parry Lead Time",
         Default = 38,
         Min = 10,
@@ -19659,8 +19662,8 @@ local function buildUI()
         Suffix = " ms",
         Callback = function(v) S.parry.leadMs = v end,
     })
-    parryRight:AddSlider("FBParryHold", {
-        Text = "Block Hold",
+    parryLeft:AddSlider("FBParryHold", {
+        Text = "Block Hold Window",
         Default = 130,
         Min = 80,
         Max = 300,
@@ -19669,11 +19672,14 @@ local function buildUI()
         Suffix = " ms",
         Callback = function(v) S.parry.holdMs = v end,
     })
-    parryRight:AddDivider("Visuals & Telemetry")
+
+    local parryRight = parryTab:AddGroupbox({ Side = "Right", Name = "Visuals & Combat Log", IconName = "gauge" })
+    S._factionUI.parryLogSummary = parryRight:AddLabel({ Text = fmtBadge("Session", "0 Parries", "0 Evades"), DoesWrap = true, Size = 13 })
+
     parryRight:AddToggle("FBViewAttackHitbox", {
-        Text = "View Attack Hitbox (3D)",
+        Text = "3D Hitbox Visualizer",
         Default = false,
-        Tooltip = "Shows live 3D attack telegraphs, melee/boss ranges, projectile trajectories & dodge arrows.",
+        Tooltip = "Renders live attack hitboxes, ground telegraphs, projectile lanes & smart-evade vectors.",
         Callback = function(v)
             S.parry.viewHitbox = v
             if not v and S._parryEngine and S._parryEngine.clearHitboxViz then
@@ -19682,9 +19688,9 @@ local function buildUI()
         end,
     })
     parryRight:AddToggle("FBParryLogHud", {
-        Text = "Floating Parry Log HUD",
+        Text = "Floating Combat Log HUD",
         Default = false,
-        Tooltip = "Draggable real-time combat timing log overlay (PARRY / BLOCK / HIT / DODGE + delta ms).",
+        Tooltip = "Draggable millisecond combat timing overlay showing PARRY / BLOCK / DODGE / HIT deltas.",
         Callback = function(v)
             S.parry.logHud = v
             if S._parryEngine and S._parryEngine.setParryHudVisible then
@@ -19692,14 +19698,15 @@ local function buildUI()
             end
         end,
     })
-    S._factionUI.parryLogSummary = parryRight:AddLabel("Perf:0 (0%) | Blk:0 | Hit:0 | Ev:0 | AvgΔ:+0ms | Logs:0", true)
-    S._factionUI.parryLogText = parryRight:AddLabel("No combat events logged yet.", true)
-    parryRight:AddButton("Copy Log JSON", function()
+    parryRight:AddDivider("Recent Events")
+    S._factionUI.parryLogText = parryRight:AddLabel({ Text = "No combat events logged yet.", DoesWrap = true, Size = 12 })
+
+    parryRight:AddButton("Copy JSON", function()
         if S._parryEngine and S._parryEngine.exportLogsJSON then
             local json = S._parryEngine.exportLogsJSON()
             if type(setclipboard) == "function" then
                 pcall(setclipboard, json)
-                library:Notify("Copied " .. tostring(#S._parryEngine.logs) .. " parry log entries", 2.5)
+                library:Notify("Copied " .. tostring(#S._parryEngine.logs) .. " log entries", 2.5)
             else
                 library:Notify("Clipboard unavailable — use Save File", 2.5)
             end
@@ -19713,24 +19720,25 @@ local function buildUI()
     parryRight:AddButton("Clear Log", function()
         if S._parryEngine and S._parryEngine.clearLogs then
             S._parryEngine.clearLogs()
-            library:Notify("Parry log cleared", 1.8)
+            library:Notify("Combat log cleared", 1.8)
         end
     end):AddButton("Reset Calibrations", function()
         if S._parryEngine and S._parryEngine.resetCalibrations then
             S._parryEngine.resetCalibrations()
-            library:Notify("Parry calibrations reset", 2)
+            library:Notify("Empirical calibrations reset", 2)
         end
     end)
 
     -- ========================================================================
-    -- 4B. LOCK-ON & TARGET AIM
+    -- 5. LOCK-ON & TARGET AIM
     -- ========================================================================
     local lockLeft = lockTab:AddGroupbox({ Side = "Left", Name = "Target Lock-On", IconName = "crosshair" })
-    S._factionUI.lockOnStatus = lockLeft:AddLabel("Lock-On: Unlocked", true)
-    lockLeft:AddToggle("FBLockOn", {
-        Text = "Enable Lock-On",
+    S._factionUI.lockOnStatus = lockLeft:AddLabel({ Text = "Lock-On: Unlocked", DoesWrap = true, Size = 13 })
+
+    local tglLockOn = lockLeft:AddToggle("FBLockOn", {
+        Text = "Target Lock-On",
         Default = false,
-        Tooltip = "Locks camera, character facing, and skill/projectile aim onto the selected target.",
+        Tooltip = "Locks camera, character orientation, and skill/projectile aim onto the active target.",
         Callback = function(v)
             if S._lockOn and S._lockOn.setEnabled then
                 S._lockOn.setEnabled(v)
@@ -19738,17 +19746,20 @@ local function buildUI()
                 S.lockOn.enabled = v
             end
         end,
-    }):AddKeyPicker("FBLockOnKey", {
+    })
+    tglLockOn:AddKeyPicker("FBLockOnKey", {
         Default = "F4",
         Mode = "Toggle",
         SyncToggleState = true,
         Text = "Lock-On",
     })
-    lockLeft:AddButton("Switch Next Target", function()
+
+    local btnSwitchTarget = lockLeft:AddButton("Switch Target", function()
         if S._lockOn and S._lockOn.cycle then
             S._lockOn.cycle(1)
         end
-    end):AddKeyPicker("FBLockCycleKey", {
+    end)
+    btnSwitchTarget:AddKeyPicker("FBLockCycleKey", {
         Default = "Y",
         Mode = "Press",
         Text = "Switch Target",
@@ -19758,7 +19769,7 @@ local function buildUI()
             end
         end,
     })
-    lockLeft:AddButton("Unlock / Clear Target", function()
+    lockLeft:AddButton("Clear Target", function()
         if S.library and S.library.Toggles and S.library.Toggles.FBLockOn then
             S.library.Toggles.FBLockOn:SetValue(false)
         elseif S._lockOn and S._lockOn.setEnabled then
@@ -19766,33 +19777,20 @@ local function buildUI()
         end
     end)
 
-    lockLeft:AddDivider("Lock Modes")
-    lockLeft:AddToggle("FBLockCamera", {
-        Text = "Camera Lock",
-        Default = true,
-        Callback = function(v) S.lockOn.cameraLock = v end,
-    })
-    lockLeft:AddToggle("FBLockFace", {
-        Text = "Character Face Target",
-        Default = true,
-        Callback = function(v) S.lockOn.faceTarget = v end,
-    })
-    lockLeft:AddToggle("FBLockSkillAim", {
-        Text = "Skill & Projectile Aim Redirect",
-        Default = true,
-        Tooltip = "Redirects Mouse.GetTargetFromMouse, Mouse.GetMousePosition, TargetLock, Soru & projectiles to the locked target.",
-        Callback = function(v) S.lockOn.skillAim = v end,
-    })
-    lockLeft:AddToggle("FBLockSilentPitch", {
-        Text = "3D Aerial Aim (RequestCFrame)",
-        Default = true,
-        Tooltip = "Adjusts server RequestCFrame LookVector pitch toward mid-air / Geppo locked targets.",
-        Callback = function(v) S.lockOn.silentPitch = v end,
-    })
+    bindMulti(lockLeft, "FBLockBehavior", {
+        Text = "Lock Components",
+        Values = { "Camera Lock", "Face Target", "Skill Aim Redirect", "Aerial Pitch Aim" },
+        Default = { "Camera Lock", "Face Target", "Skill Aim Redirect", "Aerial Pitch Aim" },
+        Tooltip = "Controls camera tracking, root facing, mouse/projectile target redirection, and 3D mid-air pitch aim.",
+    }, function(m)
+        S.lockOn.cameraLock = m["Camera Lock"] == true
+        S.lockOn.faceTarget = m["Face Target"] == true
+        S.lockOn.skillAim = m["Skill Aim Redirect"] == true
+        S.lockOn.silentPitch = m["Aerial Pitch Aim"] == true
+    end)
 
-    lockLeft:AddDivider("Target Filtering")
     lockLeft:AddDropdown("FBLockTargetMode", {
-        Text = "Target Type",
+        Text = "Target Pool",
         Values = { "Players & Mobs", "Players Only", "Mobs Only", "Bosses Only" },
         Default = "Players & Mobs",
         Callback = function(v)
@@ -19801,54 +19799,36 @@ local function buildUI()
         end,
     })
     lockLeft:AddDropdown("FBLockPriority", {
-        Text = "Target Priority",
+        Text = "Selection Priority",
         Values = { "Cursor / Crosshair", "Nearest Distance", "Lowest HP" },
         Default = "Cursor / Crosshair",
         Callback = function(v) S.lockOn.priority = v end,
     })
     lockLeft:AddDropdown("FBLockAimPart", {
-        Text = "Aim Part",
+        Text = "Aim Point",
         Values = { "HumanoidRootPart", "Head", "Torso" },
         Default = "HumanoidRootPart",
         Callback = function(v) S.lockOn.aimPart = v end,
     })
     lockLeft:AddDropdown("FBLockOnLost", {
-        Text = "On Target Lost / Dead",
+        Text = "On Target Lost",
         Values = { "Switch Next", "Unlock", "Wait Reacquire" },
         Default = "Switch Next",
         Callback = function(v) S.lockOn.onTargetLost = v end,
     })
-    lockLeft:AddToggle("FBLockIgnoreFriends", {
-        Text = "Ignore Roblox Friends",
-        Default = true,
-        Callback = function(v)
-            S.lockOn.ignoreFriends = v
-            if S._lockOn and S._lockOn.revalidate then S._lockOn.revalidate() end
-        end,
-    })
-    lockLeft:AddToggle("FBLockSkipFaction", {
-        Text = "Skip Same Faction",
-        Default = false,
-        Callback = function(v)
-            S.lockOn.skipSameFaction = v
-            if S._lockOn and S._lockOn.revalidate then S._lockOn.revalidate() end
-        end,
-    })
-    lockLeft:AddToggle("FBLockSkipDowned", {
-        Text = "Skip Downed / Knocked",
-        Default = false,
-        Callback = function(v)
-            S.lockOn.skipDowned = v
-            if S._lockOn and S._lockOn.revalidate then S._lockOn.revalidate() end
-        end,
-    })
-    lockLeft:AddToggle("FBLockWallCheck", {
-        Text = "Wall Check On Lock",
-        Default = false,
-        Callback = function(v) S.lockOn.wallCheck = v end,
-    })
+    bindMulti(lockLeft, "FBLockRules", {
+        Text = "Target Filters",
+        Values = { "Ignore Friends", "Skip Same Faction", "Skip Downed", "Wall Check" },
+        Default = { "Ignore Friends" },
+    }, function(m)
+        S.lockOn.ignoreFriends = m["Ignore Friends"] == true
+        S.lockOn.skipSameFaction = m["Skip Same Faction"] == true
+        S.lockOn.skipDowned = m["Skip Downed"] == true
+        S.lockOn.wallCheck = m["Wall Check"] == true
+        if S._lockOn and S._lockOn.revalidate then S._lockOn.revalidate() end
+    end)
 
-    local lockRight = lockTab:AddGroupbox({ Side = "Right", Name = "Tuning, Prediction & Visuals", IconName = "sliders-horizontal" })
+    local lockRight = lockTab:AddGroupbox({ Side = "Right", Name = "Aim Tuning & Visuals", IconName = "sliders-horizontal" })
     lockRight:AddSlider("FBLockRange", {
         Text = "Max Lock Distance",
         Default = 250,
@@ -19859,15 +19839,17 @@ local function buildUI()
         Suffix = " studs",
         Callback = function(v) S.lockOn.maxRange = v end,
     })
-    lockRight:AddToggle("FBLockUseFov", {
-        Text = "Require Inside FOV",
+
+    local tglLockFov = lockRight:AddToggle("FBLockUseFov", {
+        Text = "Restrict To FOV Radius",
         Default = true,
         Callback = function(v)
             S.lockOn.useFov = v
             if S._lockOn and S._lockOn.updateVisuals then S._lockOn.updateVisuals() end
         end,
     })
-    lockRight:AddSlider("FBLockFov", {
+    local depLockFov = lockRight:AddDependencyBox()
+    depLockFov:AddSlider("FBLockFov", {
         Text = "FOV Radius",
         Default = 240,
         Min = 40,
@@ -19880,6 +19862,8 @@ local function buildUI()
             if S._lockOn and S._lockOn.updateVisuals then S._lockOn.updateVisuals() end
         end,
     })
+    depLockFov:SetupDependencies({ { tglLockFov, true } })
+
     lockRight:AddSlider("FBLockSmooth", {
         Text = "Camera Smoothness",
         Default = 42,
@@ -19891,7 +19875,7 @@ local function buildUI()
         Callback = function(v) S.lockOn.camSmooth = v end,
     })
     lockRight:AddSlider("FBLockCamOffset", {
-        Text = "Camera Aim Y Offset",
+        Text = "Camera Height Offset",
         Default = 0.4,
         Min = -3.0,
         Max = 3.0,
@@ -19901,19 +19885,20 @@ local function buildUI()
         Callback = function(v) S.lockOn.camHeightOffset = v end,
     })
 
-    lockRight:AddDivider("Velocity Prediction")
-    lockRight:AddToggle("FBLockPrediction", {
-        Text = "Movement Prediction",
+    lockRight:AddDivider("Prediction & Indicators")
+    local tglLockPred = lockRight:AddToggle("FBLockPrediction", {
+        Text = "Velocity Prediction",
         Default = true,
         Callback = function(v) S.lockOn.prediction = v end,
     })
-    lockRight:AddToggle("FBLockAutoPing", {
+    local depLockPred = lockRight:AddDependencyBox()
+    depLockPred:AddToggle("FBLockAutoPing", {
         Text = "Auto Ping Compensation",
         Default = true,
         Callback = function(v) S.lockOn.autoPingPred = v end,
     })
-    lockRight:AddSlider("FBLockPredSec", {
-        Text = "Base Prediction",
+    depLockPred:AddSlider("FBLockPredSec", {
+        Text = "Base Prediction Lead",
         Default = 0.11,
         Min = 0.00,
         Max = 0.35,
@@ -19922,43 +19907,22 @@ local function buildUI()
         Suffix = " s",
         Callback = function(v) S.lockOn.predictionSec = v end,
     })
+    depLockPred:SetupDependencies({ { tglLockPred, true } })
 
-    lockRight:AddDivider("Visual Indicators")
-    lockRight:AddToggle("FBLockHighlight", {
-        Text = "Target Highlight (Chams)",
-        Default = true,
-        Callback = function(v)
-            S.lockOn.showHighlight = v
-            if S._lockOn and S._lockOn.updateVisuals then S._lockOn.updateVisuals() end
-        end,
-    })
-    lockRight:AddToggle("FBLockBillboard", {
-        Text = "Target Info Reticle",
-        Default = true,
-        Callback = function(v)
-            S.lockOn.showBillboard = v
-            if S._lockOn and S._lockOn.updateVisuals then S._lockOn.updateVisuals() end
-        end,
-    })
-    lockRight:AddToggle("FBLockTracer", {
-        Text = "Target Tracer Line",
-        Default = true,
-        Callback = function(v)
-            S.lockOn.showTracer = v
-            if S._lockOn and S._lockOn.updateVisuals then S._lockOn.updateVisuals() end
-        end,
-    })
-    lockRight:AddToggle("FBLockFovCircle", {
-        Text = "Show FOV Circle",
-        Default = false,
-        Callback = function(v)
-            S.lockOn.showFovCircle = v
-            if S._lockOn and S._lockOn.updateVisuals then S._lockOn.updateVisuals() end
-        end,
-    })
+    bindMulti(lockRight, "FBLockVisuals", {
+        Text = "Target Indicators",
+        Values = { "Target Highlight", "Info Reticle", "Tracer Line", "FOV Circle" },
+        Default = { "Target Highlight", "Info Reticle", "Tracer Line" },
+    }, function(m)
+        S.lockOn.showHighlight = m["Target Highlight"] == true
+        S.lockOn.showBillboard = m["Info Reticle"] == true
+        S.lockOn.showTracer = m["Tracer Line"] == true
+        S.lockOn.showFovCircle = m["FOV Circle"] == true
+        if S._lockOn and S._lockOn.updateVisuals then S._lockOn.updateVisuals() end
+    end)
 
     -- ========================================================================
-    -- 5. HAKI & STATS
+    -- 6. HAKI & STATS
     -- ========================================================================
     local hakiLeft = hakiTab:AddGroupbox({ Side = "Left", Name = "Haki Automation", IconName = "flame" })
     hakiLeft:AddToggle("FBAutoHaki", {
@@ -19969,66 +19933,27 @@ local function buildUI()
             S.haki.autoKen = v
         end,
     })
+    hakiLeft:AddToggle("FBAutoEmission", {
+        Text = "Auto Buso Emission",
+        Default = false,
+        Tooltip = "Automatically triggers M2 Armament Emission on heavy and M1 swings.",
+        Callback = function(v) S.haki.autoEmission = v end,
+    })
     hakiLeft:AddToggle("FBAutoConq", {
-        Text = "Auto Conqueror (Standstill)",
+        Text = "Auto Conqueror Burst",
         Default = false,
         Callback = function(v) S.haki.autoConqueror = v end,
     })
-    hakiLeft:AddDivider("Auto Conqueror Mob Farm")
-    S._factionUI.conqFarmStatus = hakiLeft:AddLabel("Conq Farm: Idle", true)
-    hakiLeft:AddToggle("FBAutoConqFarm", {
-        Text = "Auto Conq Farm (Gather & Attach)",
+
+    local tglObsOrb = hakiLeft:AddToggle("FBAutoObsTrial", {
+        Text = "Auto Observation Trial",
         Default = false,
-        Tooltip = "Gathers at least Min Mobs together, attaches safely underneath, charges Conqueror for Conq Charge Time (1.5s), and releases.",
-        Callback = function(v)
-            S.haki.autoConqFarm = v
-            if not v and S._conqFarm and S._conqFarm.stop then
-                pcall(S._conqFarm.stop)
-            end
-        end,
-    })
-    hakiLeft:AddSlider("FBConqMinMobs", {
-        Text = "Min Mobs to Gather",
-        Default = 4,
-        Min = 1,
-        Max = 8,
-        Rounding = 0,
-        Compact = true,
-        Callback = function(v) S.haki.conqMinMobs = v end,
-    })
-    hakiLeft:AddSlider("FBConqChargeSec", {
-        Text = "Conq Charge Time",
-        Default = 1.5,
-        Min = 0.4,
-        Max = 3.5,
-        Rounding = 1,
-        Compact = true,
-        Suffix = " s",
-        Callback = function(v) S.haki.conqChargeSec = v end,
-    })
-    hakiLeft:AddSlider("FBConqHoverHeight", {
-        Text = "Hover Height Above Mobs",
-        Default = 8,
-        Min = 5,
-        Max = 14,
-        Rounding = 0,
-        Compact = true,
-        Suffix = " studs",
-        Callback = function(v) S.haki.conqHoverHeight = v end,
-    })
-    hakiLeft:AddDivider("Buso & Observation")
-    hakiLeft:AddToggle("FBAutoEmission", {
-        Text = "Auto Emission (Heavy / M1)",
-        Default = false,
-        Callback = function(v) S.haki.autoEmission = v end,
-    })
-    hakiLeft:AddToggle("FBAutoObsTrial", {
-        Text = "Auto Observation Orb (G / F)",
-        Default = false,
+        Tooltip = "Solves Observation React Orb minigames and Observation Trial spot-dodges automatically.",
         Callback = function(v) S.haki.autoObsTrial = v end,
     })
-    hakiLeft:AddSlider("FBObsLeadMs", {
-        Text = "Obs Timing Lead",
+    local depObsOrb = hakiLeft:AddDependencyBox()
+    depObsOrb:AddSlider("FBObsLeadMs", {
+        Text = "Orb Timing Lead",
         Default = 130,
         Min = 20,
         Max = 300,
@@ -20037,26 +19962,77 @@ local function buildUI()
         Suffix = " ms",
         Callback = function(v) S.haki.obsLeadMs = v end,
     })
+    depObsOrb:SetupDependencies({ { tglObsOrb, true } })
 
-    local statRight = hakiTab:AddGroupbox({ Side = "Right", Name = "Stats & Progress", IconName = "bar-chart-2" })
-    statRight:AddToggle("FBAutoStats", {
-        Text = "Auto Assign Stats",
+    hakiLeft:AddDivider("Conqueror Mastery Farm")
+    S._factionUI.conqFarmStatus = hakiLeft:AddLabel({ Text = "Conq Farm: Idle", DoesWrap = true, Size = 12 })
+
+    local tglConqFarm = hakiLeft:AddToggle("FBAutoConqFarm", {
+        Text = "Auto Conqueror Mob Farm",
+        Default = false,
+        Tooltip = "Pulls nearby mobs together, hovers safely above (+8 studs), charges Conqueror for 1.5s & releases.",
+        Callback = function(v)
+            S.haki.autoConqFarm = v
+            if not v and S._conqFarm and S._conqFarm.stop then
+                pcall(S._conqFarm.stop)
+            end
+        end,
+    })
+    local depConqFarm = hakiLeft:AddDependencyBox()
+    depConqFarm:AddSlider("FBConqMinMobs", {
+        Text = "Minimum Mobs To Gather",
+        Default = 4,
+        Min = 1,
+        Max = 8,
+        Rounding = 0,
+        Compact = true,
+        Callback = function(v) S.haki.conqMinMobs = v end,
+    })
+    depConqFarm:AddSlider("FBConqChargeSec", {
+        Text = "Charge Duration",
+        Default = 1.5,
+        Min = 0.4,
+        Max = 3.5,
+        Rounding = 1,
+        Compact = true,
+        Suffix = " s",
+        Callback = function(v) S.haki.conqChargeSec = v end,
+    })
+    depConqFarm:AddSlider("FBConqHoverHeight", {
+        Text = "Hover Height",
+        Default = 8,
+        Min = 5,
+        Max = 14,
+        Rounding = 0,
+        Compact = true,
+        Suffix = " studs",
+        Callback = function(v) S.haki.conqHoverHeight = v end,
+    })
+    depConqFarm:SetupDependencies({ { tglConqFarm, true } })
+
+    local statRight = hakiTab:AddGroupbox({ Side = "Right", Name = "Stats & Mastery", IconName = "bar-chart-2" })
+    local tglAutoStats = statRight:AddToggle("FBAutoStats", {
+        Text = "Auto Assign Stat Points",
         Default = false,
         Callback = function(v) S.haki.autoStats = v end,
     })
-    statRight:AddDropdown("FBStatTarget", {
-        Text = "Stat Target",
+    local depAutoStats = statRight:AddDependencyBox()
+    depAutoStats:AddDropdown("FBStatTarget", {
+        Text = "Target Stat",
         Values = { "Strength", "Vitality", "Will" },
         Default = "Strength",
         Callback = function(v) S.haki.statTarget = v end,
     })
-    statRight:AddDivider("Live Haki")
-    local lblHakiTab = statRight:AddLabel("Buso: - | Ken: - | Conq: -", true)
-    S._factionUI.hakiGateTab = statRight:AddLabel("Haki Gate: -", true)
+    depAutoStats:SetupDependencies({ { tglAutoStats, true } })
+
+    statRight:AddDivider("Haki Progression")
+    local lblHakiTab = statRight:AddLabel({ Text = fmtBadge("Haki", "Loading..."), DoesWrap = true, Size = 13 })
+    S._factionUI.hakiGateTab = statRight:AddLabel({ Text = fmtBadge("Gate", "-"), DoesWrap = true, Size = 12 })
+
     statRight:AddToggle("FBHakiTrialHud", {
-        Text = "Haki Trial & CD HUD",
+        Text = "Floating Haki Trial HUD",
         Default = false,
-        Tooltip = "Floating mini UI showing Adv Buso/Obs progress, trial cooldowns, and active trial keys.",
+        Tooltip = "Draggable overlay displaying Advanced Buso/Ken clears, trial cooldowns & active trial prompts.",
         Callback = function(v)
             S.haki.trialHud = v
             S._hakiHud.update()
@@ -20068,12 +20044,15 @@ local function buildUI()
     end)
 
     -- ========================================================================
-    -- 6. LOOT & FRUIT DEALER
+    -- 7. WORLD & TELEPORTS (CHEST/FRUIT SWEEP, DEALER, NOTIFIER & TELEPORTS)
     -- ========================================================================
-    local lootLeft = lootTab:AddGroupbox({ Side = "Left", Name = "Chest & Fruit Farm", IconName = "gem" })
-    local lblLootLive = lootLeft:AddLabel("Loot: Idle", true)
-    lootLeft:AddToggle("FBAutoHopLoot", {
-        Text = "Auto Chest & Fruit",
+    local worldLeftTabs = worldTab:AddTabbox({ Side = "Left" })
+    local lootSub = worldLeftTabs:AddTab("Chest & Fruit", "gem")
+    local dealerSub = worldLeftTabs:AddTab("Fruit & Dealer", "bell-ring")
+
+    local lblLootLive = lootSub:AddLabel({ Text = fmtBadge("Sweep", "Idle", "0 Chests"), DoesWrap = false, Size = 13 })
+    lootSub:AddToggle("FBAutoHopLoot", {
+        Text = "Auto Chest & Fruit Sweep",
         Default = false,
         Callback = function(v)
             S.world.autoHopLoot = v
@@ -20085,14 +20064,14 @@ local function buildUI()
             syncWindowStatus()
         end,
     })
-    lootLeft:AddToggle("FBInstaLoot", {
-        Text = "Insta-Loot Opened Chests",
+    lootSub:AddToggle("FBInstaLoot", {
+        Text = "Instant Claim Opened Chests",
         Default = false,
-        Tooltip = "Automatically claim all items and close modal when you manually open a chest.",
+        Tooltip = "Automatically claims all loot and closes the chest modal when opening chests manually.",
         Callback = function(v) S.world.instaLootOpened = v end,
     })
-    lootLeft:AddDropdown("FBLootMode", {
-        Text = "Loot Target",
+    lootSub:AddDropdown("FBLootMode", {
+        Text = "Sweep Target",
         Values = { "Chests + Fruits", "Chests Only", "Fruits Only" },
         Default = "Chests + Fruits",
         Callback = function(v)
@@ -20101,14 +20080,14 @@ local function buildUI()
             S.world.includeFinds = false
         end,
     })
-    lootLeft:AddDropdown("FBChestRarity", {
-        Text = "Min Chest Rarity",
+    lootSub:AddDropdown("FBChestRarity", {
+        Text = "Minimum Chest Rarity",
         Values = { "All", "Rare+", "Epic+", "Mythic+", "Legendary Only" },
         Default = "All",
         Callback = function(v) S.world.chestMinRarity = v end,
     })
-    lootLeft:AddSlider("FBUnderDepth", {
-        Text = "Underground Depth",
+    lootSub:AddSlider("FBUnderDepth", {
+        Text = "Stealth Underground Depth",
         Default = 3.2,
         Min = 2.2,
         Max = 4.2,
@@ -20117,29 +20096,72 @@ local function buildUI()
         Suffix = " studs",
         Callback = function(v) S.world.underDepth = v end,
     })
-    lootLeft:AddToggle("FBEmptyHop", {
-        Text = "Server Hop If Empty",
+    lootSub:AddToggle("FBEmptyHop", {
+        Text = "Server Hop When Empty",
         Default = false,
         Callback = function(v) S.world.autoHopServerEmpty = v end,
     })
-    lootLeft:AddButton("Sweep Islands Once", function()
+    lootSub:AddButton("Sweep All Islands Once", function()
         task.spawn(API.RunFullIslandSweep)
     end)
 
-    local dealerRight = lootTab:AddGroupbox({ Side = "Right", Name = "Fruit Dealer", IconName = "apple" })
-    local lblDealer = dealerRight:AddLabel("Stock: Scanning...", true)
-    dealerRight:AddToggle("FBDealerAlert", {
-        Text = "Fruit Dealer Stock Alert",
+    -- Sub-tab: Devil Fruit Notifier & Fruit Dealer
+    local lblFruitNotif = dealerSub:AddLabel({ Text = fmtBadge("Notifier", "Watching", "0 Found"), DoesWrap = false, Size = 13 })
+    dealerSub:AddToggle("FBFruitNotifier", {
+        Text = "Devil Fruit Notifier",
+        Default = true,
+        Tooltip = "Detects spawned Devil Fruits immediately across WorldFruits, Find Events & server alerts.",
+        Callback = function(v)
+            S.fruitNotifier.enabled = v
+            if not v and S._fruitNotifier and S._fruitNotifier.destroy then
+                S._fruitNotifier.destroy()
+            end
+        end,
+    })
+    bindMulti(dealerSub, "FBFruitNotifOpts", {
+        Text = "Notifier Behavior",
+        Values = { "Sound Chime", "Floating Alert Banner", "Auto Collect Fruit" },
+        Default = { "Sound Chime", "Floating Alert Banner" },
+    }, function(m)
+        S.fruitNotifier.soundAlert = m["Sound Chime"] == true
+        local banner = m["Floating Alert Banner"] == true
+        S.fruitNotifier.hudBanner = banner
+        if not banner and S._fruitNotifier and S._fruitNotifier.destroy then
+            S._fruitNotifier.destroy()
+        end
+        S.fruitNotifier.autoCollect = m["Auto Collect Fruit"] == true
+    end)
+    dealerSub:AddButton("TP Last Fruit", function()
+        if not (S._fruitNotifier and S._fruitNotifier.tpLast and S._fruitNotifier.tpLast()) then
+            library:Notify("No Devil Fruit detected yet", 2)
+        end
+    end):AddButton("Grab Last Fruit", function()
+        task.spawn(function()
+            if not (S._fruitNotifier and S._fruitNotifier.grabLast and S._fruitNotifier.grabLast()) then
+                library:Notify("No Devil Fruit detected yet", 2)
+            end
+        end)
+    end)
+    dealerSub:AddButton("Test Alert Banner", function()
+        if S._fruitNotifier and S._fruitNotifier.testBanner then
+            S._fruitNotifier.testBanner()
+        end
+    end)
+
+    dealerSub:AddDivider("Dorran Pith · Fruit Dealer")
+    local lblDealer = dealerSub:AddLabel({ Text = fmtBadge("Dealer", "Scanning..."), DoesWrap = true, Size = 12 })
+    dealerSub:AddToggle("FBDealerAlert", {
+        Text = "Stock Alert",
         Default = false,
         Callback = function(v) S.world.dealerAlert = v end,
     })
-    dealerRight:AddToggle("FBDealerBuy", {
-        Text = "Auto Buy Dealer Fruit",
+    dealerSub:AddToggle("FBDealerBuy", {
+        Text = "Auto Buy Wanted Fruit",
         Default = false,
         Callback = function(v) S.world.dealerAutoBuy = v end,
     })
-    dealerRight:AddDropdown("FBDealerFruit", {
-        Text = "Target Fruit",
+    dealerSub:AddDropdown("FBDealerFruit", {
+        Text = "Wanted Fruit",
         Values = {
             "Any Mythic/Legendary",
             "Tremor Fruit",
@@ -20154,258 +20176,195 @@ local function buildUI()
         Default = "Any Mythic/Legendary",
         Callback = function(v) S.world.dealerWantedFruit = v end,
     })
-    dealerRight:AddButton("TP -> Fruit Dealer (Shoreline Scan)", function()
+    dealerSub:AddButton("Find Fruit Dealer", function()
         task.spawn(findAndTPToFruitDealer)
-    end)
-    dealerRight:AddButton("Preview Fruit Dealer Stock UI", function()
+    end):AddButton("Open Dealer Shop", function()
         pcall(function()
             local sm = require(LocalPlayer.PlayerGui.MainGui.Store)
             if sm and type(sm.Open) == "function" then sm.Open("FruitDealer") end
         end)
     end)
 
-    local notifRight = lootTab:AddGroupbox({ Side = "Right", Name = "Devil Fruit Notifier", IconName = "bell-ring" })
-    local lblFruitNotif = notifRight:AddLabel("Notifier: Watching...", true)
-    notifRight:AddToggle("FBFruitNotifier", {
-        Text = "Devil Fruit Notifier",
-        Default = true,
-        Tooltip = "Alerts with sound, floating banner, island name & distance the moment a Devil Fruit spawns (WorldFruits + FindEvent + Server).",
-        Callback = function(v)
-            S.fruitNotifier.enabled = v
-            if not v and S._fruitNotifier and S._fruitNotifier.destroy then
-                S._fruitNotifier.destroy()
-            end
-        end,
-    })
-    notifRight:AddToggle("FBFruitSound", {
-        Text = "Sound Chime Alert",
-        Default = true,
-        Callback = function(v) S.fruitNotifier.soundAlert = v end,
-    })
-    notifRight:AddToggle("FBFruitBanner", {
-        Text = "Floating Alert Banner (TP / Grab)",
-        Default = true,
-        Callback = function(v)
-            S.fruitNotifier.hudBanner = v
-            if not v and S._fruitNotifier and S._fruitNotifier.destroy then
-                S._fruitNotifier.destroy()
-            end
-        end,
-    })
-    notifRight:AddToggle("FBFruitAutoGrab", {
-        Text = "Auto Collect Spawned Fruit",
-        Default = false,
-        Tooltip = "Automatically stealth-collects any detected Devil Fruit immediately.",
-        Callback = function(v) S.fruitNotifier.autoCollect = v end,
-    })
-    notifRight:AddButton("TP -> Last Detected Fruit", function()
-        if not (S._fruitNotifier and S._fruitNotifier.tpLast and S._fruitNotifier.tpLast()) then
-            library:Notify("No Devil Fruit detected yet", 2)
-        end
-    end)
-    notifRight:AddButton("Collect Last Detected Fruit", function()
-        task.spawn(function()
-            if not (S._fruitNotifier and S._fruitNotifier.grabLast and S._fruitNotifier.grabLast()) then
-                library:Notify("No Devil Fruit detected yet", 2)
-            end
-        end)
-    end)
-    notifRight:AddButton("Preview Alert Banner & Sound", function()
-        if S._fruitNotifier and S._fruitNotifier.testBanner then
-            S._fruitNotifier.testBanner()
-        end
-    end)
-
-    -- ========================================================================
-    -- 7. TELEPORTS
-    -- ========================================================================
-    local tpLeft = tpTab:AddGroupbox({ Side = "Left", Name = "World Navigation", IconName = "map-pin" })
+    -- Right: World Teleports
+    local tpRight = worldTab:AddGroupbox({ Side = "Right", Name = "World Navigation", IconName = "map-pin" })
     local selectedFT = getFastTravelDests()[1]
-    tpLeft:AddDropdown("FBFTDest", {
-        Text = "Fast Travel",
+    tpRight:AddDropdown("FBFTDest", {
+        Text = "Fast Travel Point",
         Values = getFastTravelDests(),
         Default = 1,
         Callback = function(v) selectedFT = v end,
     })
-    tpLeft:AddButton("Fast Travel", function()
+    tpRight:AddButton("Use Fast Travel", function()
         local ft = Remotes:FindFirstChild("FastTravel")
         if ft and selectedFT then
             ft:FireServer(selectedFT)
-            library:Notify("Fast Travel -> " .. tostring(selectedFT), 2.5)
+            library:Notify("Fast Travel · " .. tostring(selectedFT), 2.5)
         end
     end)
 
     local regions = getRegionList()
     local selectedRegion = regions[1] or "Goa Kingdom"
-    tpLeft:AddDropdown("FBRegion", {
-        Text = "Region",
+    tpRight:AddDropdown("FBRegion", {
+        Text = "Island Destination",
         Values = regions,
         Default = 1,
         Searchable = true,
         Callback = function(v) selectedRegion = v end,
     })
-    tpLeft:AddButton("TP Region", function()
+    tpRight:AddButton("Teleport To Island", function()
         local pos = getRegionPosition(selectedRegion)
         if pos then
             moveToCFrame(CFrame.new(pos + Vector3.new(0, 14, 0)), true)
-            library:Notify("TP -> " .. selectedRegion, 2)
+            library:Notify("Teleported to " .. selectedRegion, 2)
         end
     end)
 
     local npcList = getQuestNPCList()
     local selectedNPC = npcList[1]
-    tpLeft:AddDropdown("FBQuestNPC", {
-        Text = "Quest NPC",
+    tpRight:AddDropdown("FBQuestNPC", {
+        Text = "Quest / Town NPC",
         Values = npcList,
         Default = 1,
         Searchable = true,
         Callback = function(v) selectedNPC = v end,
     })
-    tpLeft:AddButton("TP NPC", function()
+    tpRight:AddButton("Teleport To NPC", function()
         local npc = findQuestNPC(selectedNPC)
         local pos = npc and getModelPosition(npc)
         if pos then
             moveToCFrame(CFrame.new(pos + Vector3.new(0, 3, 4)), true)
-            library:Notify("TP -> " .. tostring(npc.Name), 2)
+            library:Notify("Teleported to " .. tostring(npc.Name), 2)
         else
-            library:Notify("NPC streamed out (TP to Region first)", 2.5)
+            library:Notify("NPC not streamed in — teleport to its island first", 2.5)
         end
     end)
 
-    local tpRight = tpTab:AddGroupbox({ Side = "Right", Name = "Haki Masters & Shops", IconName = "sparkles" })
-    tpRight:AddButton("Genryu (Base Buso)", function()
+    tpRight:AddDivider("Haki Masters & Key Spots")
+    tpRight:AddButton("Genryu (Buso)", function()
         local pos = resolveHakiTrainerPos("Armament Island", "Base Armament", Vector3.new(-4838, 422, 11294))
         tpToCFrame(CFrame.new(pos + Vector3.new(0, 3, 4)), true)
-        library:Notify("TP -> Genryu (Base Armament)", 2)
+        library:Notify("Teleported to Genryu", 2)
     end):AddButton("Kurogane (Adv Buso)", function()
         local pos = resolveHakiTrainerPos("Armament Island", "Advanced Armament", Vector3.new(-4330, 562, 11721))
         tpToCFrame(CFrame.new(pos + Vector3.new(0, 3, 4)), true)
-        library:Notify("TP -> Kurogane (Adv Armament)", 2)
+        library:Notify("Teleported to Kurogane", 2)
     end)
-    tpRight:AddButton("Mei (Base Ken)", function()
+    tpRight:AddButton("Mei (Ken)", function()
         local pos = resolveHakiTrainerPos("Observation Island", "Base Observation", Vector3.new(1186, 601, 8983))
         tpToCFrame(CFrame.new(pos + Vector3.new(0, 3, 4)), true)
-        library:Notify("TP -> Mei (Base Observation)", 2)
+        library:Notify("Teleported to Mei", 2)
     end):AddButton("Sayuri (Adv Ken)", function()
         local pos = resolveHakiTrainerPos("Observation Island", "Advanced Observation", Vector3.new(6184, 1181, 5818))
         tpToCFrame(CFrame.new(pos + Vector3.new(0, 3, 4)), true)
-        library:Notify("TP -> Sayuri (Adv Observation)", 2)
+        library:Notify("Teleported to Sayuri", 2)
     end)
-    tpRight:AddButton("Daigo (Base Conq)", function()
+    tpRight:AddButton("Daigo (Conq)", function()
         local pos = resolveHakiTrainerPos("Goa Kingdom", "Base Conqueror", Vector3.new(-1796, 323, 51))
-        tpToCFrame(CFrame.new(pos + Vector3.new(0, 3, 4)), true)
-        library:Notify("TP -> Daigo (Base Conqueror)", 2)
+        tpToCFrame(CFrame.new(pos + Vector3.new(pos and 0 or 0, 3, 4)), true)
+        library:Notify("Teleported to Daigo", 2)
     end):AddButton("Adv Conqueror", function()
         local pos = resolveHakiTrainerPos("Goa Kingdom", "Advanced Conqueror", Vector3.new(-2358, 275, -902))
         tpToCFrame(CFrame.new(pos + Vector3.new(0, 3, 4)), true)
-        library:Notify("TP -> Advanced Conqueror", 2)
-    end)
-    tpRight:AddDivider("Town Spots")
-    tpRight:AddButton("Fruit Dealer (Auto Find)", function()
-        task.spawn(findAndTPToFruitDealer)
-    end):AddButton("Goa Fisherman", function()
-        tpToCFrame(CFrame.new(GOA_FISHERMAN_POS), true)
-        library:Notify("TP -> Goa Fisherman Dock", 2)
-    end)
-    tpRight:AddButton("Marine Outpost", function()
-        tpToCFrame(CFrame.new(Vector3.new(-2634, 24, 4130)), true)
-        library:Notify("TP -> Marine Outpost", 2)
-    end):AddButton("Cutlass Yara (Goa)", function()
-        tpToCFrame(CFrame.new(Vector3.new(-2122, 22, 18)), true)
-        library:Notify("TP -> Cutlass Yara (Goa Kingdom)", 2)
+        library:Notify("Teleported to Advanced Conqueror", 2)
     end)
 
     -- ========================================================================
-    -- 8. ESP & CAMERA
+    -- 8. ESP & VISUALS
     -- ========================================================================
-    local espLeft = espTab:AddGroupbox({ Side = "Left", Name = "ESP Overlays", IconName = "scan-eye" })
-    espLeft:AddToggle("FBESPPlayers", { Text = "Player ESP", Default = true, Callback = function(v) S.esp.players = v end })
-    espLeft:AddToggle("FBESPPlayersFar", { Text = "Far / Unstreamed Players", Default = true, Tooltip = "Shows distant players outside StreamingEnabled range with island name & estimated distance.", Callback = function(v) S.esp.playersFar = v end })
-    espLeft:AddToggle("FBESPChams", { Text = "Player Chams", Default = true, Callback = function(v) S.esp.playerChams = v end })
-    espLeft:AddToggle("FBESPAdvPlr", { Text = "Player Style / Posture", Default = true, Callback = function(v) S.esp.advancedPlayers = v end })
-    espLeft:AddToggle("FBESPMobs", { Text = "Mob & Boss ESP", Default = false, Callback = function(v) S.esp.mobs = v end })
-    espLeft:AddToggle("FBESPChests", { Text = "Chest ESP (Rarity)", Default = false, Callback = function(v) S.esp.chests = v end })
-    espLeft:AddToggle("FBESPChestItems", { Text = "Show Chest Items", Default = true, Callback = function(v) S.esp.chestItems = v end })
-    espLeft:AddToggle("FBESPFruits", { Text = "Fruit ESP", Default = false, Callback = function(v) S.esp.fruits = v end })
-    espLeft:AddToggle("FBESPNPCs", { Text = "NPC ESP", Default = false, Callback = function(v) S.esp.npcs = v end })
-    espLeft:AddDivider("ESP Style")
-    espLeft:AddToggle("FBESPBoxes", { Text = "2D Boxes (Outlined)", Default = true, Callback = function(v) S.esp.boxes = v end })
-    espLeft:AddToggle("FBESPHealthBar", { Text = "Health Bars", Default = true, Callback = function(v) S.esp.healthBar = v end })
-    espLeft:AddToggle("FBESPTracers", { Text = "Tracers", Default = false, Callback = function(v) S.esp.tracers = v end })
+    local espLeft = espTab:AddGroupbox({ Side = "Left", Name = "Drawing ESP", IconName = "scan-eye" })
+    bindMulti(espLeft, "FBESPTargets", {
+        Text = "ESP Categories",
+        Values = { "Players", "Far Players", "Mobs & Bosses", "Chests", "Fruits", "NPCs" },
+        Default = { "Players", "Far Players" },
+        Tooltip = "Far Players tracks unstreamed players across islands with estimated distance & island name.",
+    }, function(m)
+        S.esp.players = m["Players"] == true
+        S.esp.playersFar = m["Far Players"] == true
+        S.esp.mobs = m["Mobs & Bosses"] == true
+        S.esp.chests = m["Chests"] == true
+        S.esp.fruits = m["Fruits"] == true
+        S.esp.npcs = m["NPCs"] == true
+    end)
+
+    bindMulti(espLeft, "FBESPStyle", {
+        Text = "ESP Elements",
+        Values = { "2D Boxes", "Health Bars", "Player Chams", "Style & Posture", "Chest Contents", "Tracers" },
+        Default = { "2D Boxes", "Health Bars", "Player Chams", "Style & Posture", "Chest Contents" },
+    }, function(m)
+        S.esp.boxes = m["2D Boxes"] == true
+        S.esp.healthBar = m["Health Bars"] == true
+        S.esp.playerChams = m["Player Chams"] == true
+        S.esp.advancedPlayers = m["Style & Posture"] == true
+        S.esp.chestItems = m["Chest Contents"] == true
+        S.esp.tracers = m["Tracers"] == true
+    end)
+
     espLeft:AddSlider("FBESPMaxDist", {
-        Text = "Max ESP Distance",
+        Text = "Max Render Distance",
         Default = 15000,
         Min = 500,
         Max = 15000,
         Rounding = 0,
         Compact = true,
-        Suffix = "m",
+        Suffix = " studs",
         Callback = function(v) S.esp.maxDistance = v end,
     })
 
-    local visRight = espTab:AddGroupbox({ Side = "Right", Name = "Camera & Lighting", IconName = "sun" })
-    visRight:AddToggle("FBFullBright", {
-        Text = "Full Bright",
-        Default = false,
-        Callback = function(v)
-            S.esp.fullBright = v
-            setFullBrightState(v)
-        end,
-    })
-    visRight:AddToggle("FBCustomFov", {
-        Text = "Custom FOV",
+    local visRight = espTab:AddGroupbox({ Side = "Right", Name = "Camera, Lighting & Radar", IconName = "sun" })
+    bindMulti(visRight, "FBVisualMods", {
+        Text = "Visual Tweaks",
+        Values = { "Full Bright", "No Screen Shake", "Infinite Zoom", "Hide Own Name" },
+        Default = {},
+    }, function(m)
+        local fb = m["Full Bright"] == true
+        if S.esp.fullBright ~= fb then
+            S.esp.fullBright = fb
+            setFullBrightState(fb)
+        end
+        S.movement.noScreenShake = m["No Screen Shake"] == true
+        S.movement.infZoom = m["Infinite Zoom"] == true
+        S.esp.nameSpoof = m["Hide Own Name"] == true
+    end)
+
+    local tglCustomFov = visRight:AddToggle("FBCustomFov", {
+        Text = "Custom Camera FOV",
         Default = false,
         Callback = function(v) S.esp.customFov = v end,
     })
-    visRight:AddSlider("FBFovVal", {
+    local depCustomFov = visRight:AddDependencyBox()
+    depCustomFov:AddSlider("FBFovVal", {
         Text = "Field of View",
         Default = 70,
         Min = 40,
         Max = 120,
         Rounding = 0,
         Compact = true,
+        Suffix = "°",
         Callback = function(v) S.esp.fovValue = v end,
     })
-    visRight:AddToggle("FBInfZoom", {
-        Text = "Infinite Zoom",
-        Default = false,
-        Callback = function(v) S.movement.infZoom = v end,
-    })
-    visRight:AddToggle("FBNoShake", {
-        Text = "No Screen Shake",
-        Default = false,
-        Callback = function(v) S.movement.noScreenShake = v end,
-    })
-    visRight:AddToggle("FBNameSpoof", {
-        Text = "Hide Own HUD Name",
-        Default = false,
-        Callback = function(v) S.esp.nameSpoof = v end,
-    })
+    depCustomFov:SetupDependencies({ { tglCustomFov, true } })
 
-    local radarBox = espTab:AddGroupbox({ Side = "Right", Name = "Player Radar UI", IconName = "radar" })
-    radarBox:AddToggle("FBPlayerRadar", {
-        Text = "Player Radar UI",
-        Default = true,
+    visRight:AddDivider("Player Radar")
+    local tglRadar = visRight:AddToggle("FBPlayerRadar", {
+        Text = "Floating Player Radar",
+        Default = false,
+        Tooltip = "Draggable proximity list showing nearest players, levels, distance & elevation.",
         Callback = function(v)
             S.esp.playerRadar = v
             S._radar.update()
         end,
     })
-    task.defer(function()
-        if S.live and not S.unloading and S.esp.playerRadar and S._radar and S._radar.update then
-            pcall(S._radar.update)
-        end
-    end)
-    radarBox:AddToggle("FBRadarLiveOnly", {
-        Text = "Only Live (Streamed) Players",
+    local depRadar = visRight:AddDependencyBox()
+    depRadar:AddToggle("FBRadarLiveOnly", {
+        Text = "Streamed Players Only",
         Default = true,
         Callback = function(v)
             S.esp.radarLiveOnly = v
             S._radar.update()
         end,
     })
-    radarBox:AddSlider("FBRadarRows", {
-        Text = "Max Listed Players",
+    depRadar:AddSlider("FBRadarRows", {
+        Text = "Visible Rows",
         Default = 5,
         Min = 3,
         Max = 10,
@@ -20413,145 +20372,261 @@ local function buildUI()
         Compact = true,
         Callback = function(v) S.esp.radarMaxRows = v end,
     })
-    radarBox:AddSlider("FBRadarRange", {
-        Text = "Radar Range (15000=All)",
+    depRadar:AddSlider("FBRadarRange", {
+        Text = "Radar Radius",
         Default = 15000,
         Min = 100,
         Max = 15000,
         Rounding = 0,
         Compact = true,
-        Suffix = "m",
+        Suffix = " studs",
         Callback = function(v) S.esp.radarMaxRange = v end,
     })
-    radarBox:AddButton("Reset Radar Position", function()
+    depRadar:AddButton("Reset Radar Position", function()
         S._radar.resetPos()
         library:Notify("Radar position reset", 2)
     end)
+    depRadar:SetupDependencies({ { tglRadar, true } })
 
     -- ========================================================================
-    -- 9. MOVEMENT & QOL
+    -- 9. PLAYER & SAFETY (MOVEMENT, SURVIVAL, PROTECTION & WEBHOOKS)
     -- ========================================================================
-    local moveLeft = moveTab:AddGroupbox({ Side = "Left", Name = "Movement", IconName = "wind" })
-    moveLeft:AddToggle("FBWalkSpeedOn", { Text = "WalkSpeed", Default = false, Callback = function(v)
-        S.movement.walkSpeedEnabled = v
-        if not v then
-            local c = getChar()
-            local h = getHum(c)
-            if c and h then h.WalkSpeed = tonumber(c:GetAttribute("BaseWalkSpeed")) or 16 end
-        end
-    end })
-    moveLeft:AddSlider("FBWalkSpeed", { Text = "Walk Speed", Default = 32, Min = 16, Max = 150, Rounding = 0, Compact = true, Callback = function(v) S.movement.walkSpeed = v end })
-    moveLeft:AddToggle("FBJumpOn", { Text = "JumpHeight", Default = false, Callback = function(v)
-        S.movement.jumpHeightEnabled = v
-        if not v then
-            local c = getChar()
-            local h = getHum(c)
-            if c and h then h.JumpHeight = tonumber(c:GetAttribute("BaseJumpHeight")) or 7.2 end
-        end
-    end })
-    moveLeft:AddSlider("FBJumpHeight", { Text = "Jump Height", Default = 14, Min = 7, Max = 60, Rounding = 0, Compact = true, Callback = function(v) S.movement.jumpHeight = v end })
-    moveLeft:AddToggle("FBFly", { Text = "Fly", Default = false, Callback = function(v) S.movement.flyEnabled = v end }):AddKeyPicker("FBFlyKey", {
-        Default = "None", Mode = "Toggle", SyncToggleState = true, Text = "Fly",
-    })
-    moveLeft:AddSlider("FBFlySpeed", { Text = "Fly Speed", Default = 200, Min = 20, Max = 250, Rounding = 0, Compact = true, Callback = function(v) S.movement.flySpeed = v end })
-    moveLeft:AddToggle("FBNoclip", {
-        Text = "Noclip",
-        Default = false,
-        Callback = function(v)
-            S.movement.noclip = v
-            if not v then restoreCollisions() end
-        end,
-    })
-    moveLeft:AddToggle("FBInfGeppo", { Text = "Infinite Geppo", Default = false, Callback = function(v) S.movement.infGeppo = v end })
-    moveLeft:AddToggle("FBNoDashCD", { Text = "No Dash Cooldown", Default = false, Callback = function(v) S.movement.noDashCooldown = v end })
+    local moveLeft = playerTab:AddGroupbox({ Side = "Left", Name = "Movement & Survival", IconName = "wind" })
 
-    local survRight = moveTab:AddGroupbox({ Side = "Right", Name = "Survival & Travel", IconName = "heart-pulse" })
-    survRight:AddToggle("FBNoFall", {
-        Text = "No Fall Damage",
+    local tglWalk = moveLeft:AddToggle("FBWalkSpeedOn", {
+        Text = "Walk Speed Override",
         Default = false,
         Callback = function(v)
-            S.movement.noFallDamage = v
-            if v then installNoFallHook() end
+            S.movement.walkSpeedEnabled = v
+            if not v then
+                local c = getChar()
+                local h = getHum(c)
+                if c and h then h.WalkSpeed = tonumber(c:GetAttribute("BaseWalkSpeed")) or 16 end
+            end
         end,
     })
-    survRight:AddToggle("FBNoSlow", { Text = "No Slow / Water Penalty", Default = false, Callback = function(v) S.movement.noSlow = v end })
-    survRight:AddToggle("FBOxygenGuard", { Text = "Oxygen Guard (No Drown)", Default = false, Callback = function(v) S.movement.oxygenGuard = v end })
-    survRight:AddToggle("FBAntiBurn", {
-        Text = "Anti Burn (Auto Roll Extinguish)",
-        Default = false,
-        Tooltip = "Detects Burn / Azure Burn / Asura Burn status on your character, auto-dashes to extinguish it, and clears burn VFX.",
-        Callback = function(v) S.movement.antiBurn = v end,
+    local depWalk = moveLeft:AddDependencyBox()
+    depWalk:AddSlider("FBWalkSpeed", {
+        Text = "Walk Speed",
+        Default = 32,
+        Min = 16,
+        Max = 150,
+        Rounding = 0,
+        Compact = true,
+        Callback = function(v) S.movement.walkSpeed = v end,
     })
-    survRight:AddToggle("FBInstantPrompts", {
-        Text = "Instant Prompts",
+    depWalk:SetupDependencies({ { tglWalk, true } })
+
+    local tglJump = moveLeft:AddToggle("FBJumpOn", {
+        Text = "Jump Height Override",
         Default = false,
         Callback = function(v)
-            S.movement.instantPrompts = v
+            S.movement.jumpHeightEnabled = v
+            if not v then
+                local c = getChar()
+                local h = getHum(c)
+                if c and h then h.JumpHeight = tonumber(c:GetAttribute("BaseJumpHeight")) or 7.2 end
+            end
+        end,
+    })
+    local depJump = moveLeft:AddDependencyBox()
+    depJump:AddSlider("FBJumpHeight", {
+        Text = "Jump Height",
+        Default = 14,
+        Min = 7,
+        Max = 60,
+        Rounding = 0,
+        Compact = true,
+        Callback = function(v) S.movement.jumpHeight = v end,
+    })
+    depJump:SetupDependencies({ { tglJump, true } })
+
+    local tglFly = moveLeft:AddToggle("FBFly", {
+        Text = "Flight Mode",
+        Default = false,
+        Callback = function(v) S.movement.flyEnabled = v end,
+    })
+    tglFly:AddKeyPicker("FBFlyKey", {
+        Default = "None",
+        Mode = "Toggle",
+        SyncToggleState = true,
+        Text = "Flight Mode",
+    })
+    local depFly = moveLeft:AddDependencyBox()
+    depFly:AddSlider("FBFlySpeed", {
+        Text = "Flight Speed",
+        Default = 200,
+        Min = 20,
+        Max = 250,
+        Rounding = 0,
+        Compact = true,
+        Suffix = " studs/s",
+        Callback = function(v) S.movement.flySpeed = v end,
+    })
+    depFly:SetupDependencies({ { tglFly, true } })
+
+    bindMulti(moveLeft, "FBMobilityMods", {
+        Text = "Mobility Perks",
+        Values = { "Noclip", "Infinite Geppo", "No Dash Cooldown" },
+        Default = {},
+    }, function(m)
+        local nc = m["Noclip"] == true
+        local wasNc = S.movement.noclip
+        S.movement.noclip = nc
+        if wasNc and not nc then restoreCollisions() end
+        S.movement.infGeppo = m["Infinite Geppo"] == true
+        S.movement.noDashCooldown = m["No Dash Cooldown"] == true
+    end)
+
+    bindMulti(moveLeft, "FBSurvivalMods", {
+        Text = "Survival & QoL",
+        Values = { "No Fall Damage", "No Water Slow", "Oxygen Guard", "Anti-Burn Roll", "Instant Prompts", "Auto Eat Food", "TP Back On Death" },
+        Default = {},
+        Tooltip = "Anti-Burn auto-rolls to extinguish Burn/Azure/Asura flames; Oxygen Guard prevents drowning.",
+    }, function(m)
+        local nf = m["No Fall Damage"] == true
+        S.movement.noFallDamage = nf
+        if nf then installNoFallHook() end
+        S.movement.noSlow = m["No Water Slow"] == true
+        S.movement.oxygenGuard = m["Oxygen Guard"] == true
+        S.movement.antiBurn = m["Anti-Burn Roll"] == true
+        local ip = m["Instant Prompts"] == true
+        if S.movement.instantPrompts ~= ip then
+            S.movement.instantPrompts = ip
             refreshAllPrompts()
-        end,
-    })
-    survRight:AddToggle("FBAutoEat", { Text = "Auto Eat Food", Default = false, Callback = function(v) S.movement.autoEat = v end })
-    survRight:AddToggle("FBTPDeath", { Text = "TP Back On Death", Default = false, Callback = function(v) S.movement.tpBackOnDeath = v end })
-    survRight:AddToggle("FBClickTP", { Text = "Click TP (Ctrl + LMB)", Default = false, Callback = function(v) S.movement.clickTP = v end })
-    survRight:AddSlider("FBTPThreshold", { Text = "TP Threshold (Close=Tween)", Default = 60, Min = 20, Max = 300, Rounding = 0, Compact = true, Suffix = " studs", Callback = function(v) S.movement.tpThreshold = v end })
-    survRight:AddSlider("FBTweenSpeed", { Text = "Tween Speed", Default = 180, Min = 40, Max = 400, Rounding = 0, Compact = true, Suffix = " studs/s", Callback = function(v) S.movement.tweenSpeed = v end })
+        end
+        S.movement.autoEat = m["Auto Eat Food"] == true
+        S.movement.tpBackOnDeath = m["TP Back On Death"] == true
+    end)
 
-    -- ========================================================================
-    -- 10. SAFETY & SERVER
-    -- ========================================================================
-    local safeLeft = safeTab:AddGroupbox({ Side = "Left", Name = "Protection", IconName = "shield-alert" })
-    safeLeft:AddToggle("FBStaffDetect", { Text = "Staff Detection", Default = true, Callback = function(v) S.safety.staffDetect = v end })
-    safeLeft:AddDropdown("FBStaffAction", {
-        Text = "On Staff Join",
+    moveLeft:AddToggle("FBClickTP", {
+        Text = "Click Teleport (Ctrl + LMB)",
+        Default = false,
+        Callback = function(v) S.movement.clickTP = v end,
+    })
+    moveLeft:AddSlider("FBTweenSpeed", {
+        Text = "Glide Travel Speed",
+        Default = 180,
+        Min = 40,
+        Max = 400,
+        Rounding = 0,
+        Compact = true,
+        Suffix = " studs/s",
+        Callback = function(v) S.movement.tweenSpeed = v end,
+    })
+    moveLeft:AddSlider("FBTPThreshold", {
+        Text = "Snap-To-Glide Threshold",
+        Default = 60,
+        Min = 20,
+        Max = 300,
+        Rounding = 0,
+        Compact = true,
+        Suffix = " studs",
+        Tooltip = "Short hops within this distance use smooth glide; longer travel uses sky-arc routing.",
+        Callback = function(v) S.movement.tpThreshold = v end,
+    })
+
+    local safeRight = playerTab:AddGroupbox({ Side = "Right", Name = "Protection, Server & Webhook", IconName = "shield-alert" })
+    safeRight:AddToggle("FBStaffDetect", {
+        Text = "Staff Detection",
+        Default = true,
+        Callback = function(v) S.safety.staffDetect = v end,
+    })
+    safeRight:AddDropdown("FBStaffAction", {
+        Text = "On Staff Detected",
         Values = { "Notify Only", "Notify + Stop", "Notify + Hop" },
         Default = "Notify + Stop",
         Callback = function(v) S.safety.staffAction = v end,
     })
-    safeLeft:AddToggle("FBPlayerGuard", { Text = "Auto Disable Near Players", Default = true, Callback = function(v) S.safety.playerGuard = v end })
-    safeLeft:AddSlider("FBPlayerGuardDist", { Text = "Safe Disable Radius", Default = 300, Min = 50, Max = 1000, Rounding = 0, Compact = true, Suffix = " studs", Callback = function(v) S.safety.playerGuardDist = v end })
-    safeLeft:AddToggle("FBNearbyRetreat", { Text = "Nearby Player Auto Retreat", Default = false, Callback = function(v) S.safety.nearbyRetreat = v end })
-    safeLeft:AddSlider("FBNearbyRange", { Text = "Retreat Range", Default = 90, Min = 25, Max = 250, Rounding = 0, Compact = true, Suffix = " studs", Callback = function(v) S.safety.nearbyRange = v end })
-    safeLeft:AddToggle("FBAntiAFK", { Text = "Anti-AFK", Default = true, Callback = function(v) S.safety.antiAFK = v end })
 
-    local srvRight = safeTab:AddGroupbox({ Side = "Right", Name = "Server & Webhook", IconName = "server" })
-    srvRight:AddButton("Server Hop", function()
-        library:Notify("Finding open server...", 2)
+    local tglPlrGuard = safeRight:AddToggle("FBPlayerGuard", {
+        Text = "Pause Farming Near Players",
+        Default = true,
+        Tooltip = "Temporarily pauses blatant farming features when another player enters your safe radius, and auto-resumes once clear.",
+        Callback = function(v) S.safety.playerGuard = v end,
+    })
+    local depPlrGuard = safeRight:AddDependencyBox()
+    depPlrGuard:AddSlider("FBPlayerGuardDist", {
+        Text = "Safe Pause Radius",
+        Default = 300,
+        Min = 50,
+        Max = 1000,
+        Rounding = 0,
+        Compact = true,
+        Suffix = " studs",
+        Callback = function(v) S.safety.playerGuardDist = v end,
+    })
+    depPlrGuard:SetupDependencies({ { tglPlrGuard, true } })
+
+    local tglRetreat = safeRight:AddToggle("FBNearbyRetreat", {
+        Text = "Evade Approaching Players",
+        Default = false,
+        Callback = function(v) S.safety.nearbyRetreat = v end,
+    })
+    local depRetreat = safeRight:AddDependencyBox()
+    depRetreat:AddSlider("FBNearbyRange", {
+        Text = "Retreat Trigger Distance",
+        Default = 90,
+        Min = 25,
+        Max = 250,
+        Rounding = 0,
+        Compact = true,
+        Suffix = " studs",
+        Callback = function(v) S.safety.nearbyRange = v end,
+    })
+    depRetreat:SetupDependencies({ { tglRetreat, true } })
+
+    safeRight:AddToggle("FBAntiAFK", {
+        Text = "Anti-AFK",
+        Default = true,
+        Callback = function(v) S.safety.antiAFK = v end,
+    })
+
+    safeRight:AddDivider("Server & Discord Webhook")
+    safeRight:AddButton("Server Hop", function()
+        library:Notify("Searching for open server...", 2)
         task.spawn(function()
             local ok, msg = hopToPublicServer()
             if not ok then library:Notify("Server Hop failed: " .. tostring(msg), 3) end
         end)
     end):AddButton({
-        Text = "Rejoin",
+        Text = "Rejoin Server",
         DoubleClick = true,
         Func = function()
             TeleportService:TeleportToPlaceInstance(game.PlaceId, game.JobId, LocalPlayer)
         end,
     })
-    srvRight:AddDivider("Discord Webhook")
-    srvRight:AddInput("FBWebhookUrl", {
+
+    safeRight:AddInput("FBWebhookUrl", {
         Text = "Webhook URL",
         Placeholder = "https://discord.com/api/webhooks/...",
         ClearTextOnFocus = false,
         Finished = true,
         Callback = function(v) S.safety.webhookUrl = v end,
     })
-    srvRight:AddToggle("FBHookFruits", { Text = "Log World Fruits", Default = true, Callback = function(v) S.safety.webhookFruits = v end })
-    srvRight:AddToggle("FBHookChests", { Text = "Log Mythic Chests", Default = true, Callback = function(v) S.safety.webhookChests = v end })
-    srvRight:AddToggle("FBHookDealer", { Text = "Log Fruit Dealer", Default = true, Callback = function(v) S.safety.webhookDealer = v end })
+    bindMulti(safeRight, "FBWebhookEvents", {
+        Text = "Webhook Notifications",
+        Values = { "World Fruits", "Mythic Chests", "Fruit Dealer" },
+        Default = { "World Fruits", "Mythic Chests", "Fruit Dealer" },
+    }, function(m)
+        S.safety.webhookFruits = m["World Fruits"] == true
+        S.safety.webhookChests = m["Mythic Chests"] == true
+        S.safety.webhookDealer = m["Fruit Dealer"] == true
+    end)
 
     -- ========================================================================
-    -- 11. SETTINGS (CONFIG + THEME + CODES + TELEMETRY)
+    -- 10. SETTINGS (CONFIG + THEME + CODES + ACCOUNT SUMMARY)
     -- ========================================================================
-    local sysBox = settingsTab:AddGroupbox({ Side = "Right", Name = "Theme, Codes & Info", IconName = "palette" })
+    local sysBox = settingsTab:AddGroupbox({ Side = "Right", Name = "Theme, Utilities & Account", IconName = "palette" })
     sysBox:AddDropdown("FBUITheme", {
-        Text = "Theme",
+        Text = "Color Theme",
         Values = UI_THEME_ORDER,
         Default = S.uiPrefs.theme,
         Callback = function(v) applyTheme(v) end,
     })
     local codeInput = ""
     sysBox:AddInput("FBCodeInput", {
-        Text = "Redeem Code",
+        Text = "Promo Code",
         Placeholder = "Enter code...",
         ClearTextOnFocus = false,
         Callback = function(v) codeInput = v end,
@@ -20566,14 +20641,13 @@ local function buildUI()
         for _, v in ipairs(Workspace:GetDescendants()) do
             if v:IsA("ParticleEmitter") or v:IsA("Trail") then v.Enabled = false end
         end
-        library:Notify("Particles disabled", 2.5)
+        library:Notify("World particles disabled", 2.5)
     end)
     sysBox:AddButton({ Text = "Unload Hub", Risky = true, DoubleClick = true, Func = API.Unload })
 
-    sysBox:AddDivider("Live Account")
-    local lblAcct = sysBox:AddLabel("Lv: - | Beli: - | SP: -", true)
-    local lblHaki = sysBox:AddLabel("Buso: - | Ken: - | Conq: -", true)
-    local lblStats = sysBox:AddLabel("Fish: 0 | Parries: 0 | Chests: 0", true)
+    sysBox:AddDivider("Account Overview")
+    local lblAcct = sysBox:AddLabel({ Text = fmtBadge("Account", "-"), DoesWrap = true, Size = 13 })
+    local lblStats = sysBox:AddLabel({ Text = fmtBadge("Session", "0 Parries · 0 Chests · 0 Fish"), DoesWrap = true, Size = 12 })
 
     -- Auto-refresh mob & boss dropdowns silently
     spawnLoop("AutoListRefresh", function()
@@ -20584,6 +20658,7 @@ local function buildUI()
         end)
     end)
 
+    -- Streamlined RichText Telemetry (9 focused badges instead of 25 duplicate labels)
     spawnLoop("LiveTelemetry", function()
         local sd = getServerData()
         local hp = sd.HakiUnlockProgression or {}
@@ -20593,65 +20668,72 @@ local function buildUI()
         local armAdv = hp.Advancement and hp.Advancement.Armament or {}
         local obsAdv = hp.Advancement and hp.Advancement.Observation or {}
         local statusLine = getActiveStatusLine()
-        local hakiText = string.format(
-            "Buso: %s (Adv %d/3) | Ken: %s (Adv %d/3) | Conq: %s",
-            arm.Unlocked and "On" or "Lock", tonumber(armAdv.Clears) or 0,
-            obs.Unlocked and "On" or "Lock", tonumber(obsAdv.Clears) or 0,
-            conq.Unlocked and "On" or "Lock"
-        )
         local ft = S._faction.getTelemetry()
-        local shipTargetHint = (ft.mode == "Marine") and "Pirate Raider / Bandit Junk (+Merit)" or "Marine Patrol (+Bounty)"
-        local shipFacLine = (ft.orderTier > 0)
-            and string.format("[%s] Target: %s | Open: T1-%d", ft.mode, shipTargetHint, ft.orderTier)
-            or string.format("[%s] Orders Locked: %s", ft.mode, tostring(ft.orderLockReason))
+
+        local hakiSummary = string.format(
+            "Buso %s (%d/3) · Ken %s (%d/3) · Conq %s",
+            arm.Unlocked and "On" or "Off", tonumber(armAdv.Clears) or 0,
+            obs.Unlocked and "On" or "Off", tonumber(obsAdv.Clears) or 0,
+            conq.Unlocked and "On" or "Off"
+        )
+
         pcall(function()
-            if S._factionUI.header then S._factionUI.header:SetText(ft.headerLine) end
-            if S._factionUI.prog then S._factionUI.prog:SetText(ft.progressLine) end
-            if S._factionUI.hakiGate then S._factionUI.hakiGate:SetText(ft.hakiGateLine) end
-            if S._factionUI.commStatus then S._factionUI.commStatus:SetText(string.format("Commissions: %s | Claimed: %d", tostring(S.faction.repeatableStatus), tonumber(S.faction.repeatableClaimed) or 0)) end
-            if S._factionUI.instaKillStatus and S._instaKill then
-                S._factionUI.instaKillStatus:SetText(string.format("InstaKill: %s | Owned: %d/%d | Kills: %d", tostring(S._instaKill.status), S._instaKill.ownedNearby or 0, S._instaKill.totalNearby or 0, S._instaKill.kills or 0))
+            if S._factionUI.header then
+                S._factionUI.header:SetText(fmtBadge("Mode", ft.mode, escRich(ft.headerLine)))
             end
-            if S._factionUI.parryStatus and S._parryEngine then
-                S._factionUI.parryStatus:SetText(string.format(
-                    "Last: %s | P:%d (Perf:%d) D:%d (Ev:%d) | DB:%d Cal:%d Proj:%d | %dms",
-                    tostring(S.parry.lastSource or "Idle"),
-                    S.parry.parryCount or 0,
-                    S.parry.perfectParryCount or 0,
-                    S.parry.dodgeCount or 0,
-                    S.parry.perfectEvadeCount or 0,
-                    S._parryEngine.animCount or 0,
-                    S._parryEngine.learnedCount or 0,
-                    S._parryEngine.projDefCount or 0,
-                    S._parryEngine.lastPingMs or 0
+            if S._factionUI.prog then
+                S._factionUI.prog:SetText(escRich(ft.progressLine))
+            end
+            if S._factionUI.commStatus then
+                S._factionUI.commStatus:SetText(fmtBadge("Commissions", S.faction.repeatableStatus, tostring(tonumber(S.faction.repeatableClaimed) or 0) .. " Claimed"))
+            end
+            if S._factionUI.instaKillStatus and S._instaKill then
+                S._factionUI.instaKillStatus:SetText(fmtBadge(
+                    "InstaKill",
+                    tostring(S._instaKill.status),
+                    string.format("%d/%d Owned · %d Kills", S._instaKill.ownedNearby or 0, S._instaKill.totalNearby or 0, S._instaKill.kills or 0)
                 ))
             end
             if S._lockOn and S._lockOn.updateStatus then
                 S._lockOn.updateStatus()
             end
-            lblAutoLive:SetText("[" .. ft.mode .. "] Status: " .. statusLine)
-            lblIslandBoss:SetText(string.format("Island Boss: %s | Kills: %d | Chests: %d", tostring(S.islandBoss.status), S.islandBoss.killed, S.islandBoss.chestsLooted))
-            lblStoryLive:SetText(string.format("Quest: %s | %s | Done: %d", tostring(S.story.currentQuest), tostring(S.story.currentTask), S.story.completedCount or 0))
-            lblQuestLive:SetText(string.format("Story: %s | Outpost: %s", tostring(S.story.status), tostring(S.outpost.status)))
-            lblShipLive:SetText(string.format("Ship: %s | Cycles: %d | Chests: %d", tostring(S.ship.status), S.ship.cycles, S.ship.chestsLooted))
-            if S._factionUI.shipFaction then S._factionUI.shipFaction:SetText(shipFacLine) end
-            lblFishLive:SetText(string.format("Fish: %s | Caught: %d | Angler Lv %s", tostring(S.fish.status), S.fish.caught, tostring(LocalPlayer:GetAttribute("AnglerLevel") or "-")))
-            lblLootLive:SetText(string.format("Loot: %s | Chests: %d | Fruits: %d", tostring(S.world.hopStatus), S.world.chestsLooted, S.world.fruitsCollected))
-            lblDealer:SetText("Stock: " .. tostring(S.world.dealerStatus))
-            lblFruitNotif:SetText(string.format("Notifier: %s | Found: %d", tostring(S.fruitNotifier.status), S.fruitNotifier.detectedCount))
-            lblAcct:SetText(string.format("%s [%s] | Lv %s | Beli %s | SP %s", LocalPlayer.Name, ft.mode, tostring(sd.Level or "-"), tostring(sd.Beli or "-"), tostring(sd.SP or 0)))
-            lblHaki:SetText(hakiText)
-            lblHakiTab:SetText(hakiText)
-            if S._factionUI.hakiGateTab then S._factionUI.hakiGateTab:SetText(ft.hakiGateLine) end
-            lblStats:SetText(string.format("Fish: %d (Angler %s) | Parries: %d | Chests: %d", S.fish.caught, tostring(LocalPlayer:GetAttribute("AnglerLevel") or "-"), S.parry.parryCount, S.world.chestsLooted))
+
+            lblAutoLive:SetText(fmtBadge("Status", statusLine, ft.mode))
+            lblIslandBoss:SetText(fmtBadge("Route", S.islandBoss.status, string.format("%d Kills · %d Chests", S.islandBoss.killed or 0, S.islandBoss.chestsLooted or 0)))
+
+            local qTitle = (S.story.currentQuest and S.story.currentQuest ~= "" and S.story.currentQuest ~= "-") and S.story.currentQuest or (S.outpost.enabled and ("Outpost · " .. tostring(S.outpost.status)) or "Idle")
+            lblStoryLive:SetText(fmtBadge("Quest", qTitle, string.format("%s · %d Done", tostring(S.story.currentTask or "-"), S.story.completedCount or 0)))
+
+            lblShipLive:SetText(fmtBadge("Ship", S.ship.status, string.format("%d Cycles · %d Chests", S.ship.cycles or 0, S.ship.chestsLooted or 0)))
+            lblFishLive:SetText(fmtBadge("Fishing", S.fish.status, string.format("%d Caught · Angler %s", S.fish.caught or 0, tostring(LocalPlayer:GetAttribute("AnglerLevel") or "-"))))
+            lblLootLive:SetText(fmtBadge("Sweep", S.world.hopStatus, string.format("%d Chests · %d Fruits", S.world.chestsLooted or 0, S.world.fruitsCollected or 0)))
+            lblDealer:SetText(fmtBadge("Stock", S.world.dealerStatus))
+            lblFruitNotif:SetText(fmtBadge("Notifier", S.fruitNotifier.status, tostring(S.fruitNotifier.detectedCount or 0) .. " Found"))
+
+            lblHakiTab:SetText(fmtBadge("Mastery", hakiSummary))
+            if S._factionUI.hakiGateTab then
+                S._factionUI.hakiGateTab:SetText(fmtBadge("Gate", ft.hakiGateLine))
+            end
+
+            lblAcct:SetText(fmtBadge(
+                LocalPlayer.Name,
+                "Lv " .. tostring(sd.Level or "-"),
+                string.format("%s · Beli %s · SP %s", ft.mode, tostring(sd.Beli or "-"), tostring(sd.SP or 0))
+            ))
+            lblStats:SetText(fmtBadge(
+                "Session",
+                string.format("%d Parries", S.parry.parryCount or 0),
+                string.format("%d Chests · %d Fish", S.world.chestsLooted or 0, S.fish.caught or 0)
+            ))
+
             if window.ReportScriptHeartbeat then
-                window:ReportScriptHeartbeat(statusLine ~= "Idle" and statusLine or ("Ready [" .. ft.mode .. "]"))
+                window:ReportScriptHeartbeat(statusLine ~= "Idle" and statusLine or ("Ready · " .. ft.mode))
             end
             if window.SetFooterRight then
                 local statsSvc = game:GetService("Stats")
                 local pingItem = statsSvc and statsSvc.Network and statsSvc.Network.ServerStatsItem and statsSvc.Network.ServerStatsItem["Data Ping"]
                 local ping = pingItem and math.floor(pingItem:GetValue()) or 0
-                window:SetFooterRight(string.format("[%s]  v%s  %d ms", ft.mode, S.version, ping))
+                window:SetFooterRight(string.format("%s · v%s · %d ms", ft.mode, S.version, ping))
             end
         end)
         task.wait(1.0)
@@ -20706,7 +20788,7 @@ local function buildUI()
     if not library.Toggled and type(window.Toggle) == "function" then
         pcall(window.Toggle, window, true)
     end
-    library:Notify("Beverly Hub v" .. S.version .. " loaded!", 3.5)
+    library:Notify("Beverly Hub v" .. S.version .. " loaded", 3.5)
     return true
 end
 

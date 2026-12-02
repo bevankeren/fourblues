@@ -162,3 +162,29 @@ Disinkronkan lewat `SyncData` dan `QuestEvent`:
 - **Akun:** `GaringKriuks` (`Raissa D. Figarland`) — `Level: 3 / 120`, `Exp: 84`, `Beli: 2125`, `SP: 12`, `Race: Human`, `Faction: Pirate`, `BodyTrait: Gigantism`, `Subclass: Chef`, `WalkSpeed: 16`, `JumpHeight: 7.2`, `HP: 149.34 / 153`.
 - **Quest Aktif:** `Chiyo's Missing Husband` (`Tail the map-maker`, target `Workspace.Entities.GoaThugBoss_0.101`, `QuestPrivateOwnerId: 480088253`, HP `156.58 / 168`) & `Bounty Tier: Wanted Rookie`. Selesai: `A Guiding Hand`.
 - **World Snapshot:** `Workspace.Entities` (`26` entity), `Workspace.Markers` (`6` marker: 5 Territory + 1 Quest), `Workspace.WorldFruits` (`0`), `Workspace.HarbourBoards` (`1`: `HuntOrderBoard`), `Workspace.Missions` (`0`).
+
+---
+
+## 6. Arsitektur Modular Beverly Hub (`src/` → `main.lua`)
+
+Mulai **v2.3.0**, source code dipecah ke dalam modul terurut di folder `src/` agar mudah dirawat tanpa mengorbankan kompatibilitas *single-file loader* (`loadstring(game:HttpGet(...))()`):
+
+| Modul | Isi Utama |
+| --- | --- |
+| `src/01_core_state.lua` | Header epoch, services, global state `S`, `safePcall` diagnostics, palet tema, Smooth Glide Engine, entity/quest helpers. |
+| `src/02_faction_combat.lua` | Dual Faction Engine (Pirate & Marine) + Unified Combat, Auto Farm, Boss & InstaKill Engine. |
+| `src/03_parry_anim_db.lua` | State Parry Engine, kalibrasi empiris (`parry_cal_v10.json`), dan database statis AnimID (Parts 1–4). |
+| `src/04_parry_runtime.lua` | Geometry Engine (`GroundTelegraph`), Dynamic Dash-Intercept, Multi-Attacker Sorting, `SkillEffects` & `Projectiles` hooks, 3D Hitbox Visualizer & Parry HUD. |
+| `src/05_lockon_haki.lua` | Lock-On & Target Aim (`F4` / `Y`), Auto Haki/Stats, dan Auto Conqueror Mob Farm v3. |
+| `src/06_story_missions.lua` | Auto Main Story v2 (semua arc + 7 minigame), Mission Queue, dan Reach-Location listener. |
+| `src/07_world_ship_boss.lua` | Stealth Chest/Fruit Island-Hop, Outpost Capture, Auto Ship Hunt, dan Auto Island Boss. |
+| `src/08_player_esp_fish.lua` | Mobility/Survival mods, Proximity Auto-Pause Guard, Drawing ESP, Auto Fishing, Observation Trial & Auto Emission. |
+| `src/09_huds_unload.lua` | Server Hop, Discord Webhook, Devil Fruit Notifier, Player Radar UI, Haki Trial HUD, dan `Unload` handler. |
+| `src/10_ui_builder.lua` | BeverlyLIB v2.3.0 UI Builder (10 tab fokus, Multi-Select Dropdowns, `AddDependencyBox` progressive disclosure, RichText status). |
+
+### Cara Build `main.lua`
+Setiap selesai mengedit file di dalam `src/`, jalankan bundler:
+```powershell
+powershell -ExecutionPolicy Bypass -File .\build.ps1
+```
+Script `build.ps1` akan menggabungkan seluruh `src/*.lua`, memverifikasi keseimbangan blok sintaks Luau (`function`/`do`/`if`/`repeat` vs `end`/`until`), dan menghasilkan file tunggal `main.lua` siap eksekusi di root repo.
