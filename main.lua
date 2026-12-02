@@ -300,7 +300,7 @@ local S = {
         reactionDelayMs = 35,
         m1WindupMs = 360,
         critWindupMs = 420,
-        leadMs = 65,
+        leadMs = 38,
         holdMs = 130,
         autoQTE = false,
         parryCount = 0,
@@ -2696,6 +2696,7 @@ do
             lastDefendCtx = nil,
             parryWindowStartedAt = 0,
             parryWindowActive = false,
+            windowCoveredUntil = 0,
             blockToken = 0,
             lastEvadeStepAt = 0,
             nextPendingId = 0,
@@ -2734,7 +2735,7 @@ do
         }
         S._parryEngine = PE
 
-        local CAL_PATH = "BeverlyHub/FourBlues/parry_cal_v5.json"
+        local CAL_PATH = "BeverlyHub/FourBlues/parry_cal_v10.json"
         local MAX_LOGS = 200
 
         local function extractAnimId(raw)
@@ -2956,7 +2957,7 @@ do
             if not entry or type(newFrac) ~= "number" then return end
             newFrac = math.clamp(newFrac, 0.14, 0.88)
             if entry.precision and type(entry.hitFrac) == "number" then
-                newFrac = math.clamp(newFrac, math.max(0.14, entry.hitFrac - 0.14), math.min(0.88, entry.hitFrac + 0.14))
+                newFrac = math.clamp(newFrac, math.max(0.14, entry.hitFrac - 0.08), math.min(0.88, entry.hitFrac + 0.14))
             end
             if PE.learned[idStr] == nil then
                 PE.learnedCount = PE.learnedCount + 1
@@ -3297,11 +3298,11 @@ do
 -- Part 1: All 20 Combat Styles (M1 / Crit / Sprint / Lunge) (123 AnimIDs)
             local function registerOverridesPart1()
                 local tbl = {
-                    ["127854907223516"] = { name = "Katana:Attack1", kind = "M1", hitFrac = 0.565, fallbackSec = 0.39, range = 9.2, width = 6.6, lunge = 1.6, aoe = false, action = "Block", isSkill = false, precision = true },
-                    ["135412657447927"] = { name = "Katana:Attack2", kind = "M1", hitFrac = 0.620, fallbackSec = 0.41, range = 9.2, width = 6.6, lunge = 1.6, aoe = false, action = "Block", isSkill = false, precision = true },
-                    ["93503495277569"] = { name = "Katana:Attack3", kind = "M1", hitFrac = 0.545, fallbackSec = 0.37, range = 9.2, width = 6.6, lunge = 1.6, aoe = false, action = "Block", isSkill = false, precision = true },
-                    ["77826698064342"] = { name = "Katana:Attack4", kind = "M1", hitFrac = 0.635, fallbackSec = 0.44, range = 9.8, width = 7.0, lunge = 2.2, aoe = false, action = "Block", isSkill = false, precision = true },
-                    ["17421480880"] = { name = "Katana:CriticalAttack", kind = "Crit", hitFrac = 0.52, fallbackSec = 0.46, range = 14.5, width = 9.5, lunge = 5.5, isDashMove = true, aoe = true, action = "Block", isSkill = false, precision = true },
+                    ["127854907223516"] = { name = "Katana:Attack1", kind = "M1", hitFrac = 0.565, fallbackSec = 0.39, range = 9.8, width = 7.1, lunge = 1.6, aoe = false, action = "Block", isSkill = false, precision = true },
+                    ["135412657447927"] = { name = "Katana:Attack2", kind = "M1", hitFrac = 0.620, fallbackSec = 0.41, range = 9.8, width = 7.1, lunge = 1.6, aoe = false, action = "Block", isSkill = false, precision = true },
+                    ["93503495277569"] = { name = "Katana:Attack3", kind = "M1", hitFrac = 0.545, fallbackSec = 0.37, range = 9.8, width = 7.1, lunge = 1.6, aoe = false, action = "Block", isSkill = false, precision = true },
+                    ["77826698064342"] = { name = "Katana:Attack4", kind = "M1", hitFrac = 0.635, fallbackSec = 0.44, range = 10.5, width = 7.5, lunge = 2.2, aoe = false, action = "Block", isSkill = false, precision = true },
+                    ["17421480880"] = { name = "Katana:CriticalAttack", kind = "Crit", hitFrac = 0.52, fallbackSec = 0.46, range = 14.5, width = 9.5, lunge = 5.0, contactRange = 7.5, dashSpeed = 70, isDashMove = true, aoe = true, action = "Block", isSkill = false, precision = true },
                     ["70427766241095"] = { name = "Sword:SprintAttack(Katana/Cutlass/Nodachi)", kind = "Crit", hitFrac = 0.44, fallbackSec = 0.38, range = 14.5, width = 8.4, lunge = 6.5, isDashMove = true, aoe = false, action = "Block", isSkill = false, precision = true },
                     ["111276932224937"] = { name = "Cutlass:Attack1", kind = "M1", hitFrac = 0.56, fallbackSec = 0.38, range = 9.2, width = 6.6, lunge = 1.6, aoe = false, action = "Block", isSkill = false, precision = true },
                     ["100538454460051"] = { name = "Cutlass:Attack2", kind = "M1", hitFrac = 0.58, fallbackSec = 0.39, range = 9.2, width = 6.6, lunge = 1.6, aoe = false, action = "Block", isSkill = false, precision = true },
@@ -3317,8 +3318,8 @@ do
                     ["99704814914650"] = { name = "Three Sword:Attack2", kind = "M1", hitFrac = 0.57, fallbackSec = 0.39, range = 10.0, width = 7.4, lunge = 1.8, aoe = false, action = "Block", isSkill = false, precision = true },
                     ["90012949968741"] = { name = "Three Sword:Attack3", kind = "M1", hitFrac = 0.56, fallbackSec = 0.38, range = 10.2, width = 7.6, lunge = 1.8, aoe = false, action = "Block", isSkill = false, precision = true },
                     ["75572336472295"] = { name = "Three Sword:Attack4", kind = "M1", hitFrac = 0.61, fallbackSec = 0.43, range = 10.8, width = 7.8, lunge = 2.4, aoe = false, action = "Block", isSkill = false, precision = true },
-                    ["82101921523289"] = { name = "Three Sword:CriticalAttack", kind = "Crit", hitFrac = 0.52, fallbackSec = 0.46, range = 14.0, width = 8.8, lunge = 5.5, isDashMove = true, aoe = false, action = "Block", isSkill = false, precision = true },
-                    ["123516692336026"] = { name = "Three Sword:SprintAttack", kind = "Crit", hitFrac = 0.44, fallbackSec = 0.39, range = 14.5, width = 8.6, lunge = 6.5, isDashMove = true, aoe = false, action = "Block", isSkill = false, precision = true },
+                    ["82101921523289"] = { name = "Three Sword:CriticalAttack", kind = "Crit", hitFrac = 0.52, fallbackSec = 0.46, range = 13.5, width = 8.4, lunge = 5.0, contactRange = 7.5, dashSpeed = 75, isDashMove = true, aoe = false, action = "Block", isSkill = false, precision = true },
+                    ["123516692336026"] = { name = "Three Sword:SprintAttack", kind = "Crit", hitFrac = 0.44, fallbackSec = 0.39, range = 14.0, width = 8.0, lunge = 6.0, contactRange = 7.5, dashSpeed = 85, isDashMove = true, aoe = false, action = "Block", isSkill = false, precision = true },
                     ["115481481576087"] = { name = "Nodachi:Attack1", kind = "M1", hitFrac = 0.58, fallbackSec = 0.42, range = 11.4, width = 7.8, lunge = 2.0, aoe = false, action = "Block", isSkill = false, precision = true },
                     ["85596644855260"] = { name = "Nodachi:Attack2", kind = "M1", hitFrac = 0.59, fallbackSec = 0.43, range = 11.4, width = 7.8, lunge = 2.0, aoe = false, action = "Block", isSkill = false, precision = true },
                     ["97642928033946"] = { name = "Nodachi:Attack3", kind = "M1", hitFrac = 0.58, fallbackSec = 0.42, range = 11.4, width = 7.8, lunge = 2.0, aoe = false, action = "Block", isSkill = false, precision = true },
@@ -3328,8 +3329,8 @@ do
                     ["87024872996374"] = { name = "Bisento:Attack2", kind = "M1", hitFrac = 0.59, fallbackSec = 0.43, range = 11.5, width = 7.8, lunge = 2.0, aoe = false, action = "Block", isSkill = false, precision = true },
                     ["129580198231315"] = { name = "Bisento:Attack3", kind = "M1", hitFrac = 0.58, fallbackSec = 0.42, range = 11.5, width = 7.8, lunge = 2.0, aoe = false, action = "Block", isSkill = false, precision = true },
                     ["92415013257933"] = { name = "Bisento:Attack4", kind = "M1", hitFrac = 0.62, fallbackSec = 0.46, range = 12.2, width = 8.2, lunge = 2.6, aoe = false, action = "Block", isSkill = false, precision = true },
-                    ["129411465565813"] = { name = "Bisento:CriticalAttack", kind = "Crit", hitFrac = 0.56, fallbackSec = 0.50, range = 15.0, width = 9.5, lunge = 4.5, isDashMove = true, aoe = false, action = "Block", isSkill = false, precision = true },
-                    ["105260385862326"] = { name = "Bisento:SprintAttack", kind = "Crit", hitFrac = 0.46, fallbackSec = 0.42, range = 15.5, width = 7.4, lunge = 6.5, isDashMove = true, aoe = false, action = "Block", isSkill = false, precision = true },
+                    ["129411465565813"] = { name = "Bisento:CriticalAttack", kind = "Crit", hitFrac = 0.56, fallbackSec = 0.50, range = 14.5, width = 9.0, lunge = 4.5, contactRange = 8.5, dashSpeed = 75, isDashMove = true, aoe = false, action = "Block", isSkill = false, precision = true },
+                    ["105260385862326"] = { name = "Bisento:SprintAttack", kind = "Crit", hitFrac = 0.46, fallbackSec = 0.42, range = 15.0, width = 7.0, lunge = 6.5, contactRange = 8.5, dashSpeed = 85, isDashMove = true, aoe = false, action = "Block", isSkill = false, precision = true },
                     ["17568859953"] = { name = "Spear:Attack1", kind = "M1", hitFrac = 0.57, fallbackSec = 0.41, range = 11.5, width = 7.0, lunge = 2.0, aoe = false, action = "Block", isSkill = false, precision = true },
                     ["17568861645"] = { name = "Spear:Attack2", kind = "M1", hitFrac = 0.58, fallbackSec = 0.41, range = 11.5, width = 7.0, lunge = 2.0, aoe = false, action = "Block", isSkill = false, precision = true },
                     ["17568862831"] = { name = "Spear:Attack3", kind = "M1", hitFrac = 0.57, fallbackSec = 0.41, range = 11.5, width = 7.0, lunge = 2.0, aoe = false, action = "Block", isSkill = false, precision = true },
@@ -3348,10 +3349,10 @@ do
                     ["92623099842909"] = { name = "Black Leg:Attack2", kind = "M1", hitFrac = 0.55, fallbackSec = 0.37, range = 9.0, width = 6.6, lunge = 1.6, aoe = false, action = "Block", isSkill = false, precision = true },
                     ["96970696236282"] = { name = "Black Leg:Attack3", kind = "M1", hitFrac = 0.54, fallbackSec = 0.36, range = 9.2, width = 6.8, lunge = 1.8, aoe = false, action = "Block", isSkill = false, precision = true },
                     ["116093833165557"] = { name = "Black Leg:Attack4", kind = "M1", hitFrac = 0.59, fallbackSec = 0.40, range = 9.8, width = 7.0, lunge = 2.2, aoe = false, action = "Block", isSkill = false, precision = true },
-                    ["97899876637184"] = { name = "Black Leg:Attack4Air", kind = "M1", hitFrac = 0.44, fallbackSec = 0.35, range = 12.0, width = 7.8, lunge = 3.5, aoe = false, action = "Block", isSkill = false, precision = true },
-                    ["17464974947"] = { name = "Black Leg:CriticalAttack", kind = "Crit", hitFrac = 0.36, fallbackSec = 0.34, range = 14.0, width = 8.2, lunge = 6.0, isDashMove = true, aoe = false, action = "Block", isSkill = false, precision = true },
-                    ["103862437765188"] = { name = "Black Leg:SprintAttack", kind = "Crit", hitFrac = 0.38, fallbackSec = 0.34, range = 15.0, width = 8.2, lunge = 7.5, isDashMove = true, multiHits = 3, multiInterval = 0.19, multiIntervals = { 0.16, 0.367 }, aoe = false, action = "Block", isSkill = false, precision = true },
-                    ["117759319045682"] = { name = "Black Leg:SprintAttackAir", kind = "Crit", hitFrac = 0.38, fallbackSec = 0.34, range = 15.0, width = 8.5, lunge = 7.5, isDashMove = true, aoe = false, action = "Block", isSkill = false, precision = true },
+                    ["97899876637184"] = { name = "Black Leg:Attack4Air", kind = "M1", hitFrac = 0.44, fallbackSec = 0.35, range = 11.0, width = 7.2, lunge = 3.0, aoe = false, action = "Block", isSkill = false, precision = true },
+                    ["17464974947"] = { name = "Black Leg:CriticalAttack", kind = "Crit", hitFrac = 0.36, fallbackSec = 0.34, range = 13.5, width = 7.4, lunge = 5.5, contactRange = 7.0, dashSpeed = 75, isDashMove = true, aoe = false, action = "Block", isSkill = false, precision = true },
+                    ["103862437765188"] = { name = "Black Leg:SprintAttack", kind = "Crit", hitFrac = 0.38, fallbackSec = 0.34, range = 14.5, width = 7.4, lunge = 7.0, contactRange = 7.5, dashSpeed = 80, isDashMove = true, multiHits = 3, multiInterval = 0.19, multiIntervals = { 0.16, 0.367 }, aoe = false, action = "Block", isSkill = false, precision = true },
+                    ["117759319045682"] = { name = "Black Leg:SprintAttackAir", kind = "Crit", hitFrac = 0.38, fallbackSec = 0.34, range = 14.0, width = 7.6, lunge = 6.5, contactRange = 7.5, dashSpeed = 80, isDashMove = true, aoe = false, action = "Block", isSkill = false, precision = true },
                     ["17432124783"] = { name = "Boxing/Auxerre:Attack1", kind = "M1", hitFrac = 0.54, fallbackSec = 0.36, range = 8.8, width = 6.4, lunge = 1.6, aoe = false, action = "Block", isSkill = false, precision = true },
                     ["17432125941"] = { name = "Boxing/Auxerre:Attack2", kind = "M1", hitFrac = 0.55, fallbackSec = 0.36, range = 8.8, width = 6.4, lunge = 1.6, aoe = false, action = "Block", isSkill = false, precision = true },
                     ["17432126992"] = { name = "Boxing/Auxerre:Attack3", kind = "M1", hitFrac = 0.54, fallbackSec = 0.36, range = 8.8, width = 6.4, lunge = 1.6, aoe = false, action = "Block", isSkill = false, precision = true },
@@ -3366,10 +3367,10 @@ do
                     ["17539489298"] = { name = "Brawler:Attack5", kind = "M1", hitFrac = 0.61, fallbackSec = 0.44, range = 10.2, width = 7.4, lunge = 2.4, aoe = false, action = "Block", isSkill = false, precision = true },
                     ["17653120994"] = { name = "Brawler:CriticalAttack", kind = "Crit", hitFrac = 0.60, fallbackSec = 0.58, range = 14.0, width = 12.0, lunge = 2.5, isDashMove = false, aoe = true, action = "Block", isSkill = false, precision = true },
                     ["17539497837"] = { name = "Brawler:SprintAttack", kind = "Crit", hitFrac = 0.46, fallbackSec = 0.40, range = 13.0, width = 7.6, lunge = 6.0, isDashMove = true, aoe = false, action = "Block", isSkill = false, precision = true },
-                    ["117635798375817"] = { name = "Fist:Attack1", kind = "M1", hitFrac = 0.55, fallbackSec = 0.37, range = 8.8, width = 6.4, lunge = 1.5, aoe = false, action = "Block", isSkill = false, precision = true },
-                    ["93715070604862"] = { name = "Fist:Attack2", kind = "M1", hitFrac = 0.56, fallbackSec = 0.37, range = 8.8, width = 6.4, lunge = 1.5, aoe = false, action = "Block", isSkill = false, precision = true },
-                    ["114975584790284"] = { name = "Fist:Attack3", kind = "M1", hitFrac = 0.55, fallbackSec = 0.37, range = 8.8, width = 6.4, lunge = 1.5, aoe = false, action = "Block", isSkill = false, precision = true },
-                    ["103283233578171"] = { name = "Fist:Attack4", kind = "M1", hitFrac = 0.59, fallbackSec = 0.40, range = 9.4, width = 6.8, lunge = 2.0, aoe = false, action = "Block", isSkill = false, precision = true },
+                    ["117635798375817"] = { name = "Fist:Attack1", kind = "M1", hitFrac = 0.38, fallbackSec = 0.33, range = 8.8, width = 6.4, lunge = 1.5, aoe = false, action = "Block", isSkill = false, precision = true },
+                    ["93715070604862"] = { name = "Fist:Attack2", kind = "M1", hitFrac = 0.39, fallbackSec = 0.33, range = 8.8, width = 6.4, lunge = 1.5, aoe = false, action = "Block", isSkill = false, precision = true },
+                    ["114975584790284"] = { name = "Fist:Attack3", kind = "M1", hitFrac = 0.40, fallbackSec = 0.33, range = 8.8, width = 6.4, lunge = 1.5, aoe = false, action = "Block", isSkill = false, precision = true },
+                    ["103283233578171"] = { name = "Fist:Attack4", kind = "M1", hitFrac = 0.43, fallbackSec = 0.35, range = 9.4, width = 6.8, lunge = 2.0, aoe = false, action = "Block", isSkill = false, precision = true },
                     ["17313240313"] = { name = "Fist/FishmanKarate:CriticalAttack", kind = "Crit", hitFrac = 0.50, fallbackSec = 0.44, range = 12.5, width = 7.6, lunge = 5.0, isDashMove = true, aoe = false, action = "Block", isSkill = false, precision = true },
                     ["96300062607986"] = { name = "Fist:SprintAttack", kind = "Crit", hitFrac = 0.45, fallbackSec = 0.38, range = 12.5, width = 7.2, lunge = 5.5, isDashMove = true, aoe = false, action = "Block", isSkill = false, precision = true },
                     ["17553603262"] = { name = "Fishman Karate:Attack1", kind = "M1", hitFrac = 0.55, fallbackSec = 0.37, range = 9.0, width = 6.8, lunge = 1.6, aoe = false, action = "Block", isSkill = false, precision = true },
@@ -3427,36 +3428,36 @@ do
             -- Part 2: Swords, Guns, Martial Arts, Haki & Core (102 AnimIDs)
             local function registerOverridesPart2()
                 local tbl = {
-                    ["123024904142806"] = { name = "1SS:36 Pound Phoenix", kind = "Skill", hitFrac = 0.52, fallbackSec = 0.46, range = 40.0, width = 11.5, lunge = 3.0, projVel = 150, multiHits = 3, multiInterval = 0.15, aoe = false, action = "Block", isSkill = true, isProjCast = true, precision = true },
-                    ["112696268381822"] = { name = "1SS:Bird Dance", kind = "Skill", hitFrac = 0.49, fallbackSec = 0.42, range = 54.0, width = 16.5, lunge = 14.0, projVel = 160, isDashMove = true, aoe = false, action = "Block", isSkill = true, isProjCast = true, precision = true },
-                    ["126137788013186"] = { name = "1SS:Flying Dragon Blaze", kind = "Skill", hitFrac = 0.48, fallbackSec = 0.46, range = 18.0, width = 10.5, lunge = 6.0, projVel = 150, isChargeSkill = true, deferToProjWhenCharged = true, aoe = false, action = "Block", isSkill = true, isProjCast = true, precision = true },
-                    ["79608482598047"] = { name = "1SS:Lion Song", kind = "Skill", hitFrac = 0.24, fallbackSec = 0.46, range = 46.0, width = 13.0, lunge = 22.0, isDashMove = true, isChargeSkill = true, multiHits = 2, multiInterval = 0.38, aoe = false, action = "Block", isSkill = true, precision = true },
-                    ["115007418008557"] = { name = "1SS:Lion Song Finisher", kind = "Skill", hitFrac = 0.28, fallbackSec = 0.46, range = 46.0, width = 13.0, lunge = 22.0, isDashMove = true, isChargeSkill = true, aoe = false, action = "Block", isSkill = true, precision = true },
+                    ["123024904142806"] = { name = "1SS:36 Pound Phoenix", kind = "Skill", hitFrac = 0.52, fallbackSec = 0.46, range = 40.0, width = 10.8, lunge = 3.0, projVel = 150, multiHits = 3, multiInterval = 0.15, aoe = false, action = "Block", isSkill = true, isProjCast = true, precision = true },
+                    ["112696268381822"] = { name = "1SS:Bird Dance", kind = "Skill", hitFrac = 0.49, fallbackSec = 0.42, range = 19.0, width = 10.0, lunge = 13.0, contactRange = 8.5, dashSpeed = 90, isDashMove = true, aoe = false, action = "Block", isSkill = true, precision = true },
+                    ["126137788013186"] = { name = "1SS:Flying Dragon Blaze", kind = "Skill", hitFrac = 0.48, fallbackSec = 0.46, range = 18.0, width = 8.8, lunge = 6.0, projVel = 150, isChargeSkill = true, chargeReleaseDelay = 0.12, deferToProjWhenCharged = true, aoe = false, action = "Block", isSkill = true, isProjCast = true, precision = true },
+                    ["79608482598047"] = { name = "1SS:Lion Song", kind = "Skill", hitFrac = 0.24, fallbackSec = 0.46, range = 42.0, width = 7.2, lunge = 22.0, contactRange = 8.0, dashSpeed = 160, isDashMove = true, isChargeSkill = true, chargeReleaseDelay = 0.12, multiHits = 1, multiInterval = 0, aoe = false, action = "Block", isSkill = true, precision = true },
+                    ["115007418008557"] = { name = "1SS:Lion Song Finisher", kind = "Skill", hitFrac = 0.28, fallbackSec = 0.46, range = 42.0, width = 7.2, lunge = 22.0, contactRange = 8.0, dashSpeed = 160, isDashMove = true, isChargeSkill = true, chargeReleaseDelay = 0.12, multiHits = 1, multiInterval = 0, aoe = false, action = "Block", isSkill = true, precision = true },
                     ["132149039350688"] = { name = "2SS:Mixed Bumaki", kind = "Skill", hitFrac = 0.48, fallbackSec = 0.55, range = 16.0, width = 12.0, lunge = 3.0, projVel = 25, aoe = true, action = "Dodge", isSkill = true, isProjCast = true, precision = true },
                     ["94393743749422"] = { name = "2SS:Paradise Totsuka", kind = "Skill", hitFrac = 0.56, fallbackSec = 0.48, range = 28.0, width = 9.5, lunge = 14.0, isDashMove = true, aoe = false, action = "Block", isSkill = true, precision = true },
                     ["77697259534644"] = { name = "2SS:Paradise Waterfall", kind = "Skill", hitFrac = 0.45, fallbackSec = 0.42, range = 26.0, width = 9.5, lunge = 14.0, isDashMove = true, aoe = false, action = "Block", isSkill = true, precision = true },
                     ["122712660556974"] = { name = "2SS:Paradise Waterfall ParryDash", kind = "Skill", hitFrac = 0.34, fallbackSec = 0.28, range = 26.0, width = 9.5, lunge = 14.0, isDashMove = true, aoe = false, action = "Block", isSkill = true, precision = true },
                     ["101642749377462"] = { name = "2SS:Shimi Daikon", kind = "Skill", hitFrac = 0.40, fallbackSec = 0.34, range = 17.5, width = 10.5, lunge = 5.5, projVel = 100, aoe = false, action = "Block", isSkill = true, isProjCast = true, precision = true },
-                    ["106628875534410"] = { name = "3SS:Atonement 1", kind = "Skill", hitFrac = 0.26, fallbackSec = 0.28, range = 15.0, width = 10.0, lunge = 6.0, isDashMove = true, multiHits = 3, multiInterval = 0.18, aoe = true, action = "Block", isSkill = true, precision = true },
-                    ["107119971857410"] = { name = "3SS:Atonement 2", kind = "Skill", hitFrac = 0.44, fallbackSec = 0.36, range = 16.0, width = 10.5, lunge = 6.0, isDashMove = false, multiHits = 1, multiInterval = 0, aoe = true, action = "Block", isSkill = true, precision = true },
-                    ["127170936799349"] = { name = "3SS:Atonement Full", kind = "Skill", hitFrac = 0.22, fallbackSec = 0.26, range = 16.0, width = 10.5, lunge = 6.5, isDashMove = true, multiHits = 4, multiInterval = 0.20, aoe = true, action = "Block", isSkill = true, precision = true },
-                    ["130171326921408"] = { name = "3SS:Hell Splitter", kind = "Skill", hitFrac = 0.32, fallbackSec = 0.36, range = 34.0, width = 10.0, lunge = 20.0, isDashMove = true, isChargeSkill = true, aoe = false, action = "Block", isSkill = true, precision = true },
-                    ["80850379792202"] = { name = "3SS:One Thousand Worlds 1", kind = "Skill", hitFrac = 0.55, fallbackSec = 0.55, range = 36.0, width = 11.0, lunge = 22.0, isDashMove = true, isChargeSkill = true, multiHits = 1, multiInterval = 0, aoe = false, action = "Block", isSkill = true, precision = true },
-                    ["104515021928159"] = { name = "3SS:One Thousand Worlds 2", kind = "Skill", hitFrac = 0.24, fallbackSec = 0.22, range = 36.0, width = 11.0, lunge = 22.0, isDashMove = true, isChargeSkill = true, multiHits = 1, multiInterval = 0, aoe = false, action = "Block", isSkill = true, precision = true },
-                    ["120102473741129"] = { name = "3SS:One Thousand Worlds Midair", kind = "Skill", hitFrac = 0.30, fallbackSec = 0.30, range = 34.0, width = 11.0, lunge = 20.0, isDashMove = true, isChargeSkill = true, multiHits = 1, multiInterval = 0, aoe = false, action = "Block", isSkill = true, precision = true },
-                    ["114177138218153"] = { name = "3SS:Purgatory Six Paths", kind = "Skill", hitFrac = 0.52, fallbackSec = 0.58, range = 30.0, width = 12.0, lunge = 14.0, isDashMove = true, aoe = false, action = "Block", isSkill = true, precision = true },
-                    ["88942012466227"] = { name = "Spearwing:Nimbus", kind = "Skill", hitFrac = 0.34, fallbackSec = 0.30, range = 15.0, width = 11.0, lunge = 5.0, aoe = true, action = "Block", isSkill = true, precision = true },
-                    ["131707483646967"] = { name = "Spearwing:DashNimbus", kind = "Skill", hitFrac = 0.36, fallbackSec = 0.32, range = 22.0, width = 10.5, lunge = 12.0, isDashMove = true, aoe = false, action = "Block", isSkill = true, precision = true },
-                    ["88898175327004"] = { name = "Spearwing:Jetstream", kind = "Skill", hitFrac = 0.36, fallbackSec = 0.34, range = 28.0, width = 9.0, lunge = 16.0, isDashMove = true, aoe = false, action = "Block", isSkill = true, precision = true },
-                    ["119546248065692"] = { name = "Spearwing:JetstreamAir", kind = "Skill", hitFrac = 0.34, fallbackSec = 0.32, range = 36.0, width = 9.5, lunge = 18.0, isDashMove = true, aoe = false, action = "Block", isSkill = true, precision = true },
-                    ["91975083640059"] = { name = "Spearwing:Whirlwind1", kind = "Skill", hitFrac = 0.32, fallbackSec = 0.28, range = 15.5, width = 11.0, lunge = 5.0, multiHits = 1, multiInterval = 0, aoe = true, action = "Block", isSkill = true, precision = true },
-                    ["100841796078299"] = { name = "Spearwing:Whirlwind2", kind = "Skill", hitFrac = 0.26, fallbackSec = 0.26, range = 16.0, width = 11.5, lunge = 6.0, multiHits = 2, multiInterval = 0.16, aoe = true, action = "Block", isSkill = true, precision = true },
-                    ["111123460110530"] = { name = "Spearwing:Whirlwind3", kind = "Skill", hitFrac = 0.22, fallbackSec = 0.24, range = 16.5, width = 12.0, lunge = 7.0, multiHits = 3, multiInterval = 0.15, aoe = true, action = "Block", isSkill = true, precision = true },
-                    ["103638251311226"] = { name = "Spearwing:Whirlwind4", kind = "Skill", hitFrac = 0.20, fallbackSec = 0.24, range = 17.0, width = 12.5, lunge = 8.0, multiHits = 4, multiInterval = 0.14, aoe = true, action = "Block", isSkill = true, precision = true },
-                    ["112636302413314"] = { name = "Spearwing:WhirlwindAir1", kind = "Skill", hitFrac = 0.34, fallbackSec = 0.28, range = 17.5, width = 14.0, lunge = 8.0, isDashMove = true, multiHits = 1, multiInterval = 0, aoe = true, action = "Block", isSkill = true, precision = true },
-                    ["134862620945090"] = { name = "Spearwing:WhirlwindAir2", kind = "Skill", hitFrac = 0.26, fallbackSec = 0.26, range = 18.0, width = 14.5, lunge = 9.0, isDashMove = true, multiHits = 2, multiInterval = 0.12, aoe = true, action = "Block", isSkill = true, precision = true },
-                    ["83443038671839"] = { name = "Spearwing:WhirlwindAir3", kind = "Skill", hitFrac = 0.22, fallbackSec = 0.25, range = 18.5, width = 14.5, lunge = 10.0, isDashMove = true, multiHits = 3, multiInterval = 0.12, aoe = true, action = "Block", isSkill = true, precision = true },
-                    ["111281382539755"] = { name = "Spearwing:WhirlwindAir4", kind = "Skill", hitFrac = 0.20, fallbackSec = 0.24, range = 19.0, width = 15.0, lunge = 11.0, isDashMove = true, multiHits = 4, multiInterval = 0.12, aoe = true, action = "Block", isSkill = true, precision = true },
+                    ["106628875534410"] = { name = "3SS:Atonement 1", kind = "Skill", hitFrac = 0.26, fallbackSec = 0.28, range = 11.5, width = 10.0, lunge = 4.0, contactRange = 7.5, dashSpeed = 65, isDashMove = true, multiHits = 3, multiInterval = 0.18, aoe = true, action = "Block", isSkill = true, precision = true },
+                    ["107119971857410"] = { name = "3SS:Atonement 2", kind = "Skill", hitFrac = 0.44, fallbackSec = 0.36, range = 11.5, width = 10.0, lunge = 3.0, isDashMove = false, multiHits = 1, multiInterval = 0, aoe = true, action = "Block", isSkill = true, precision = true },
+                    ["127170936799349"] = { name = "3SS:Atonement Full", kind = "Skill", hitFrac = 0.22, fallbackSec = 0.26, range = 12.0, width = 10.5, lunge = 4.5, contactRange = 7.5, dashSpeed = 65, isDashMove = true, multiHits = 4, multiInterval = 0.20, aoe = true, action = "Block", isSkill = true, precision = true },
+                    ["130171326921408"] = { name = "3SS:Hell Splitter", kind = "Skill", hitFrac = 0.32, fallbackSec = 0.36, range = 32.0, width = 7.4, lunge = 20.0, contactRange = 8.0, dashSpeed = 150, isDashMove = true, isChargeSkill = true, chargeReleaseDelay = 0.12, aoe = false, action = "Block", isSkill = true, precision = true },
+                    ["80850379792202"] = { name = "3SS:One Thousand Worlds 1", kind = "Skill", hitFrac = 0.55, fallbackSec = 0.55, range = 34.0, width = 7.8, lunge = 22.0, contactRange = 8.0, dashSpeed = 155, isDashMove = true, isChargeSkill = true, chargeReleaseDelay = 0.12, multiHits = 1, multiInterval = 0, aoe = false, action = "Block", isSkill = true, precision = true },
+                    ["104515021928159"] = { name = "3SS:One Thousand Worlds 2", kind = "Skill", hitFrac = 0.24, fallbackSec = 0.22, range = 34.0, width = 7.8, lunge = 22.0, contactRange = 8.0, dashSpeed = 155, isDashMove = true, multiHits = 1, multiInterval = 0, aoe = false, action = "Block", isSkill = true, precision = true },
+                    ["120102473741129"] = { name = "3SS:One Thousand Worlds Midair", kind = "Skill", hitFrac = 0.30, fallbackSec = 0.30, range = 32.0, width = 8.0, lunge = 20.0, contactRange = 8.0, dashSpeed = 150, isDashMove = true, isChargeSkill = true, chargeReleaseDelay = 0.12, multiHits = 1, multiInterval = 0, aoe = false, action = "Block", isSkill = true, precision = true },
+                    ["114177138218153"] = { name = "3SS:Purgatory Six Paths", kind = "Skill", hitFrac = 0.52, fallbackSec = 0.58, range = 30.0, width = 9.5, lunge = 14.0, contactRange = 9.0, dashSpeed = 120, isDashMove = true, aoe = false, action = "Block", isSkill = true, precision = true },
+                    ["88942012466227"] = { name = "Spearwing:Nimbus", kind = "Skill", hitFrac = 0.34, fallbackSec = 0.30, range = 11.8, width = 10.5, lunge = 3.5, aoe = true, action = "Block", isSkill = true, precision = true },
+                    ["131707483646967"] = { name = "Spearwing:DashNimbus", kind = "Skill", hitFrac = 0.36, fallbackSec = 0.32, range = 19.5, width = 8.2, lunge = 11.0, contactRange = 8.5, dashSpeed = 85, isDashMove = true, aoe = false, action = "Block", isSkill = true, precision = true },
+                    ["88898175327004"] = { name = "Spearwing:Jetstream", kind = "Skill", hitFrac = 0.36, fallbackSec = 0.34, range = 26.0, width = 7.4, lunge = 15.0, contactRange = 8.5, dashSpeed = 100, isDashMove = true, aoe = false, action = "Block", isSkill = true, precision = true },
+                    ["119546248065692"] = { name = "Spearwing:JetstreamAir", kind = "Skill", hitFrac = 0.34, fallbackSec = 0.32, range = 34.0, width = 8.0, lunge = 16.0, contactRange = 9.0, dashSpeed = 100, isDashMove = true, aoe = false, action = "Block", isSkill = true, precision = true },
+                    ["91975083640059"] = { name = "Spearwing:Whirlwind1", kind = "Skill", hitFrac = 0.32, fallbackSec = 0.28, range = 12.5, width = 11.5, lunge = 3.5, multiHits = 1, multiInterval = 0, aoe = true, action = "Block", isSkill = true, precision = true },
+                    ["100841796078299"] = { name = "Spearwing:Whirlwind2", kind = "Skill", hitFrac = 0.26, fallbackSec = 0.26, range = 13.0, width = 12.0, lunge = 4.0, multiHits = 2, multiInterval = 0.16, aoe = true, action = "Block", isSkill = true, precision = true },
+                    ["111123460110530"] = { name = "Spearwing:Whirlwind3", kind = "Skill", hitFrac = 0.22, fallbackSec = 0.24, range = 13.5, width = 12.5, lunge = 4.5, multiHits = 3, multiInterval = 0.15, aoe = true, action = "Block", isSkill = true, precision = true },
+                    ["103638251311226"] = { name = "Spearwing:Whirlwind4", kind = "Skill", hitFrac = 0.20, fallbackSec = 0.24, range = 14.0, width = 13.0, lunge = 5.5, multiHits = 4, multiInterval = 0.14, aoe = true, action = "Block", isSkill = true, precision = true },
+                    ["112636302413314"] = { name = "Spearwing:WhirlwindAir1", kind = "Skill", hitFrac = 0.34, fallbackSec = 0.28, range = 15.0, width = 14.0, lunge = 6.0, contactRange = 9.0, dashSpeed = 75, isDashMove = true, multiHits = 1, multiInterval = 0, aoe = true, action = "Block", isSkill = true, precision = true },
+                    ["134862620945090"] = { name = "Spearwing:WhirlwindAir2", kind = "Skill", hitFrac = 0.26, fallbackSec = 0.26, range = 15.5, width = 14.5, lunge = 6.5, contactRange = 9.0, dashSpeed = 75, isDashMove = true, multiHits = 2, multiInterval = 0.12, aoe = true, action = "Block", isSkill = true, precision = true },
+                    ["83443038671839"] = { name = "Spearwing:WhirlwindAir3", kind = "Skill", hitFrac = 0.22, fallbackSec = 0.25, range = 16.0, width = 14.5, lunge = 7.5, contactRange = 9.0, dashSpeed = 75, isDashMove = true, multiHits = 3, multiInterval = 0.12, aoe = true, action = "Block", isSkill = true, precision = true },
+                    ["111281382539755"] = { name = "Spearwing:WhirlwindAir4", kind = "Skill", hitFrac = 0.20, fallbackSec = 0.24, range = 16.5, width = 15.0, lunge = 8.5, contactRange = 9.0, dashSpeed = 75, isDashMove = true, multiHits = 4, multiInterval = 0.12, aoe = true, action = "Block", isSkill = true, precision = true },
                     ["87923018603559"] = { name = "Rush:Drifting Descent Cutlass", kind = "Skill", hitFrac = 0.56, fallbackSec = 0.55, range = 16.5, width = 13.5, lunge = 10.0, isDashMove = true, aoe = true, action = "Block", isSkill = true, precision = true },
                     ["131962833161292"] = { name = "Rush:Drifting Descent Katana", kind = "Skill", hitFrac = 0.56, fallbackSec = 0.55, range = 16.5, width = 13.5, lunge = 10.0, isDashMove = true, aoe = true, action = "Block", isSkill = true, precision = true },
                     ["90375793765300"] = { name = "Rush:Drifting Descent Nodachi", kind = "Skill", hitFrac = 0.58, fallbackSec = 0.58, range = 19.0, width = 15.5, lunge = 11.0, isDashMove = true, aoe = true, action = "Block", isSkill = true, precision = true },
@@ -3477,12 +3478,12 @@ do
                     ["135366546650516"] = { name = "Bomb Dial:BombDial", kind = "Skill", hitFrac = 0.44, fallbackSec = 0.40, range = 22.0, width = 8.5, lunge = 12.0, isDashMove = true, aoe = false, action = "Block", isSkill = true, precision = true },
                     ["113805126928903"] = { name = "Bomb Dial:BombDialParryFlintlock", kind = "Skill", hitFrac = 0.62, fallbackSec = 0.49, range = 55.0, width = 8.0, lunge = 2.0, aoe = true, action = "Block", isSkill = true, precision = true },
                     ["94415450504791"] = { name = "Bomb Dial:BombDialParryRifle", kind = "Skill", hitFrac = 0.62, fallbackSec = 0.49, range = 75.0, width = 8.0, lunge = 2.0, aoe = true, action = "Block", isSkill = true, precision = true },
-                    ["88869435737457"] = { name = "Black Leg:Party Table", kind = "Skill", hitFrac = 0.165, fallbackSec = 0.18, range = 13.5, width = 12.0, lunge = 3.0, aoe = true, action = "Block", isSkill = true, multiHits = 9, multiInterval = 0.115, precision = true },
-                    ["135810366723066"] = { name = "Black Leg:Party Table Air", kind = "Skill", hitFrac = 0.165, fallbackSec = 0.18, range = 14.5, width = 9.0, lunge = 4.0, isDashMove = true, aoe = false, action = "Block", isSkill = true, multiHits = 5, multiInterval = 0.115, precision = true },
-                    ["94642790430025"] = { name = "Black Leg:Collier", kind = "Skill", hitFrac = 0.165, fallbackSec = 0.20, range = 18.0, width = 8.5, lunge = 10.0, isDashMove = true, aoe = false, action = "Block", isSkill = true, precision = true },
-                    ["100585030076586"] = { name = "Black Leg:Collier Air", kind = "Skill", hitFrac = 0.22, fallbackSec = 0.26, range = 18.5, width = 10.0, lunge = 10.0, isDashMove = true, aoe = true, action = "Block", isSkill = true, precision = true },
-                    ["85843662534443"] = { name = "Black Leg:Diable Jambe", kind = "Skill", hitFrac = 0.18, fallbackSec = 0.20, range = 13.5, width = 10.0, lunge = 3.5, aoe = true, action = "Block", isSkill = true, multiHits = 5, multiInterval = 0.14, precision = true },
-                    ["115345059888940"] = { name = "Black Leg:Spectre", kind = "Skill", hitFrac = 0.16, fallbackSec = 0.18, range = 15.0, width = 10.5, lunge = 5.0, isDashMove = true, aoe = false, action = "Block", isSkill = true, multiHits = 7, multiInterval = 0.143, precision = true },
+                    ["88869435737457"] = { name = "Black Leg:Party Table", kind = "Skill", hitFrac = 0.165, fallbackSec = 0.18, range = 9.8, width = 9.8, lunge = 1.5, aoe = true, action = "Block", isSkill = true, multiHits = 9, multiInterval = 0.115, precision = true },
+                    ["135810366723066"] = { name = "Black Leg:Party Table Air", kind = "Skill", hitFrac = 0.165, fallbackSec = 0.18, range = 13.0, width = 7.4, lunge = 3.0, contactRange = 8.0, isDashMove = true, aoe = false, action = "Block", isSkill = true, multiHits = 5, multiInterval = 0.115, precision = true },
+                    ["94642790430025"] = { name = "Black Leg:Collier", kind = "Skill", hitFrac = 0.22, fallbackSec = 0.24, range = 17.5, width = 6.8, lunge = 10.0, contactRange = 7.5, dashSpeed = 85, isDashMove = true, aoe = false, action = "Block", isSkill = true, precision = true },
+                    ["100585030076586"] = { name = "Black Leg:Collier Air", kind = "Skill", hitFrac = 0.24, fallbackSec = 0.26, range = 16.5, width = 10.0, lunge = 8.0, contactRange = 8.5, dashSpeed = 80, isDashMove = true, aoe = true, action = "Block", isSkill = true, precision = true },
+                    ["85843662534443"] = { name = "Black Leg:Diable Jambe", kind = "Skill", hitFrac = 0.18, fallbackSec = 0.20, range = 9.5, width = 9.5, lunge = 2.0, aoe = true, action = "Block", isSkill = true, multiHits = 5, multiInterval = 0.14, precision = true },
+                    ["115345059888940"] = { name = "Black Leg:Spectre", kind = "Skill", hitFrac = 0.16, fallbackSec = 0.18, range = 13.5, width = 7.8, lunge = 3.0, contactRange = 8.5, isDashMove = true, aoe = false, action = "Block", isSkill = true, multiHits = 7, multiInterval = 0.143, precision = true },
                     ["124448341813436"] = { name = "Boxing:Dempsey Roll", kind = "Skill", hitFrac = 0.36, fallbackSec = 0.28, range = 16.0, width = 9.0, lunge = 8.0, isDashMove = true, aoe = true, action = "Block", isSkill = true, multiHits = 1, multiInterval = 0, precision = true },
                     ["127976928692491"] = { name = "Boxing:Flash Blitz Barrage", kind = "Skill", hitFrac = 0.22, fallbackSec = 0.24, range = 13.5, width = 7.5, lunge = 4.0, isDashMove = false, aoe = false, action = "Block", isSkill = true, multiHits = 5, multiInterval = 0.14, precision = true },
                     ["73164665936404"] = { name = "Boxing:Flash Blitz Right Overhand", kind = "Skill", hitFrac = 0.46, fallbackSec = 0.40, range = 12.5, width = 7.5, lunge = 4.5, isDashMove = false, aoe = false, action = "Block", isSkill = true, multiHits = 1, multiInterval = 0, precision = true },
@@ -3536,16 +3537,16 @@ do
             -- Part 3: Devil Fruits (Logia, Tremor, Paramecia) & 5 Races (132 AnimIDs)
             local function registerOverridesPart3()
                 local tbl = {
-                    ["130573545447950"] = { name = "Flame:Rocket Punch", kind = "Skill", hitFrac = 0.40, fallbackSec = 0.35, range = 16.0, width = 6.5, lunge = 12.0, isDashMove = true, aoe = false, action = "Block", isSkill = true, precision = true },
-                    ["88016865476685"] = { name = "Flame:Charged Fire Fist", kind = "Skill", hitFrac = 0.45, fallbackSec = 0.42, range = 55.0, width = 8.0, lunge = 2.0, projVel = 220, isChargeSkill = true, aoe = false, action = "Block", isSkill = true, isProjCast = true, precision = true },
-                    ["108668474428096"] = { name = "Flame:Meteor Fist", kind = "Skill", hitFrac = 0.44, fallbackSec = 0.40, range = 28.0, width = 8.5, lunge = 12.0, projVel = 220, isDashMove = true, isChargeSkill = true, aoe = false, action = "Block", isSkill = true, precision = true },
-                    ["89310661924607"] = { name = "Flame:Flame Higan", kind = "Skill", hitFrac = 0.32, fallbackSec = 0.35, range = 22.0, width = 6.0, lunge = 2.0, projVel = 140, isChargeSkill = true, multiHits = 5, multiInterval = 0.12, aoe = false, action = "Block", isSkill = true, isProjCast = true, precision = true },
-                    ["74079901145978"] = { name = "Flame:Hibashira", kind = "Skill", hitFrac = 0.35, fallbackSec = 0.35, range = 19.0, width = 10.0, lunge = 2.0, multiHits = 2, multiInterval = 0.15, aoe = true, action = "Block", isSkill = true, precision = true },
-                    ["110001902137208"] = { name = "Flame:Jujika", kind = "Skill", hitFrac = 0.42, fallbackSec = 0.35, range = 11.5, width = 8.5, lunge = 3.0, aoe = false, action = "Block", isSkill = true, precision = true },
-                    ["127534823530383"] = { name = "Flame:Enjomo", kind = "Skill", hitFrac = 0.44, fallbackSec = 0.35, range = 26.0, width = 26.0, lunge = 0, isChargeSkill = true, aoe = true, action = "Block", isSkill = true, precision = true },
-                    ["132440292280976"] = { name = "Flame:Hotarubi", kind = "Skill", hitFrac = 0.48, fallbackSec = 0.52, range = 36.0, width = 16.0, lunge = 0, isChargeSkill = true, multiHits = 3, multiInterval = 0.16, aoe = false, action = "Block", isSkill = true, isProjCast = true, precision = true },
+                    ["130573545447950"] = { name = "Flame:Rocket Punch", kind = "Skill", hitFrac = 0.40, fallbackSec = 0.35, range = 16.0, width = 5.8, lunge = 12.0, contactRange = 6.5, dashSpeed = 95, isDashMove = true, aoe = false, action = "Block", isSkill = true, precision = true },
+                    ["88016865476685"] = { name = "Flame:Charged Fire Fist", kind = "Skill", hitFrac = 0.45, fallbackSec = 0.42, range = 55.0, width = 6.8, lunge = 2.0, projVel = 220, isChargeSkill = true, chargeReleaseDelay = 0.08, aoe = false, action = "Block", isSkill = true, precision = true },
+                    ["108668474428096"] = { name = "Flame:Meteor Fist", kind = "Skill", hitFrac = 0.44, fallbackSec = 0.40, range = 28.0, width = 6.8, lunge = 12.0, projVel = 220, contactRange = 7.5, dashSpeed = 100, isDashMove = true, isChargeSkill = true, chargeReleaseDelay = 0.08, aoe = false, action = "Block", isSkill = true, precision = true },
+                    ["89310661924607"] = { name = "Flame:Flame Higan", kind = "Skill", hitFrac = 0.32, fallbackSec = 0.35, range = 20.0, width = 4.6, lunge = 1.5, projVel = 140, isChargeSkill = true, multiHits = 6, multiInterval = 0.12, aoe = false, action = "Block", isSkill = true, isProjCast = true, precision = true },
+                    ["74079901145978"] = { name = "Flame:Hibashira", kind = "Skill", hitFrac = 0.38, fallbackSec = 0.35, range = 14.5, width = 10.0, lunge = 0.0, multiHits = 1, aoe = false, action = "Block", isSkill = true, precision = true },
+                    ["110001902137208"] = { name = "Flame:Jujika", kind = "Skill", hitFrac = 0.42, fallbackSec = 0.35, range = 11.0, width = 8.0, lunge = 3.0, aoe = false, action = "Block", isSkill = true, precision = true },
+                    ["127534823530383"] = { name = "Flame:Enjomo", kind = "Skill", hitFrac = 0.44, fallbackSec = 0.35, range = 14.5, width = 14.5, lunge = 0, isChargeSkill = true, chargeReleaseDelay = 0.25, aoe = true, action = "Block", isSkill = true, precision = true },
+                    ["132440292280976"] = { name = "Flame:Hotarubi", kind = "Skill", hitFrac = 0.48, fallbackSec = 0.52, range = 28.0, width = 14.0, lunge = 0, isChargeSkill = true, chargeReleaseDelay = 0.22, multiHits = 1, aoe = false, action = "Block", isSkill = true, precision = true },
                     ["74873080977732"] = { name = "Flame:Hidaruma", kind = "Skill", hitFrac = 0.38, fallbackSec = 0.30, range = 40.0, width = 40.0, lunge = 0, aoe = true, action = "Block", isSkill = true, precision = true },
-                    ["113740938407349"] = { name = "Flame:Entei", kind = "Skill", hitFrac = 0.52, fallbackSec = 0.55, range = 32.0, width = 28.0, lunge = 0, projVel = 80, isChargeSkill = true, deferToProjWhenCharged = true, aoe = true, action = "Dodge", isSkill = true, isProjCast = true, precision = true },
+                    ["113740938407349"] = { name = "Flame:Entei", kind = "Skill", hitFrac = 0.52, fallbackSec = 0.55, range = 40.0, width = 24.0, lunge = 0, projVel = 80, isChargeSkill = true, chargeReleaseDelay = 0.22, aoe = true, action = "Dodge", forceDodge = true, isSkill = true, precision = true },
                     ["120095315883043"] = { name = "Flame:Fire Fist (Legacy)", kind = "Skill", hitFrac = 0.45, fallbackSec = 0.40, range = 20.0, width = 10.0, lunge = 2.0, projVel = 70, aoe = false, action = "Block", isSkill = true, isProjCast = true, precision = true },
                     ["126443624158752"] = { name = "Flame:Higan (Legacy)", kind = "Skill", hitFrac = 0.30, fallbackSec = 0.38, range = 24.0, width = 7.5, lunge = 2.0, projVel = 140, multiHits = 5, multiInterval = 0.14, aoe = false, action = "Block", isSkill = true, isProjCast = true, precision = true },
                     ["81756873103932"] = { name = "Flame:Fire Ring", kind = "Skill", hitFrac = 0.46, fallbackSec = 0.48, range = 31.0, width = 31.0, lunge = 0, aoe = true, action = "Block", isSkill = true, precision = true },
@@ -3590,16 +3591,16 @@ do
                     ["116358997953977"] = { name = "Light:Sacred Jewel", kind = "Skill", hitFrac = 0.32, fallbackSec = 0.40, range = 18.0, width = 10.0, lunge = 0, projVel = 200, deferToProjWhenCharged = true, multiHits = 5, multiInterval = 0.14, aoe = false, action = "Block", isSkill = true, isProjCast = true, precision = true },
                     ["131812609579196"] = { name = "Light:Sacred Mirror Beam", kind = "Skill", hitFrac = 0.42, fallbackSec = 0.38, range = 20.0, width = 8.0, lunge = 0, projVel = 200, aoe = false, action = "Block", isSkill = true, isProjCast = true, precision = true },
                     ["119523174261600"] = { name = "Light:Sacred Mirror Kick", kind = "Skill", hitFrac = 0.34, fallbackSec = 0.26, range = 26.0, width = 11.0, lunge = 14.0, isDashMove = true, aoe = true, action = "Block", isSkill = true, precision = true },
-                    ["83451173492212"] = { name = "Tremor:Gekishin", kind = "Skill", hitFrac = 0.42, fallbackSec = 0.35, range = 14.5, width = 7.0, lunge = 10.0, isDashMove = true, aoe = false, action = "Block", isSkill = true, precision = true },
-                    ["120770746557509"] = { name = "Tremor:Kaishin", kind = "Skill", hitFrac = 0.44, fallbackSec = 0.38, range = 44.5, width = 16.5, lunge = 4.0, isChargeSkill = true, aoe = false, action = "Block", isSkill = true, precision = true },
-                    ["71072311741428"] = { name = "Tremor:Quake Hammer", kind = "Skill", hitFrac = 0.40, fallbackSec = 0.32, range = 24.0, width = 10.0, lunge = 16.0, isDashMove = true, aoe = true, action = "Block", isSkill = true, precision = true },
-                    ["75219409330122"] = { name = "Tremor:Helmet Splitter Grab", kind = "Skill", hitFrac = 0.48, fallbackSec = 0.417, range = 14.0, width = 7.5, lunge = 8.0, isDashMove = true, aoe = false, action = "Dodge", isSkill = true, precision = true },
-                    ["128949317121783"] = { name = "Tremor:Kabutowari Smash", kind = "Skill", hitFrac = 0.46, fallbackSec = 0.35, range = 12.0, width = 9.0, lunge = 3.0, aoe = true, action = "Block", isSkill = true, precision = true },
-                    ["108209145685767"] = { name = "Tremor:Tremor Wave", kind = "Skill", hitFrac = 0.54, fallbackSec = 0.35, range = 11.5, width = 11.5, lunge = 0, aoe = true, action = "Block", isSkill = true, precision = true },
-                    ["84882108242262"] = { name = "Tremor:Sea Quake", kind = "Skill", hitFrac = 0.86, fallbackSec = 1.05, range = 60.0, width = 60.0, lunge = 0, projVel = 30, isChargeSkill = true, deferToProjWhenCharged = true, aoe = true, action = "Dodge", isSkill = true, isProjCast = true, precision = true },
-                    ["82596115744180"] = { name = "Tremor:Shima Yurashi", kind = "Skill", hitFrac = 0.46, fallbackSec = 0.40, range = 40.5, width = 40.5, lunge = 0, isChargeSkill = true, aoe = true, action = "Dodge", isSkill = true, precision = true },
-                    ["102674284735105"] = { name = "Tremor:Shake the World", kind = "Skill", hitFrac = 0.56, fallbackSec = 0.40, range = 29.0, width = 29.0, lunge = 0, isChargeSkill = true, aoe = true, action = "Dodge", isSkill = true, precision = true },
-                    ["105711557311288"] = { name = "Tremor:Bedrock Burst", kind = "Skill", hitFrac = 0.36, fallbackSec = 0.28, range = 11.5, width = 11.5, lunge = 0, aoe = true, action = "Block", isSkill = true, precision = true },
+                    ["83451173492212"] = { name = "Tremor:Gekishin", kind = "Skill", hitFrac = 0.72, fallbackSec = 0.35, range = 16.0, width = 6.5, lunge = 10.0, isDashMove = true, dashSpeed = 90, contactRange = 10.0, aoe = false, action = "Block", isSkill = true, precision = true },
+                    ["120770746557509"] = { name = "Tremor:Kaishin", kind = "Skill", hitFrac = 0.48, fallbackSec = 0.38, range = 44.5, width = 16.5, lunge = 2.0, isChargeSkill = true, chargeReleaseDelay = 0.14, aoe = false, action = "Block", isSkill = true, precision = true },
+                    ["71072311741428"] = { name = "Tremor:Quake Hammer", kind = "Skill", hitFrac = 0.45, fallbackSec = 0.30, range = 28.0, width = 9.0, lunge = 0, isDashMove = true, dashSpeed = 90, dashMaxDur = 0.45, contactRange = 10.5, aoe = false, action = "Block", isSkill = true, precision = true },
+                    ["75219409330122"] = { name = "Tremor:Helmet Splitter Grab", kind = "Skill", hitFrac = 0.73, fallbackSec = 0.417, range = 14.0, width = 8.0, lunge = 8.0, isDashMove = true, dashSpeed = 55, dashMaxDur = 0.40, contactRange = 11.0, aoe = false, action = "Dodge", forceDodge = true, isSkill = true, precision = true },
+                    ["128949317121783"] = { name = "Tremor:Kabutowari Smash", kind = "Skill", hitFrac = 0.64, fallbackSec = 0.35, range = 11.0, width = 11.0, lunge = 2.0, aoe = true, action = "Dodge", forceDodge = true, isSkill = true, precision = true },
+                    ["108209145685767"] = { name = "Tremor:Tremor Wave", kind = "Skill", hitFrac = 0.70, fallbackSec = 0.35, range = 12.0, width = 12.0, lunge = 0, aoe = true, action = "Block", isSkill = true, precision = true },
+                    ["84882108242262"] = { name = "Tremor:Sea Quake", kind = "Skill", hitFrac = 0.86, fallbackSec = 1.05, range = 60.0, width = 60.0, lunge = 0, isChargeSkill = true, chargeReleaseDelay = 0.12, aoe = true, action = "Dodge", forceDodge = true, isSkill = true, precision = true },
+                    ["82596115744180"] = { name = "Tremor:Shima Yurashi", kind = "Skill", hitFrac = 0.48, fallbackSec = 0.40, range = 24.0, width = 24.0, lunge = 0, isChargeSkill = true, chargeReleaseDelay = 0.12, aoe = true, action = "Dodge", forceDodge = true, isSkill = true, precision = true },
+                    ["102674284735105"] = { name = "Tremor:Shake the World", kind = "Skill", hitFrac = 0.66, fallbackSec = 0.40, range = 22.0, width = 22.0, lunge = 0, isChargeSkill = true, chargeReleaseDelay = 0.15, aoe = true, action = "Dodge", forceDodge = true, isSkill = true, precision = true },
+                    ["105711557311288"] = { name = "Tremor:Bedrock Burst", kind = "Skill", hitFrac = 0.36, fallbackSec = 0.24, range = 12.0, width = 12.0, lunge = 0, aoe = true, action = "Dodge", forceDodge = true, isSkill = true, precision = true },
                     ["71541555707493"] = { name = "Tremor:Legacy Helmet Splitter 2", kind = "Skill", hitFrac = 0.40, fallbackSec = 1.30, range = 12.0, width = 12.0, lunge = 0, multiHits = 2, multiInterval = 1.78, aoe = true, action = "Dodge", isSkill = true, precision = true },
                     ["75945586081505"] = { name = "Tremor:Legacy Shake the World", kind = "Skill", hitFrac = 0.55, fallbackSec = 0.85, range = 30.0, width = 30.0, lunge = 0, aoe = true, action = "Dodge", isSkill = true, precision = true },
                     ["118959679983167"] = { name = "Tremor:Legacy Tremor Wave", kind = "Skill", hitFrac = 0.48, fallbackSec = 0.44, range = 16.0, width = 16.0, lunge = 0, aoe = true, action = "Block", isSkill = true, precision = true },
@@ -3683,11 +3684,11 @@ do
                     ["128204717028919"] = { name = "Axe Hand:Ranged Slash", kind = "Skill", hitFrac = 0.42, fallbackSec = 0.46, range = 14.0, width = 8.2, lunge = 2.5, projVel = 110, aoe = false, action = "Block", isSkill = true, isProjCast = true, multiHits = 1, multiInterval = 0, precision = true },
                     ["84001950984256"] = { name = "Misc:GuardLiftThrow", kind = "Skill", hitFrac = 0.36, fallbackSec = 0.34, range = 12.0, width = 7.5, lunge = 4.5, aoe = false, action = "Dodge", isSkill = true, multiHits = 1, multiInterval = 0, precision = true },
                     ["133151734335618"] = { name = "Misc:GuardLiftThrowMirror", kind = "Skill", hitFrac = 0.36, fallbackSec = 0.34, range = 12.0, width = 7.5, lunge = 4.5, aoe = false, action = "Dodge", isSkill = true, multiHits = 1, multiInterval = 0, precision = true },
-                    ["78872302452016"] = { name = "Arlong:Kiribachi Frenzy", kind = "Skill", hitFrac = 0.30, fallbackSec = 0.42, range = 17.5, width = 12.0, lunge = 5.5, isDashMove = true, aoe = true, action = "Block", isSkill = true, multiHits = 4, multiInterval = 0.24, precision = true },
-                    ["138633370615308"] = { name = "Arlong:Kiribachi Wave", kind = "Skill", hitFrac = 0.48, fallbackSec = 0.56, range = 24.0, width = 18.0, lunge = 3.0, aoe = true, action = "Block", isSkill = true, multiHits = 1, multiInterval = 0, precision = true },
-                    ["126018919195330"] = { name = "Arlong:Shark Tooth Drill", kind = "Skill", hitFrac = 0.34, fallbackSec = 0.42, range = 32.0, width = 9.5, lunge = 18.0, isDashMove = true, aoe = false, action = "Block", isSkill = true, multiHits = 1, multiInterval = 0, precision = true },
-                    ["125961110491369"] = { name = "Arlong:Shoryo no Mizu", kind = "Skill", hitFrac = 0.44, fallbackSec = 0.46, range = 28.0, width = 10.5, lunge = 3.0, projVel = 120, aoe = false, action = "Block", isSkill = true, isProjCast = true, multiHits = 1, multiInterval = 0, precision = true },
-                    ["133946383918156"] = { name = "Arlong:Tooth Gum", kind = "Skill", hitFrac = 0.44, fallbackSec = 0.48, range = 18.0, width = 9.5, lunge = 8.0, isDashMove = true, aoe = false, action = "Dodge", isSkill = true, multiHits = 1, multiInterval = 0, precision = true },
+                    ["78872302452016"] = { name = "Arlong:Kiribachi Frenzy", kind = "Skill", hitFrac = 0.295, fallbackSec = 1.48, range = 16.5, width = 11.0, lunge = 4.0, isDashMove = false, aoe = false, action = "Block", isSkill = true, multiHits = 4, multiInterval = 0.24, precision = true },
+                    ["138633370615308"] = { name = "Arlong:Kiribachi Wave", kind = "Skill", hitFrac = 0.43, fallbackSec = 1.98, range = 24.0, width = 16.0, lunge = 2.5, aoe = true, action = "Block", isSkill = true, multiHits = 1, multiInterval = 0, precision = true },
+                    ["126018919195330"] = { name = "Arlong:Shark Tooth Drill", kind = "Skill", hitFrac = 0.25, fallbackSec = 0.85, range = 36.0, width = 8.0, lunge = 0, isDashMove = true, dashSpeed = 68, dashMaxDur = 1.05, contactRange = 13.0, aoe = false, action = "Dodge", forceDodge = true, isSkill = true, multiHits = 1, multiInterval = 0, precision = true },
+                    ["125961110491369"] = { name = "Arlong:Shoryo no Mizu", kind = "Skill", hitFrac = 0.535, fallbackSec = 0.91, range = 28.0, width = 9.5, lunge = 2.0, projVel = 120, aoe = false, action = "Block", isSkill = true, isProjCast = true, multiHits = 1, multiInterval = 0, precision = true },
+                    ["133946383918156"] = { name = "Arlong:Tooth Gum", kind = "Skill", hitFrac = 0.43, fallbackSec = 0.66, range = 15.0, width = 8.0, lunge = 5.5, isDashMove = false, aoe = false, action = "Block", isSkill = true, multiHits = 1, multiInterval = 0, precision = true },
                     ["80185500126912"] = { name = "Misc:ArlongWaterStrike", kind = "Skill", hitFrac = 0.36, fallbackSec = 0.38, range = 24.0, width = 10.0, lunge = 14.0, isDashMove = true, aoe = true, action = "Block", isSkill = true, multiHits = 1, multiInterval = 0, precision = true },
                     ["108327939770296"] = { name = "Misc:ArlongReturnLeap", kind = "Skill", hitFrac = 0.58, fallbackSec = 0.65, range = 18.0, width = 12.0, lunge = 12.0, isDashMove = true, aoe = true, action = "Block", isSkill = true, multiHits = 1, multiInterval = 0, precision = true },
                     ["88479910028307"] = { name = "Bandit King:Highway Robbery", kind = "Skill", hitFrac = 0.36, fallbackSec = 0.40, range = 28.0, width = 9.0, lunge = 24.9, isDashMove = true, aoe = false, action = "Dodge", isSkill = true, multiHits = 1, multiInterval = 0, precision = true },
@@ -3780,11 +3781,13 @@ do
         local FACE_BIND_NAME = "BeverlyParryFaceLock"
         PE.faceLockTarget = nil
         PE.faceLockUntil = 0
+        PE.faceLockHitAt = math.huge
         PE.faceLockActive = false
 
         local function releaseFaceLock()
             PE.faceLockTarget = nil
             PE.faceLockUntil = 0
+            PE.faceLockHitAt = math.huge
             if PE.faceLockActive then
                 PE.faceLockActive = false
                 local h = getHum()
@@ -3798,12 +3801,7 @@ do
             pcall(function() RunService:UnbindFromRenderStep(FACE_BIND_NAME) end)
         end
 
-        pcall(function() RunService:UnbindFromRenderStep(FACE_BIND_NAME) end)
-        RunService:BindToRenderStep(FACE_BIND_NAME, Enum.RenderPriority.Character.Value + 5, function()
-            if not S.live or S.unloading or E.FourBluesLoadEpoch ~= loadEpoch then
-                PE.unbindFaceLock()
-                return
-            end
+        local function applyFaceLockStep()
             if not PE.faceLockTarget or os.clock() >= (PE.faceLockUntil or 0) or not S.parry.autoFace or not S.parry.autoParry then
                 if PE.faceLockActive then releaseFaceLock() end
                 return
@@ -3836,12 +3834,28 @@ do
                     PE.faceLockActive = true
                     pcall(function() hum.AutoRotate = false end)
                 end
-                hrp.CFrame = CFrame.lookAt(hrp.Position, flat)
+                pcall(function()
+                    if hum.AutoRotate then hum.AutoRotate = false end
+                    hrp.CFrame = CFrame.lookAt(hrp.Position, flat)
+                end)
             end
+        end
+
+        pcall(function() RunService:UnbindFromRenderStep(FACE_BIND_NAME) end)
+        RunService:BindToRenderStep(FACE_BIND_NAME, Enum.RenderPriority.Character.Value + 5, function()
+            if not S.live or S.unloading or E.FourBluesLoadEpoch ~= loadEpoch then
+                PE.unbindFaceLock()
+                return
+            end
+            applyFaceLockStep()
         end)
 
-        local function facePosition(targetPos, lockDur)
+        local function facePosition(targetPos, lockDur, hitAt)
             if not S.parry.autoFace or not targetPos then return end
+            local now = os.clock()
+            if hitAt and PE.faceLockActive and now < (PE.faceLockUntil or 0) and (PE.faceLockHitAt or math.huge) < (hitAt - 0.03) then
+                return
+            end
             local hrp = getHRP()
             if hrp then
                 local flat = Vector3.new(targetPos.X, hrp.Position.Y, targetPos.Z)
@@ -3850,11 +3864,16 @@ do
                 end
             end
             PE.faceLockTarget = targetPos
-            PE.faceLockUntil = math.max(PE.faceLockUntil or 0, os.clock() + (lockDur or 0.16))
+            PE.faceLockHitAt = hitAt or now
+            PE.faceLockUntil = math.max(PE.faceLockUntil or 0, now + (lockDur or 0.16))
         end
 
-        local function faceAttacker(attacker, lockDur)
+        local function faceAttacker(attacker, lockDur, hitAt)
             if not S.parry.autoFace or not attacker then return end
+            local now = os.clock()
+            if hitAt and PE.faceLockActive and now < (PE.faceLockUntil or 0) and (PE.faceLockHitAt or math.huge) < (hitAt - 0.03) then
+                return
+            end
             local aPos = getModelPosition(attacker)
             if aPos then
                 local hrp = getHRP()
@@ -3866,7 +3885,8 @@ do
                 end
             end
             PE.faceLockTarget = attacker
-            PE.faceLockUntil = math.max(PE.faceLockUntil or 0, os.clock() + (lockDur or 0.16))
+            PE.faceLockHitAt = hitAt or now
+            PE.faceLockUntil = math.max(PE.faceLockUntil or 0, now + (lockDur or 0.16))
         end
 
         local function isAttackerAliveAndActive(attacker)
@@ -3949,21 +3969,31 @@ do
                 and (type(activeUntil) ~= "number" or activeUntil >= (srvNow - 0.18))
         end
 
-        local function evalGroundLane(lane, myPos)
+        local function evalGroundLane(lane, myPos, myVelXZ, dtPred)
             if not lane or not myPos then return false, nil, 0 end
             local center = lane.originPos + lane.fwd * (lane.range * 0.5 + lane.offset)
-            local rel = myPos - center
-            if math.abs(rel.Y) > 16 then return false, nil, 0 end
-            local relFlat = Vector3.new(rel.X, 0, rel.Z)
-            local fwdDist = relFlat:Dot(lane.fwd)
-            local sideDist = relFlat:Dot(lane.right)
-            local pad = 2.6
-            local halfL = (lane.range * 0.5) + pad
-            local halfW = (lane.width * 0.5) + pad
-            local inLane = (math.abs(fwdDist) <= halfL) and (math.abs(sideDist) <= halfW)
-            local sideSign = (sideDist >= 0) and 1 or -1
+            local padL, padW = 1.8, 1.6
+            local halfL = (lane.range * 0.5) + padL
+            local halfW = (lane.width * 0.5) + padW
+
+            local function testPt(pt)
+                local rel = pt - center
+                if math.abs(rel.Y) > 16 then return false, 0, 0 end
+                local relFlat = Vector3.new(rel.X, 0, rel.Z)
+                local fd = relFlat:Dot(lane.fwd)
+                local sd = relFlat:Dot(lane.right)
+                return (math.abs(fd) <= halfL) and (math.abs(sd) <= halfW), fd, sd
+            end
+
+            local inNow, _, sdNow = testPt(myPos)
+            local inPred = false
+            if not inNow and myVelXZ and dtPred and dtPred > 0.01 and myVelXZ.Magnitude > 1.5 then
+                inPred = testPt(myPos + myVelXZ * dtPred)
+            end
+            local inLane = inNow or inPred
+            local sideSign = (sdNow >= 0) and 1 or -1
             local evadeDir = (lane.right * sideSign + (-lane.fwd * 0.2)).Unit
-            local exitDist = math.clamp((halfW - math.abs(sideDist)) + 4.0, 5, 16)
+            local exitDist = math.clamp((halfW - math.abs(sdNow)) + 4.0, 5, 16)
             return inLane, evadeDir, exitDist
         end
 
@@ -3979,7 +4009,83 @@ do
             return d.Magnitude, flat:Dot(look), flat:Dot(right)
         end
 
-        local function evalAttackHitbox(attacker, customRange, isAoe, requireFacing, customWidth, remSec, lungeBonus, isDashMove)
+        local function snapshotGroundTelegraph(attacker, fallbackRange)
+            if not attacker or not attacker.Parent then return nil end
+            local shape = attacker:GetAttribute("GroundTelegraphShape")
+            if type(shape) ~= "string" or shape == "" then return nil end
+            local srvNow = Workspace:GetServerTimeNow()
+            local gtKind = attacker:GetAttribute("TelegraphKind")
+            if gtKind ~= nil and not isCombatTelegraphKind(gtKind) then return nil end
+            local activeUntil = attacker:GetAttribute("TelegraphActiveUntil")
+            local holdUntil = attacker:GetAttribute("TelegraphHoldUntil")
+            local fresh = (type(activeUntil) ~= "number" or activeUntil >= (srvNow - 0.18))
+                or (type(holdUntil) == "number" and holdUntil >= (srvNow - 0.08))
+            if not fresh then return nil end
+
+            local aHrp = attacker:IsA("Model") and attacker:FindFirstChild("HumanoidRootPart") or nil
+            local aPos = aHrp and aHrp.Position or getModelPosition(attacker)
+            if not aPos then return nil end
+
+            local originAttr = attacker:GetAttribute("GroundTelegraphOrigin")
+            local originPos = (typeof(originAttr) == "CFrame") and originAttr.Position or aPos
+            local baseLook = (typeof(originAttr) == "CFrame") and originAttr.LookVector
+                or (aHrp and aHrp.CFrame.LookVector or Vector3.new(0, 0, -1))
+
+            local trackTarget = attacker:GetAttribute("GroundTelegraphTrackTarget")
+            local trackMode = attacker:GetAttribute("GroundTelegraphTrackMode")
+            local lockedAt = tonumber(attacker:GetAttribute("GroundTelegraphLockedAt")) or 0
+            if type(trackTarget) == "string" and trackTarget ~= "" and (lockedAt <= 0 or srvNow < lockedAt) then
+                local ents = Workspace:FindFirstChild("Entities")
+                local tModel = (ents and ents:FindFirstChild(trackTarget)) or (trackTarget == LocalPlayer.Name and getChar()) or nil
+                local tPos = tModel and getModelPosition(tModel) or nil
+                if tPos then
+                    if trackMode == "At" then
+                        originPos = tPos
+                    else
+                        originPos = aPos
+                        local d = Vector3.new(tPos.X - aPos.X, 0, tPos.Z - aPos.Z)
+                        if d.Magnitude > 0.05 then baseLook = d.Unit end
+                    end
+                end
+            end
+
+            local fwd = Vector3.new(baseLook.X, 0, baseLook.Z)
+            if fwd.Magnitude < 0.01 then fwd = Vector3.new(0, 0, -1) else fwd = fwd.Unit end
+
+            local lowShape = string.lower(shape)
+            local bearing = tonumber(attacker:GetAttribute("GroundTelegraphBearing")) or 0
+            if (lowShape == "cone" or typeof(originAttr) ~= "CFrame") and math.abs(bearing) > 0.01 then
+                fwd = (CFrame.fromAxisAngle(Vector3.yAxis, -math.rad(bearing)):VectorToWorldSpace(fwd))
+                fwd = Vector3.new(fwd.X, 0, fwd.Z).Unit
+            end
+
+            local right = Vector3.new(-fwd.Z, 0, fwd.X)
+            local offsetAttr = attacker:GetAttribute("GroundTelegraphOffset")
+            local scalarOff = 0
+            if type(offsetAttr) == "number" then
+                scalarOff = offsetAttr
+            elseif typeof(offsetAttr) == "Vector3" and offsetAttr.Magnitude > 0.01 then
+                originPos = CFrame.lookAt(originPos, originPos + fwd):PointToWorldSpace(offsetAttr)
+            end
+
+            return {
+                shape = shape,
+                lowShape = lowShape,
+                originPos = originPos,
+                fwd = fwd,
+                right = right,
+                range = tonumber(attacker:GetAttribute("GroundTelegraphRange")) or fallbackRange or S.parry.range or 22,
+                width = tonumber(attacker:GetAttribute("GroundTelegraphWidth")) or 10,
+                arcDeg = tonumber(attacker:GetAttribute("GroundTelegraphArcDegrees")) or 90,
+                anchor = string.lower(tostring(attacker:GetAttribute("GroundTelegraphOriginAnchor") or "forward")),
+                scalarOff = scalarOff,
+                activeUntil = activeUntil,
+                holdUntil = holdUntil,
+                kind = gtKind,
+            }
+        end
+
+        local function evalAttackHitbox(attacker, customRange, isAoe, requireFacing, customWidth, remSec, lungeBonus, isDashMove, gtSnapshot)
             if not attacker then return true, nil, "Global", 0, 0 end
             if attacker == getChar() then return false, nil, "Self", 999, 0 end
             local hrp = getHRP()
@@ -3993,6 +4099,16 @@ do
             local flatRaw = Vector3.new(rawDelta.X, 0, rawDelta.Z)
             local awayFlat = (flatRaw.Magnitude > 0.05) and flatRaw.Unit or Vector3.new(0, 0, 1)
 
+            local rawMyVel = hrp.AssemblyLinearVelocity
+            local myVelXZ = Vector3.new(rawMyVel.X, 0, rawMyVel.Z)
+            if myVelXZ.Magnitude > 120 then myVelXZ = Vector3.zero end
+            local pingSec = S.parry.pingComp and getPingSec() or 0
+            local dtPred = (S.parry.predictVelocity and type(remSec) == "number") and math.clamp(remSec, 0, 0.25) or 0
+            local myPosNow = hrp.Position
+            local myPosPred = (dtPred > 0.01 and myVelXZ.Magnitude > 1.5) and (myPosNow + myVelXZ * dtPred) or nil
+            local myPosLag = (pingSec > 0.015 and myVelXZ.Magnitude > 2.5 and rawDist <= 16.5 and not isDashMove)
+                and (myPosNow - myVelXZ * math.clamp(pingSec * 0.55, 0, 0.11)) or nil
+
             -- 1. Exact GroundTelegraphPath lanes
             local srvNow = Workspace:GetServerTimeNow()
             if S.parry.hitboxCheck then
@@ -4000,7 +4116,7 @@ do
                 if lanes then
                     for _, lane in ipairs(lanes) do
                         if lane.hitAtServer >= (srvNow - 0.16) then
-                            local inL, evDir, exDist = evalGroundLane(lane, hrp.Position)
+                            local inL, evDir, exDist = evalGroundLane(lane, myPosNow, myVelXZ, dtPred)
                             if inL then
                                 PE.lastHitboxInfo = string.format("Path(%.0fx%.0f) IN", lane.range, lane.width)
                                 return true, evDir, "Path", rawDist, exDist
@@ -4010,102 +4126,85 @@ do
                 end
             end
 
-            -- 2. Exact GroundTelegraphShape (100% matching GroundTelegraph.refreshShapePose!)
-            local shape = S.parry.hitboxCheck and attacker:GetAttribute("GroundTelegraphShape") or nil
-            local activeUntil = attacker:GetAttribute("TelegraphActiveUntil")
-            local gtKind = attacker:GetAttribute("TelegraphKind")
-            local gtFresh = (type(shape) == "string" and shape ~= "")
-                and (gtKind == nil or isCombatTelegraphKind(gtKind))
-                and (type(activeUntil) ~= "number" or activeUntil >= (srvNow - 0.18))
+            -- 2. Exact GroundTelegraphShape (100% matching GroundTelegraph.lua; NO trackingUs bypass!)
+            local gt = S.parry.hitboxCheck and (snapshotGroundTelegraph(attacker, customRange) or gtSnapshot) or nil
+            if gt then
+                local lowShape = gt.lowShape
+                local originPos = gt.originPos
+                local fwd = gt.fwd
+                local right = gt.right
+                local gtRange = gt.range
+                local gtWidth = gt.width
+                local gtArc = gt.arcDeg
+                local anchor = gt.anchor
+                local scalarOff = gt.scalarOff
 
-            if gtFresh then
-                local lowShape = string.lower(shape)
-                local originAttr = attacker:GetAttribute("GroundTelegraphOrigin")
-                local originPos = (typeof(originAttr) == "CFrame") and originAttr.Position or aPos
-                local baseLook = (typeof(originAttr) == "CFrame") and originAttr.LookVector
-                    or (aHrp and aHrp.CFrame.LookVector or Vector3.new(0, 0, -1))
-                local fwd = Vector3.new(baseLook.X, 0, baseLook.Z)
-                if fwd.Magnitude < 0.01 then fwd = Vector3.new(0, 0, -1) else fwd = fwd.Unit end
-
-                local bearing = tonumber(attacker:GetAttribute("GroundTelegraphBearing")) or 0
-                if (lowShape == "cone" or typeof(originAttr) ~= "CFrame") and math.abs(bearing) > 0.01 then
-                    fwd = (CFrame.fromAxisAngle(Vector3.yAxis, -math.rad(bearing)):VectorToWorldSpace(fwd))
-                    fwd = Vector3.new(fwd.X, 0, fwd.Z).Unit
-                end
-
-                local right = Vector3.new(-fwd.Z, 0, fwd.X)
-                local offsetAttr = attacker:GetAttribute("GroundTelegraphOffset")
-                local scalarOff = 0
-                if type(offsetAttr) == "number" then
-                    scalarOff = offsetAttr
-                elseif typeof(offsetAttr) == "Vector3" and offsetAttr.Magnitude > 0.01 then
-                    originPos = CFrame.lookAt(originPos, originPos + fwd):PointToWorldSpace(offsetAttr)
-                end
-
-                local anchor = string.lower(tostring(attacker:GetAttribute("GroundTelegraphOriginAnchor") or "forward"))
-                local gtRange = tonumber(attacker:GetAttribute("GroundTelegraphRange")) or customRange or S.parry.range or 22
-                local gtWidth = tonumber(attacker:GetAttribute("GroundTelegraphWidth")) or 10
-                local gtArc = tonumber(attacker:GetAttribute("GroundTelegraphArcDegrees")) or 90
-                local pad = 2.6
-
-                local trackTarget = attacker:GetAttribute("GroundTelegraphTrackTarget")
-                local trackMode = attacker:GetAttribute("GroundTelegraphTrackMode")
-                local lockedAt = tonumber(attacker:GetAttribute("GroundTelegraphLockedAt")) or 0
-                local trackingUs = ((trackTarget == LocalPlayer.Name) or (trackTarget == nil and trackMode == "At" and rawDist <= (gtRange + 6)))
-                    and (lockedAt <= 0 or srvNow < lockedAt)
-
-                local gtDy = math.abs(hrp.Position.Y - originPos.Y)
-                if gtDy > 16 and not trackingUs then
-                    return false, awayFlat, shape .. ":HighY", rawDist, 0
+                local gtDy = math.abs(myPosNow.Y - originPos.Y)
+                if gtDy > 16 then
+                    return false, awayFlat, gt.shape .. ":HighY", rawDist, 0
                 end
 
                 if lowShape == "box" or lowShape == "rectangle" or lowShape == "line" then
                     local center = (anchor ~= "mob" and anchor ~= "center")
                         and (originPos + fwd * (gtRange * 0.5 + scalarOff))
                         or originPos
-                    local relFlat = Vector3.new(hrp.Position.X - center.X, 0, hrp.Position.Z - center.Z)
-                    local fwdDist = relFlat:Dot(fwd)
-                    local sideDist = relFlat:Dot(right)
-                    local halfL = (gtRange * 0.5) + pad
-                    local halfW = (gtWidth * 0.5) + pad
-                    local inBox = trackingUs or ((math.abs(fwdDist) <= halfL) and (math.abs(sideDist) <= halfW))
-                    local sideSign = (sideDist >= 0) and 1 or -1
+                    local halfL = (gtRange * 0.5) + 1.8
+                    local halfW = (gtWidth * 0.5) + 1.6
+                    local function testGTBox(pt)
+                        local rf = Vector3.new(pt.X - center.X, 0, pt.Z - center.Z)
+                        local fd, sd = rf:Dot(fwd), rf:Dot(right)
+                        return (math.abs(fd) <= halfL) and (math.abs(sd) <= halfW), sd
+                    end
+                    local inNow, sd1 = testGTBox(myPosNow)
+                    local inPred = (not inNow and myPosPred) and testGTBox(myPosPred) or false
+                    local inBox = inNow or inPred
+                    local sideSign = (sd1 >= 0) and 1 or -1
                     local evadeDir = (right * sideSign + (-fwd * 0.2)).Unit
-                    local exitDist = math.clamp((halfW - math.abs(sideDist)) + 4.5, 5, 17)
+                    local exitDist = math.clamp((halfW - math.abs(sd1)) + 4.5, 5, 17)
                     PE.lastHitboxInfo = string.format("Box(%.0fx%.0f)%s", gtRange, gtWidth, inBox and " IN" or " OUT")
                     return inBox, evadeDir, "Box", rawDist, exitDist
 
                 elseif lowShape == "cone" or lowShape == "wedge" or lowShape == "arc" then
                     local apex = originPos + fwd * scalarOff
-                    local relFlat = Vector3.new(hrp.Position.X - apex.X, 0, hrp.Position.Z - apex.Z)
-                    local d = relFlat.Magnitude
-                    local r = gtRange + pad
-                    local halfRad = math.rad(math.clamp(gtArc * 0.5 + 8, 12, 175))
-                    local dot = (d > 0.05) and (relFlat.Unit:Dot(fwd)) or 1
-                    local sideDist = relFlat:Dot(right)
-                    local inCone = trackingUs or ((d <= r) and (d <= 4.0 or dot >= math.cos(halfRad)))
-                    local sideSign = (sideDist >= 0) and 1 or -1
+                    local r = gtRange + 1.8
+                    local halfRad = math.rad(math.clamp(gtArc * 0.5 + 5, 10, 175))
+                    local cosHalf = math.cos(halfRad)
+                    local function testGTCone(pt)
+                        local rf = Vector3.new(pt.X - apex.X, 0, pt.Z - apex.Z)
+                        local d = rf.Magnitude
+                        local dot = (d > 0.05) and rf.Unit:Dot(fwd) or 1
+                        return (d <= r) and (d <= 3.5 or dot >= cosHalf), rf:Dot(right), d
+                    end
+                    local inNow, sd1, d1 = testGTCone(myPosNow)
+                    local inPred = (not inNow and myPosPred) and testGTCone(myPosPred) or false
+                    local inLag = (not inNow and not inPred and myPosLag) and testGTCone(myPosLag) or false
+                    local inCone = inNow or inPred or inLag
+                    local sideSign = (sd1 >= 0) and 1 or -1
                     local evadeDir = (right * sideSign + (-fwd * 0.35)).Unit
-                    local exitDist = math.clamp((r - d) * 0.6 + 6.5, 6, 17)
+                    local exitDist = math.clamp((r - d1) * 0.6 + 6.5, 6, 17)
                     PE.lastHitboxInfo = string.format("Cone(%.0f/%d)%s", gtRange, math.floor(gtArc), inCone and " IN" or " OUT")
                     return inCone, evadeDir, "Cone", rawDist, exitDist
 
                 else -- Circle
                     local center = originPos + fwd * scalarOff
-                    local cFlat = Vector3.new(hrp.Position.X - center.X, 0, hrp.Position.Z - center.Z)
-                    local d = cFlat.Magnitude
-                    local r = gtRange + pad
-                    local inCircle = trackingUs or (d <= r)
-                    local evadeDir = (d > 0.05) and cFlat.Unit or (-fwd)
-                    local exitDist = math.clamp((r - d) + 4.5, 6, 19)
+                    local r = gtRange + 1.8
+                    local function testGTCircle(pt)
+                        local cFlat = Vector3.new(pt.X - center.X, 0, pt.Z - center.Z)
+                        return cFlat.Magnitude <= r, cFlat.Magnitude, cFlat
+                    end
+                    local inNow, d1, cFlat = testGTCircle(myPosNow)
+                    local inPred = (not inNow and myPosPred) and testGTCircle(myPosPred) or false
+                    local inLag = (not inNow and not inPred and myPosLag) and testGTCircle(myPosLag) or false
+                    local inCircle = inNow or inPred or inLag
+                    local evadeDir = (d1 > 0.05) and cFlat.Unit or (-fwd)
+                    local exitDist = math.clamp((r - d1) + 4.5, 6, 19)
                     PE.lastHitboxInfo = string.format("Circle(r%.0f)%s", gtRange, inCircle and " IN" or " OUT")
-                    return inCircle, evadeDir, "Circle", d, exitDist
+                    return inCircle, evadeDir, "Circle", d1, exitDist
                 end
             end
 
-            -- 3. Unified Accurate Melee / Skill Geometry (No over-inflated lunge on stationary M1!)
+            -- 3. Unified Accurate Melee / Skill Geometry (No double-counted lunge on long dashes!)
             local scale = getAttackerScale(attacker)
-            local dtPred = (S.parry.predictVelocity and type(remSec) == "number") and math.clamp(remSec, 0, 0.25) or 0
             local predPos = aPos
             local movingToward = false
             if dtPred > 0.01 and aHrp then
@@ -4118,29 +4217,39 @@ do
                     end
                 end
             end
-            -- Only add lunge reach when dash/lunge/crit move OR attacker is actually moving toward us!
             local lungeAdd = 0
             if S.parry.predictVelocity and dtPred > 0.01 then
-                if isDashMove then
-                    lungeAdd = tonumber(lungeBonus) or 4.5
+                if isDashMove and (customRange or 0) >= 16 then
+                    lungeAdd = 0
+                elseif isDashMove then
+                    lungeAdd = math.min(tonumber(lungeBonus) or 4.0, 5.0)
                 elseif movingToward then
-                    lungeAdd = math.min(tonumber(lungeBonus) or 1.6, 2.4)
+                    lungeAdd = math.min(tonumber(lungeBonus) or 1.6, 2.5)
                 end
             end
 
             if isAoe then
-                local effR = (customRange or S.parry.range or 18) * math.max(1, scale * 0.85) + 1.8 + (lungeAdd * 0.5)
-                local dCur = flatRaw.Magnitude
-                local dPred = Vector3.new(hrp.Position.X - predPos.X, 0, hrp.Position.Z - predPos.Z).Magnitude
-                local bestD = math.min(dCur, dPred)
-                local inAoe = (bestD <= effR) and (dy <= 14)
+                local effR = (customRange or S.parry.range or 18) * math.max(1, scale * 0.85) + 1.6 + (lungeAdd * 0.5)
+                local bestD = flatRaw.Magnitude
+                local function testAoePt(pt)
+                    local d1 = Vector3.new(pt.X - aPos.X, 0, pt.Z - aPos.Z).Magnitude
+                    local d2 = Vector3.new(pt.X - predPos.X, 0, pt.Z - predPos.Z).Magnitude
+                    local md = math.min(d1, d2)
+                    if md < bestD then bestD = md end
+                    return md <= effR
+                end
+                local inAoe = (dy <= 14) and (testAoePt(myPosNow)
+                    or (myPosPred and testAoePt(myPosPred))
+                    or (myPosLag and testAoePt(myPosLag))
+                    or false)
                 local exitDist = math.clamp((effR - bestD) + 4.5, 6, 17)
                 return inAoe, awayFlat, "AoE", bestD, exitDist
             end
 
             local reach = (customRange or 9.2) * math.max(1, scale * 0.88) + lungeAdd
+            local isCloseMelee = (not isDashMove and (customRange or 9.2) <= 12.5)
             local backOverlap = (customWidth and customWidth <= 4.5) and 1.0 or (1.8 * scale)
-            local sidePad = (customWidth and customWidth <= 4.5) and 1.4 or 2.8
+            local sidePad = (customWidth and customWidth <= 5.0) and 1.0 or (isDashMove and 1.2 or (isCloseMelee and 2.4 or 1.6))
             local boxW = ((customWidth or 6.6) * math.max(1, scale * 0.88)) + sidePad
             local halfW = boxW * 0.5
 
@@ -4153,19 +4262,27 @@ do
                 local fwd = (aLook.Magnitude > 0.05) and aLook.Unit or Vector3.new(0, 0, -1)
                 local right = Vector3.new(-fwd.Z, 0, fwd.X)
 
-                local function testBoxAt(basePos)
-                    local rf = Vector3.new(hrp.Position.X - basePos.X, 0, hrp.Position.Z - basePos.Z)
+                local function testBoxAt(basePos, pt)
+                    local rf = Vector3.new(pt.X - basePos.X, 0, pt.Z - basePos.Z)
                     local fd = rf:Dot(fwd)
                     local sd = rf:Dot(right)
                     return (fd >= -backOverlap) and (fd <= reach) and (math.abs(sd) <= halfW), fd, sd
                 end
 
-                local inCur, fd1, sd1 = testBoxAt(aPos)
-                local inPred = false
-                if not inCur and predPos ~= aPos then
-                    inPred = testBoxAt(predPos)
+                local inCur, fd1, sd1 = testBoxAt(aPos, myPosNow)
+                local inBox = inCur
+                if not inBox and predPos ~= aPos then
+                    inBox = testBoxAt(predPos, myPosNow)
                 end
-                local inBox = inCur or inPred
+                if not inBox and myPosPred then
+                    inBox = testBoxAt(aPos, myPosPred) or (predPos ~= aPos and testBoxAt(predPos, myPosPred))
+                end
+                if not inBox and myPosLag then
+                    inBox = testBoxAt(aPos, myPosLag) or (predPos ~= aPos and testBoxAt(predPos, myPosLag))
+                end
+                if not inBox and isCloseMelee and rawDist <= (reach * 0.92) and fd1 >= -1.8 and flatRaw.Magnitude > 0.05 and flatRaw.Unit:Dot(fwd) >= 0.55 then
+                    inBox = true
+                end
                 local sideSign = (sd1 >= 0) and 1 or -1
                 local evadeDir = (right * sideSign + (-fwd * 0.25)).Unit
                 local exitDist = math.clamp((halfW - math.abs(sd1)) + 4.0, 5, 13)
@@ -4303,18 +4420,34 @@ do
             local now = os.clock()
             local holdSec = math.clamp((opts and opts.holdSec) or ((S.parry.holdMs or 130) / 1000), 0.08, 0.34)
 
-            -- Multi-attacker protection: if a FRESH parry window is ALREADY open (< 0.14s old), DO NOT drop Block!
-            -- For multi-hit follow-ups (>= 0.085s old), fall through to ReTap so each kick/slash opens a fresh Perfect Parry window!
+            -- Multi-attacker protection: only ExtendWindow for a different attacker if their impact lands inside our fresh Perfect Parry window!
             local isMultiHit = (opts and opts.multiHit == true)
-            local extCutoff = isMultiHit and 0.085 or 0.14
-            if actionType == "Block" and PE.parryWindowActive and (now - PE.parryWindowStartedAt) < extCutoff then
+            local lastCtx = PE.lastDefendCtx
+            local isDifferentAttacker = (attacker ~= nil and lastCtx ~= nil and lastCtx.attacker ~= nil and lastCtx.attacker ~= attacker)
+            local isDodgeOverride = (actionType == "Dodge" and lastCtx ~= nil and lastCtx.actionType == "Block")
+            local winAge = now - (PE.parryWindowStartedAt or 0)
+            local impactAt = (opts and opts.impactAt) or (now + 0.065)
+            local canExtend = false
+            if actionType == "Block" and PE.parryWindowActive then
+                if isDifferentAttacker then
+                    canExtend = (winAge < 0.055) and ((impactAt - PE.parryWindowStartedAt) <= 0.115)
+                else
+                    local extCutoff = isMultiHit and 0.085 or 0.14
+                    canExtend = (winAge < extCutoff)
+                end
+            end
+
+            if canExtend then
                 local extHold = math.clamp(holdSec, 0.09, 0.24)
-                if opts and opts.facePos then facePosition(opts.facePos, extHold + 0.04) else faceAttacker(attacker, extHold + 0.04) end
-                if attacker and PE.lastDefendCtx and PE.lastDefendCtx.attacker ~= attacker then
+                if opts and opts.facePos then facePosition(opts.facePos, extHold + 0.04, impactAt) else faceAttacker(attacker, extHold + 0.04, impactAt) end
+                if isDifferentAttacker then
+                    PE.windowCoveredUntil = math.max(PE.windowCoveredUntil or 0, impactAt + 0.04)
+                end
+                if attacker and lastCtx and lastCtx.attacker ~= attacker then
                     local extAct = PE.activeAnims[attacker]
-                    PE.lastDefendCtx.attacker = attacker
-                    PE.lastDefendCtx.source = tostring(sourceLabel or actionType)
-                    PE.lastDefendCtx.animId = (opts and opts.animId) or (extAct and extAct.id) or nil
+                    lastCtx.attacker = attacker
+                    lastCtx.source = tostring(sourceLabel or actionType)
+                    lastCtx.animId = (opts and opts.animId) or (extAct and extAct.id) or nil
                 end
                 PE.blockToken = PE.blockToken + 1
                 local extToken = PE.blockToken
@@ -4329,7 +4462,7 @@ do
                 return true
             end
 
-            local minGlobalGap = isMultiHit and 0.075 or 0.11
+            local minGlobalGap = isDodgeOverride and 0 or (isDifferentAttacker and 0.045 or (isMultiHit and 0.075 or 0.11))
             if (now - PE.lastDefendGlobal) < minGlobalGap then return false end
             if attacker then
                 local prev = PE.lastDefendByAttacker[attacker]
@@ -4379,6 +4512,9 @@ do
                     if not triggerClientProfileState(char, "TriggerDodge", dirKey) then
                         fireCharRemote("Dodge", dirKey)
                     end
+                    if opts and opts.isDashEvade and S.parry.smartEvade and evadeDir then
+                        performSmartEvadeStep(char, evadeDir, exitDist)
+                    end
                 else
                     local dashed = triggerClientProfileState(char, "TriggerDash", dirKey)
                     if not dashed then
@@ -4398,7 +4534,7 @@ do
             end
 
             -- Block / Parry execution
-            if opts and opts.facePos then facePosition(opts.facePos, holdSec + 0.04) else faceAttacker(attacker, holdSec + 0.04) end
+            if opts and opts.facePos then facePosition(opts.facePos, holdSec + 0.04, impactAt) else faceAttacker(attacker, holdSec + 0.04, impactAt) end
             S.parry.parryCount = S.parry.parryCount + 1
             PE.blockToken = PE.blockToken + 1
             local myToken = PE.blockToken
@@ -4417,7 +4553,7 @@ do
             end
 
             local retapNote = nil
-            local retapAge = isMultiHit and 0.085 or 0.14
+            local retapAge = isDifferentAttacker and 0.055 or (isMultiHit and 0.085 or 0.14)
             if (st == "Blocking" or PE.parryWindowActive) and (now - PE.parryWindowStartedAt) >= retapAge then
                 -- Stale guard / multi-hit next tick -> re-tap 1 frame to open fresh Perfect Parry window!
                 retapNote = "ReTap"
@@ -4448,45 +4584,84 @@ do
                 for i = #PE.pending, 1, -1 do
                     local ex = PE.pending[i]
                     if not ex.cancelled and ex.attacker == attacker then
-                        local dt = math.abs((ex.hitAt or now) - (spec.hitAt or now))
-                        if spec.attackId and ex.attackId == spec.attackId and (not spec.laneKey or ex.laneKey == spec.laneKey) then
-                            if prio >= (ex.priority or 1) then
-                                ex.hitAt = spec.hitAt
-                                ex.actionType = spec.actionType
-                                ex.source = spec.source
-                                ex.priority = prio
-                                if spec.hasGroundGeo then
-                                    ex.range = spec.range or ex.range
-                                    ex.aoe = true
-                                    ex.requireFacing = false
-                                end
-                                ex.holdSec = spec.holdSec or ex.holdSec
-                            end
-                            return ex
-                        elseif dt <= 0.45 and not (spec.laneKey and ex.laneKey) and not (spec.fixedPos and ex.fixedPos) then
-                            if prio > (ex.priority or 1) then
-                                -- Preserve exact AnimID hitbox geometry & explicit Dodge classification if new signal has NO GroundTelegraph!
-                                if not spec.hasGroundGeo and ex.animId then
+                        if prio >= 2 and ((ex.priority or 1) <= 1 or ex.isFallback) then
+                            ex.cancelled = true
+                        else
+                            local dt = math.abs((ex.hitAt or now) - (spec.hitAt or now))
+                            if spec.attackId and ex.attackId == spec.attackId and (not spec.laneKey or ex.laneKey == spec.laneKey) then
+                                if prio >= (ex.priority or 1) then
                                     ex.hitAt = spec.hitAt
-                                    if ex.actionType ~= "Dodge" then
+                                    if ex.forceDodge or spec.forceDodge then
+                                        ex.forceDodge = true
+                                        ex.actionType = "Dodge"
+                                    else
                                         ex.actionType = spec.actionType
                                     end
-                                    ex.source = spec.source .. "(" .. tostring(ex.animName or ex.animId) .. ")"
+                                    ex.source = spec.source
                                     ex.priority = prio
+                                    ex.holdUntil = spec.holdUntil or ex.holdUntil
+                                    if spec.gtSnapshot then
+                                        ex.gtSnapshot = spec.gtSnapshot
+                                    end
+                                    if spec.hasGroundGeo then
+                                        ex.range = spec.range or ex.range
+                                        ex.aoe = spec.aoe == true
+                                        ex.requireFacing = spec.requireFacing ~= false
+                                    end
                                     ex.holdSec = spec.holdSec or ex.holdSec
+                                end
+                                return ex
+                            elseif spec.fromTelegraph and ex.isMultiFollowup and dt <= 0.35 then
+                                ex.hitAt = spec.hitAt
+                                if ex.forceDodge or spec.forceDodge then
+                                    ex.forceDodge = true
+                                    ex.actionType = "Dodge"
+                                else
+                                    ex.actionType = spec.actionType
+                                end
+                                if spec.gtSnapshot then ex.gtSnapshot = spec.gtSnapshot end
+                                return ex
+                            elseif dt <= 1.25 and not (spec.laneKey and ex.laneKey) and not (spec.fixedPos and ex.fixedPos) then
+                                if prio > (ex.priority or 1) then
+                                    -- Preserve exact AnimID hitbox geometry, dash metadata & multi-hit chain when upgrading!
+                                    if not spec.hasGroundGeo and ex.animId then
+                                        ex.hitAt = spec.hitAt
+                                        if ex.forceDodge or spec.forceDodge then
+                                            ex.forceDodge = true
+                                            ex.actionType = "Dodge"
+                                        elseif spec.fromTelegraph then
+                                            ex.actionType = spec.actionType
+                                        elseif ex.actionType ~= "Dodge" then
+                                            ex.actionType = spec.actionType
+                                        end
+                                        ex.source = spec.source .. "(" .. tostring(ex.animName or ex.animId) .. ")"
+                                        ex.priority = prio
+                                        ex.holdSec = spec.holdSec or ex.holdSec
+                                        ex.holdUntil = spec.holdUntil or ex.holdUntil
+                                        return ex
+                                    end
+                                    if ex.multiHitsLeft and ex.multiHitsLeft > 1 and not spec.multiHits then
+                                        spec.multiHits = ex.multiHitsLeft
+                                        spec.multiInterval = ex.multiInterval
+                                        spec.multiIntervals = ex.multiIntervals
+                                    end
+                                    if ex.isDashMove and not spec.isDashMove then
+                                        spec.isDashMove = true
+                                    end
+                                    if ex.forceDodge then
+                                        spec.forceDodge = true
+                                        spec.actionType = "Dodge"
+                                    end
+                                    spec.dashSpeed = spec.dashSpeed or ex.dashSpeed
+                                    spec.dashMaxDur = spec.dashMaxDur or ex.dashMaxDur
+                                    spec.contactRange = spec.contactRange or ex.contactRange
+                                    spec.chargeReleaseDelay = spec.chargeReleaseDelay or ex.chargeReleaseDelay
+                                    ex.cancelled = true
+                                elseif prio < (ex.priority or 1) then
+                                    return ex
+                                elseif ex.animId and spec.animId and ex.animId == spec.animId and dt <= 0.22 then
                                     return ex
                                 end
-                                -- Preserve multi-hit AnimID chain when GroundTelegraph upgrades hit 1!
-                                if ex.multiHitsLeft and ex.multiHitsLeft > 1 and not spec.multiHits then
-                                    spec.multiHits = ex.multiHitsLeft
-                                    spec.multiInterval = ex.multiInterval
-                                    spec.multiIntervals = ex.multiIntervals
-                                end
-                                ex.cancelled = true
-                            elseif prio < (ex.priority or 1) then
-                                return ex
-                            elseif ex.animId and spec.animId and ex.animId == spec.animId and dt <= 0.22 then
-                                return ex
                             end
                         end
                     end
@@ -4510,13 +4685,25 @@ do
                 hitAt = spec.hitAt or (now + (spec.fallbackSec or 0.35)),
                 createdAt = now,
                 actionType = spec.actionType or "Block",
+                forceDodge = spec.forceDodge == true,
                 source = spec.source or "Unknown",
                 priority = prio,
+                isFallback = spec.isFallback == true,
+                fromTelegraph = spec.fromTelegraph == true,
+                gtSnapshot = spec.gtSnapshot,
+                holdUntil = spec.holdUntil,
                 range = spec.range,
                 width = spec.width,
                 lunge = spec.lunge or 1.6,
                 isDashMove = spec.isDashMove == true,
+                dashSpeed = spec.dashSpeed,
+                dashMaxDur = spec.dashMaxDur,
+                contactRange = spec.contactRange,
+                dashTracking = false,
+                dashStartAt = nil,
+                dashExpireAt = nil,
                 isChargeSkill = spec.isChargeSkill == true,
+                chargeReleaseDelay = spec.chargeReleaseDelay,
                 isProjCast = spec.isProjCast == true,
                 deferToProjWhenCharged = spec.deferToProjWhenCharged == true,
                 projVel = spec.projVel,
@@ -4544,6 +4731,7 @@ do
                 return act and act.id or nil, nil
             end
             if not act or not act.id or not act.entry then return nil, nil end
+            if evKind == "TELEGRAPH" and act.entry.isDashMove == true then return act.id, nil end
             if act.calibratedByParry then return act.id, nil end
             if act.entry.isChargeSkill and evKind ~= "PARRY" then return act.id, nil end
             if act.calibrated then
@@ -4613,6 +4801,7 @@ do
         addConn(RunService.Heartbeat:Connect(function()
             if not S.live or S.unloading or E.FourBluesLoadEpoch ~= loadEpoch then return end
             flushSavedCalibrations(false)
+            applyFaceLockStep()
             if #PE.pending == 0 then return end
             if not S.parry.autoParry then
                 table.clear(PE.pending)
@@ -4621,10 +4810,23 @@ do
 
             local now = os.clock()
             local pingSec = S.parry.pingComp and getPingSec() or 0
-            local leadSec = math.clamp(((S.parry.leadMs or 65) / 1000) + (pingSec * 0.52), 0.035, 0.34)
+            local leadSec = math.clamp(((S.parry.leadMs or 38) / 1000) + (pingSec * 0.45), 0.030, 0.28)
             local char = getChar()
             local myState = char and char:GetAttribute("ServerState") or nil
             local hrp = getHRP(char)
+
+            if #PE.pending > 1 then
+                table.sort(PE.pending, function(a, b)
+                    local ta = a.dashTracking and (now + 0.02) or (a.hitAt or math.huge)
+                    local tb = b.dashTracking and (now + 0.02) or (b.hitAt or math.huge)
+                    if math.abs(ta - tb) < 0.04 then
+                        if a.actionType == "Dodge" and b.actionType ~= "Dodge" then return true end
+                        if b.actionType == "Dodge" and a.actionType ~= "Dodge" then return false end
+                        return (a.priority or 1) > (b.priority or 1)
+                    end
+                    return ta < tb
+                end)
+            end
 
             local i = 1
             while i <= #PE.pending do
@@ -4636,7 +4838,25 @@ do
                     remove = true
                 elseif item.attacker and not isAttackerAliveAndActive(item.attacker) then
                     remove = true
-                else
+                elseif item.isFallback and item.attacker then
+                    local actNow = PE.activeAnims[item.attacker]
+                    local hasPlayingAnim = false
+                    if actNow and actNow.track then
+                        pcall(function() hasPlayingAnim = actNow.track.IsPlaying end)
+                    end
+                    if hasPlayingAnim or hasFreshGroundTelegraph(item.attacker) then
+                        remove = true
+                    else
+                        for _, other in ipairs(PE.pending) do
+                            if other ~= item and not other.cancelled and other.attacker == item.attacker and (other.priority or 1) >= 2 then
+                                remove = true
+                                break
+                            end
+                        end
+                    end
+                end
+
+                if not remove and item.attacker then
                     -- Global SkillCharge + HoldingCritical + BombBodyGlow hold-until-release!
                     local isSkillChg = (item.attacker and item.attacker:GetAttribute("SkillCharge") == true) or false
                     local isCritChg = (item.attacker and item.attacker:GetAttribute("HoldingCritical") == true) or false
@@ -4648,7 +4868,7 @@ do
                         item.hitAt = now + 0.24
                     elseif item.wasCharging then
                         item.wasCharging = false
-                        local releaseDelay = item.wasCritCharging and 0.10 or 0.045
+                        local releaseDelay = item.chargeReleaseDelay or (item.wasCritCharging and 0.10 or 0.045)
                         item.wasCritCharging = false
                         local aPos = item.attacker and getModelPosition(item.attacker) or nil
                         local distNow = (aPos and hrp) and (aPos - hrp.Position).Magnitude or 0
@@ -4670,14 +4890,14 @@ do
                             tLen = item.track.Length
                             tSpd = math.abs(item.track.Speed)
                         end)
-                        if not playing and not item.isMultiFollowup then
+                        if not playing and not item.isMultiFollowup and not item.dashTracking then
                             local keepForFlight = (item.projVel ~= nil) and ((item.hitAt - now) > -0.04) and ((item.hitAt - now) <= 0.45)
                             if not keepForFlight then
                                 remove = true
                             end
                         elseif playing then
                             curSpd = math.max(0.4, tSpd)
-                            if not isChargingNow and item.priority < 3 and item.hitFrac and tLen > 0.10 and tSpd > 0.05 and not item.isMultiFollowup then
+                            if not isChargingNow and not item.dashTracking and item.priority < 3 and item.hitFrac and tLen > 0.10 and tSpd > 0.05 and not item.isMultiFollowup then
                                 local frac = PE.learned[item.animId] or item.hitFrac
                                 local travel = 0
                                 if item.projVel and item.attacker and hrp then
@@ -4693,97 +4913,248 @@ do
                 end
 
                 if not remove then
-                    local rem = item.hitAt - now
-                    if rem < -0.14 or (now - item.createdAt) > 6.5 then
-                        remove = true
-                    else
-                        local function checkHit(predRem)
-                            if item.lane and hrp then
-                                local inL, evDir, exDist = evalGroundLane(item.lane, hrp.Position)
-                                return inL, evDir, "Path", exDist
-                            end
-                            if item.fixedPos and hrp then
-                                local rel = hrp.Position - item.fixedPos
-                                local flat = Vector3.new(rel.X, 0, rel.Z)
-                                local d = flat.Magnitude
-                                local r = item.range or 14
-                                local inZone = (d <= r) and (math.abs(rel.Y) <= 18)
-                                local evDir = (d > 0.05) and flat.Unit or Vector3.new(0, 0, 1)
-                                return inZone, evDir, "FixedZone", math.clamp((r - d) + 4.5, 6, 18)
-                            end
-                            local inB, evDir, hbTag, _, exDist = evalAttackHitbox(
-                                item.attacker, item.range, item.aoe, item.requireFacing, item.width, predRem, item.lunge, item.isDashMove
-                            )
-                            return inB, evDir, hbTag, exDist
-                        end
+                    if item.dashTracking then
+                        local aHrp = item.attacker and item.attacker:IsA("Model") and item.attacker:FindFirstChild("HumanoidRootPart") or nil
+                        if now > (item.dashExpireAt or 0) or not aHrp or not hrp then
+                            remove = true
+                        else
+                            local rawAVel = aHrp.AssemblyLinearVelocity
+                            local aVelXZ = Vector3.new(rawAVel.X, 0, rawAVel.Z)
+                            local dtFrame = item.prevAt and (now - item.prevAt) or 0
+                            local empVel = (item.prevPos and dtFrame > 0.005)
+                                and (Vector3.new(aHrp.Position.X - item.prevPos.X, 0, aHrp.Position.Z - item.prevPos.Z) / dtFrame)
+                                or Vector3.zero
+                            item.prevPos = aHrp.Position
+                            item.prevAt = now
+                            local liveVel = (aVelXZ.Magnitude >= empVel.Magnitude) and aVelXZ or empVel
+                            local liveSpd = liveVel.Magnitude
 
-                        -- Pre-impact M1 yield (~0.36s ahead) & Early ShiftLock-proof 360° pre-face (~65ms before Block!)
-                        if rem <= 0.36 and rem > -0.05 then
-                            local inBox = checkHit(math.max(0, rem))
-                            if inBox then
-                                if S.parry.pauseM1ForParry then
-                                    S.parry.parryingUntil = math.max(S.parry.parryingUntil or 0, item.hitAt + 0.12)
+                            local rawMyVel = hrp.AssemblyLinearVelocity
+                            local myVelXZ = Vector3.new(rawMyVel.X, 0, rawMyVel.Z)
+                            if myVelXZ.Magnitude > 120 then myVelXZ = Vector3.zero end
+
+                            local dashDir
+                            if liveSpd >= 12 then
+                                dashDir = liveVel.Unit
+                            else
+                                local liveGT = snapshotGroundTelegraph(item.attacker, item.range)
+                                if liveGT and liveGT.fwd then
+                                    dashDir = liveGT.fwd
+                                else
+                                    local lv = Vector3.new(aHrp.CFrame.LookVector.X, 0, aHrp.CFrame.LookVector.Z)
+                                    dashDir = (lv.Magnitude > 0.05) and lv.Unit or Vector3.new(0, 0, -1)
                                 end
-                                if S.parry.autoFace and item.actionType == "Block" and rem <= (leadSec + 0.065) then
-                                    if item.fixedPos then
-                                        facePosition(item.fixedPos, math.max(0.16, rem + 0.10))
-                                    elseif item.attacker then
-                                        faceAttacker(item.attacker, math.max(0.16, rem + 0.10))
+                            end
+                            local dashRight = Vector3.new(-dashDir.Z, 0, dashDir.X)
+                            local relNow = Vector3.new(hrp.Position.X - aHrp.Position.X, 0, hrp.Position.Z - aHrp.Position.Z)
+                            local alongNow = relNow:Dot(dashDir)
+                            local perpNow = math.abs(relNow:Dot(dashRight))
+
+                            if alongNow < -4.0 and liveSpd >= 12 then
+                                remove = true
+                            else
+                                local closingSpd = (liveSpd >= 12) and (liveVel - myVelXZ):Dot(dashDir) or (item.dashSpeed or 65)
+                                local contactR = item.contactRange or 9.5
+                                local corridorHalfW = ((item.width or 7.5) * 0.5) + 1.1
+                                local dy = math.abs(hrp.Position.Y - aHrp.Position.Y)
+                                local dashEta = (closingSpd > 8) and math.max(0, (alongNow - contactR) / closingSpd) or 9.9
+                                local dtP = math.clamp(dashEta, 0, 0.25)
+                                local relPred = relNow + myVelXZ * dtP
+                                local alongPred = relPred:Dot(dashDir)
+                                local perpPred = math.abs(relPred:Dot(dashRight))
+
+                                local inCorridor = (dy <= 10)
+                                    and (alongNow >= -2.5)
+                                    and (alongNow <= (item.range or 36) + 5.0)
+                                    and ((perpNow <= corridorHalfW) or (perpPred <= corridorHalfW and alongPred >= -2.5))
+
+                                if inCorridor and (closingSpd > 8 or alongNow <= contactR) then
+                                    if dashEta <= 0.36 and S.parry.pauseM1ForParry then
+                                        S.parry.parryingUntil = math.max(S.parry.parryingUntil or 0, now + dashEta + 0.14)
                                     end
-                                end
-                            end
-                        end
-
-                        if rem <= leadSec then
-                            local canDeferForIdle = (myState == "Attacking" or myState == "CriticalAttacking") and rem > -0.015
-                            if not canDeferForIdle then
-                                local inBox, evadeDir, hbTag, exitDist = checkHit(math.max(0, rem))
-                                if inBox then
-                                    local act = item.actionType
-                                    if item.attacker and item.attackId and item.attacker:GetAttribute("TelegraphAttackId") == item.attackId then
-                                        local liveKind = item.attacker:GetAttribute("TelegraphKind")
-                                        if type(liveKind) == "string" and liveKind ~= "" then
-                                            local liveAct = classifyTelegraphKind(liveKind, char)
-                                            if liveAct == "Dodge" then act = "Dodge" end
+                                    if S.parry.autoFace and item.actionType == "Block" and dashEta <= (leadSec + 0.12) then
+                                        faceAttacker(item.attacker, math.max(0.16, dashEta + 0.10))
+                                    end
+                                    local dashTriggerWin = (item.actionType == "Dodge") and math.max(leadSec + 0.09, 0.17) or leadSec
+                                    local closeSafety = (relNow.Magnitude <= contactR and dy <= 10 and alongNow >= -2.5 and perpNow <= corridorHalfW)
+                                    if dashEta <= dashTriggerWin or closeSafety then
+                                        local isMultiChain = (item.multiHitsLeft > 1)
+                                        local rawInt = (item.multiIntervals and item.multiIntervals[item.multiHitStep]) or item.multiInterval
+                                        local scaledInt = (rawInt and rawInt > 0.08) and math.clamp(rawInt / curSpd, 0.11, 0.65) or 0
+                                        local defHold = item.holdSec
+                                        if isMultiChain and scaledInt > 0 then
+                                            defHold = math.min((S.parry.holdMs or 130) / 1000, math.max(0.08, scaledInt - 0.045))
+                                        end
+                                        local sideSign = (relNow:Dot(dashRight) >= 0) and 1 or -1
+                                        local evadeDir = (dashRight * sideSign + (-dashDir * 0.25)).Unit
+                                        local exitDist = math.clamp((corridorHalfW - perpNow) + 4.5, 5, 14)
+                                        local fired = executeDefense(item.actionType, item.attacker, item.source, {
+                                            holdSec = defHold,
+                                            facePos = item.fixedPos,
+                                            evadeDir = evadeDir,
+                                            exitDist = exitDist,
+                                            animId = item.animId,
+                                            hb = "DashIntercept",
+                                            multiHit = isMultiChain,
+                                            isDashEvade = (item.actionType == "Dodge"),
+                                        })
+                                        if fired then
+                                            if item.multiHitsLeft > 1 and scaledInt > 0 then
+                                                item.dashTracking = false
+                                                item.multiHitsLeft = item.multiHitsLeft - 1
+                                                item.multiHitStep = (item.multiHitStep or 1) + 1
+                                                item.isMultiFollowup = true
+                                                item.hitAt = now + math.min(dashEta, leadSec) + scaledInt
+                                                item.holdSec = math.min((S.parry.holdMs or 130) / 1000, math.max(0.08, scaledInt - 0.045))
+                                            else
+                                                remove = true
+                                            end
                                         end
                                     end
-                                    if act == "Block" and item.source and string.find(item.source, "Guardbreak", 1, true) and isPostureCritical(char) then
-                                        act = "Dodge"
+                                end
+                            end
+                        end
+                    else
+                        local rem = item.hitAt - now
+                        if rem < -0.14 or (now - item.createdAt) > 6.5 then
+                            remove = true
+                        else
+                            local function checkHit(predRem)
+                                if item.lane and hrp then
+                                    local rawMyVel = hrp.AssemblyLinearVelocity
+                                    local myVelXZ = Vector3.new(rawMyVel.X, 0, rawMyVel.Z)
+                                    local inL, evDir, exDist = evalGroundLane(item.lane, hrp.Position, myVelXZ, math.clamp(predRem or 0, 0, 0.25))
+                                    return inL, evDir, "Path", exDist
+                                end
+                                if item.fixedPos and hrp then
+                                    local rel = hrp.Position - item.fixedPos
+                                    local flat = Vector3.new(rel.X, 0, rel.Z)
+                                    local d = flat.Magnitude
+                                    local r = item.range or 14
+                                    local inZone = (d <= r) and (math.abs(rel.Y) <= 18)
+                                    local evDir = (d > 0.05) and flat.Unit or Vector3.new(0, 0, 1)
+                                    return inZone, evDir, "FixedZone", math.clamp((r - d) + 4.5, 6, 18)
+                                end
+                                local inB, evDir, hbTag, _, exDist = evalAttackHitbox(
+                                    item.attacker, item.range, item.aoe, item.requireFacing, item.width, predRem, item.lunge, item.isDashMove, item.gtSnapshot
+                                )
+                                return inB, evDir, hbTag, exDist
+                            end
+
+                            -- Enter Dynamic Dash-Intercept mode if dash is launching from afar!
+                            local enteredDashTrack = false
+                            if item.isDashMove and not item.aoe and not item.fixedPos and not item.lane and not item.isMultiFollowup and rem <= leadSec and item.attacker and hrp then
+                                local aPos = getModelPosition(item.attacker)
+                                local contactR = item.contactRange or 9.5
+                                if aPos and Vector3.new(hrp.Position.X - aPos.X, 0, hrp.Position.Z - aPos.Z).Magnitude > (contactR + 1.5) then
+                                    item.dashTracking = true
+                                    item.dashStartAt = now
+                                    item.dashExpireAt = math.max(now + (item.dashMaxDur or 0.85), (item.holdUntil or 0) + 0.10)
+                                    enteredDashTrack = true
+                                end
+                            end
+
+                            if not enteredDashTrack then
+                                -- Pre-impact M1 yield (~0.36s ahead) & Early ShiftLock-proof 360° pre-face (~120ms before Block!)
+                                if rem <= 0.36 and rem > -0.05 then
+                                    local inBox = checkHit(math.max(0, rem))
+                                    if inBox then
+                                        if S.parry.pauseM1ForParry then
+                                            S.parry.parryingUntil = math.max(S.parry.parryingUntil or 0, item.hitAt + 0.12)
+                                        end
+                                        if S.parry.autoFace and item.actionType == "Block" and rem <= (leadSec + 0.12) then
+                                            if item.fixedPos then
+                                                facePosition(item.fixedPos, math.max(0.16, rem + 0.10), item.hitAt)
+                                            elseif item.attacker then
+                                                faceAttacker(item.attacker, math.max(0.16, rem + 0.10), item.hitAt)
+                                            end
+                                        end
                                     end
-                                    local isMultiChain = item.isMultiFollowup or (item.multiHitsLeft > 1)
-                                    local rawInt = (item.multiIntervals and item.multiIntervals[item.multiHitStep]) or item.multiInterval
-                                    local scaledInt = (rawInt and rawInt > 0.08) and math.clamp(rawInt / curSpd, 0.11, 0.65) or 0
-                                    local defHold = item.holdSec
-                                    if isMultiChain and scaledInt > 0 then
-                                        defHold = math.min((S.parry.holdMs or 130) / 1000, math.max(0.08, scaledInt - 0.045))
-                                    end
-                                    local fired = executeDefense(act, item.attacker, item.source, {
-                                        holdSec = defHold,
-                                        facePos = item.fixedPos,
-                                        evadeDir = evadeDir,
-                                        exitDist = exitDist,
-                                        animId = item.animId,
-                                        hb = hbTag,
-                                        multiHit = isMultiChain,
-                                    })
-                                    if fired then
-                                        if item.multiHitsLeft > 1 and scaledInt > 0 then
-                                            item.multiHitsLeft = item.multiHitsLeft - 1
-                                            item.multiHitStep = (item.multiHitStep or 1) + 1
-                                            item.isMultiFollowup = true
-                                            -- Anchor next hit to previous impact time (NOT now + scaledInt, which drifted earlier by leadSec per hit!)
-                                            item.hitAt = math.max(now + 0.04, item.hitAt + scaledInt)
-                                            item.holdSec = math.min((S.parry.holdMs or 130) / 1000, math.max(0.08, scaledInt - 0.045))
-                                        else
+                                end
+
+                                local triggerWin = (item.actionType == "Dodge") and math.max(leadSec + 0.08, 0.16) or leadSec
+                                if rem <= triggerWin then
+                                    local canDeferForIdle = (myState == "Attacking" or myState == "CriticalAttacking") and rem > -0.015
+                                    if not canDeferForIdle then
+                                        local inBox, evadeDir, hbTag, exitDist = checkHit(math.max(0, rem))
+                                        if inBox then
+                                            local act = item.forceDodge and "Dodge" or item.actionType
+                                            if not item.forceDodge and item.attacker and item.attackId and item.attacker:GetAttribute("TelegraphAttackId") == item.attackId then
+                                                local liveKind = item.attacker:GetAttribute("TelegraphKind")
+                                                if type(liveKind) == "string" and liveKind ~= "" then
+                                                    local liveAct = classifyTelegraphKind(liveKind, char)
+                                                    if liveAct == "Dodge" then act = "Dodge" end
+                                                end
+                                            end
+                                            if act == "Block" and item.source and string.find(item.source, "Guardbreak", 1, true) and isPostureCritical(char) then
+                                                act = "Dodge"
+                                            end
+                                            local bilateralFacePos = item.fixedPos
+                                            if act == "Block" and not bilateralFacePos and item.attacker and hrp then
+                                                local p1 = getModelPosition(item.attacker)
+                                                if p1 then
+                                                    local u1 = Vector3.new(p1.X - hrp.Position.X, 0, p1.Z - hrp.Position.Z)
+                                                    if u1.Magnitude > 0.2 then
+                                                        u1 = u1.Unit
+                                                        for _, other in ipairs(PE.pending) do
+                                                            if other ~= item and not other.cancelled and other.actionType == "Block"
+                                                                and other.attacker and other.attacker ~= item.attacker
+                                                                and math.abs((other.hitAt or 0) - item.hitAt) <= 0.14 then
+                                                                local p2 = getModelPosition(other.attacker)
+                                                                if p2 and (p2 - hrp.Position).Magnitude <= ((other.range or 14) + 5) then
+                                                                    local u2 = Vector3.new(p2.X - hrp.Position.X, 0, p2.Z - hrp.Position.Z)
+                                                                    if u2.Magnitude > 0.2 then
+                                                                        u2 = u2.Unit
+                                                                        if u1:Dot(u2) > -0.75 then
+                                                                            local midDir = (u1 + u2)
+                                                                            if midDir.Magnitude > 0.05 then
+                                                                                bilateralFacePos = hrp.Position + midDir.Unit * 10
+                                                                            end
+                                                                        end
+                                                                    end
+                                                                    break
+                                                                end
+                                                            end
+                                                        end
+                                                    end
+                                                end
+                                            end
+                                            local isMultiChain = item.isMultiFollowup or (item.multiHitsLeft > 1)
+                                            local rawInt = (item.multiIntervals and item.multiIntervals[item.multiHitStep]) or item.multiInterval
+                                            local scaledInt = (rawInt and rawInt > 0.08) and math.clamp(rawInt / curSpd, 0.11, 0.65) or 0
+                                            local defHold = item.holdSec
+                                            if isMultiChain and scaledInt > 0 then
+                                                defHold = math.min((S.parry.holdMs or 130) / 1000, math.max(0.08, scaledInt - 0.045))
+                                            end
+                                            local fired = executeDefense(act, item.attacker, item.source, {
+                                                holdSec = defHold,
+                                                facePos = bilateralFacePos,
+                                                evadeDir = evadeDir,
+                                                exitDist = exitDist,
+                                                animId = item.animId,
+                                                hb = hbTag,
+                                                multiHit = isMultiChain,
+                                                impactAt = item.hitAt,
+                                            })
+                                            if fired then
+                                                if item.multiHitsLeft > 1 and scaledInt > 0 then
+                                                    item.multiHitsLeft = item.multiHitsLeft - 1
+                                                    item.multiHitStep = (item.multiHitStep or 1) + 1
+                                                    item.isMultiFollowup = true
+                                                    item.hitAt = math.max(now + 0.04, item.hitAt + scaledInt)
+                                                    item.holdSec = math.min((S.parry.holdMs or 130) / 1000, math.max(0.08, scaledInt - 0.045))
+                                                else
+                                                    remove = true
+                                                end
+                                            elseif rem <= ((myState == "Stunned" or myState == "KnockedDown" or myState == "PostureBroken") and -0.055 or -0.02) then
+                                                remove = true
+                                            end
+                                        elseif rem <= -0.075 then
+                                            local d, f, s = getRelCoords(item.attacker)
+                                            pushLog("SKIP", item.attacker, item.source, { animId = item.animId, dist = d, fwd = f, side = s, hb = hbTag, mySt = tostring(myState), note = hbTag })
                                             remove = true
                                         end
-                                    elseif rem <= -0.02 then
-                                        remove = true
                                     end
-                                elseif rem <= 0.01 then
-                                    local d, f, s = getRelCoords(item.attacker)
-                                    pushLog("SKIP", item.attacker, item.source, { animId = item.animId, dist = d, fwd = f, side = s, hb = hbTag, mySt = tostring(myState), note = hbTag })
-                                    remove = true
                                 end
                             end
                         end
@@ -4840,6 +5211,46 @@ do
                         note = note,
                     })
                 end))
+                local prevState = char:GetAttribute("ServerState")
+                addConn(char:GetAttributeChangedSignal("ServerState"):Connect(function()
+                    if not S.live or S.unloading or E.FourBluesLoadEpoch ~= loadEpoch then return end
+                    local curSt = char:GetAttribute("ServerState")
+                    local wasCC = (prevState == "Stunned" or prevState == "KnockedDown" or prevState == "PostureBroken")
+                    prevState = curSt
+                    if not wasCC or not S.parry.autoParry then return end
+                    if curSt == "Stunned" or curSt == "KnockedDown" or curSt == "PostureBroken" or curSt == "Unconscious" or curSt == "Dying" then return end
+                    local now = os.clock()
+                    local pingSec = S.parry.pingComp and getPingSec() or 0
+                    local leadSec = math.clamp(((S.parry.leadMs or 38) / 1000) + (pingSec * 0.45), 0.030, 0.28)
+                    local hrp = getHRP(char)
+                    if not hrp then return end
+                    for _, item in ipairs(PE.pending) do
+                        if not item.cancelled and not item.dashTracking and item.hitAt then
+                            local rem = item.hitAt - now
+                            if rem <= (leadSec + 0.03) and rem >= -0.06 then
+                                local inBox, evadeDir, hbTag, exitDist = evalAttackHitbox(
+                                    item.attacker, item.range, item.aoe, item.requireFacing, item.width, math.max(0, rem), item.lunge, item.isDashMove, item.gtSnapshot
+                                )
+                                if inBox then
+                                    local act = item.forceDodge and "Dodge" or item.actionType
+                                    if executeDefense(act, item.attacker, item.source, {
+                                        holdSec = item.holdSec,
+                                        facePos = item.fixedPos,
+                                        evadeDir = evadeDir,
+                                        exitDist = exitDist,
+                                        animId = item.animId,
+                                        hb = hbTag,
+                                        multiHit = item.isMultiFollowup or (item.multiHitsLeft > 1),
+                                        impactAt = item.hitAt,
+                                    }) then
+                                        if item.multiHitsLeft <= 1 then item.cancelled = true end
+                                        break
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end))
             end
             if LocalPlayer.Character then attachMyCharImpactWatcher(LocalPlayer.Character) end
             addConn(LocalPlayer.CharacterAdded:Connect(function(c)
@@ -4877,15 +5288,21 @@ do
                         local hitAt = useAttr and serverToClock(activeUntil) or (os.clock() + estDurSec)
                         local atkId = model:GetAttribute("TelegraphAttackId")
 
-                        -- CRITICAL FIX: Inherit active AnimID's exact Front Box when NO GroundTelegraph is present!
                         local actAnim = PE.activeAnims[model]
                         local entry = actAnim and actAnim.entry or nil
                         local gtRange = tonumber(model:GetAttribute("GroundTelegraphRange")) or 0
-                        local rng = hasGeo and math.max(S.parry.range or 28, gtRange + 6) or (entry and entry.range or 9.8)
-                        local wid = (not hasGeo and entry and entry.width) or 7.0
-                        local lunge = (not hasGeo and entry and entry.lunge) or 1.8
-                        local isAoe = hasGeo or (entry and entry.aoe == true) or false
-                        local isDash = forceDash or (not hasGeo and entry and entry.isDashMove == true) or false
+                        local gtSnap = hasGeo and snapshotGroundTelegraph(model, gtRange) or nil
+                        local isCircleGeo = (gtSnap and gtSnap.lowShape == "circle") or false
+                        local rng = gtSnap and gtSnap.range or (hasGeo and math.max(S.parry.range or 28, gtRange + 6) or (entry and entry.range or 9.8))
+                        local wid = (gtSnap and gtSnap.width) or (entry and entry.width) or 7.0
+                        local lunge = (not gtSnap and entry and entry.lunge) or 1.8
+                        local isAoe = forceAoE or isCircleGeo or (not gtSnap and entry and entry.aoe == true) or false
+                        local isDash = forceDash or (entry and entry.isDashMove == true)
+                            or (gtSnap and gtSnap.lowShape == "box" and gtSnap.range >= 20 and not (entry and entry.isProjCast)) or false
+                        local effAct = (entry and entry.forceDodge) and "Dodge" or actionType
+                        if useAttr and not isDash and label ~= "WhiteFlash:M1" then
+                            hitAt = hitAt + 0.020
+                        end
 
                         if useAttr then
                             calibrateFromEmpiricalImpact(model, hitAt, "TELEGRAPH")
@@ -4896,14 +5313,20 @@ do
                             animId = actAnim and actAnim.id or nil,
                             animName = entry and entry.name or nil,
                             hitAt = hitAt,
-                            actionType = actionType,
+                            actionType = effAct,
+                            forceDodge = entry and entry.forceDodge == true,
                             source = label,
                             priority = 3,
+                            fromTelegraph = true,
+                            gtSnapshot = gtSnap,
                             hasGroundGeo = hasGeo,
                             range = rng,
                             width = wid,
                             lunge = lunge,
                             isDashMove = isDash,
+                            dashSpeed = entry and entry.dashSpeed,
+                            dashMaxDur = entry and entry.dashMaxDur,
+                            contactRange = entry and entry.contactRange,
                             aoe = isAoe,
                             requireFacing = not isAoe,
                         })
@@ -4924,17 +5347,36 @@ do
                         local mState = model:GetAttribute("ServerState") or ""
                         local hasGT = hasFreshGroundTelegraph(model)
                         if not hasGT and mState ~= "Attacking" and mState ~= "CriticalAttacking" and mState ~= "Skill" then return end
+                        if S.parry.parryProjectiles and actE and actE.isProjCast and not actE.isGunM1 and not actE.aoe then
+                            local hrp = getHRP()
+                            local aPos = getModelPosition(model)
+                            if hrp and aPos and Vector3.new(aPos.X - hrp.Position.X, 0, aPos.Z - hrp.Position.Z).Magnitude > 11.5 then
+                                return
+                            end
+                        end
                         local rawDur = (type(duration) == "number" and duration > 0.03) and duration or 0.40
                         if rawDur >= 0.85 and not hasGT and mState ~= "Skill" then return end
                         local isM1Flash = (mState == "Attacking" and rawDur <= 0.28 and not hasGT and not (actE and actE.kind == "Crit"))
-                        local estDur = isM1Flash and (rawDur * 0.38) or (rawDur * 0.80)
+                        local estDur = isM1Flash and (rawDur * 0.25) or (rawDur * 0.80)
                         scheduleFromEffect(model, "Block", estDur, isM1Flash and "WhiteFlash:M1" or "WhiteFlash:Skill", false, rawDur + 0.15)
                     end)
 
                     wrap("TelegraphGlint", function(model, kind, duration)
-                        local kStr = tostring(kind or (model and model:GetAttribute("TelegraphKind")) or "Parryable")
+                        if not model or model == getChar() then return end
+                        local kStr = tostring(kind or (model:GetAttribute("TelegraphKind")) or "Parryable")
                         local act = classifyTelegraphKind(kStr)
                         if not act then return end
+                        local srvNow = Workspace:GetServerTimeNow()
+                        local activeUntil = model:GetAttribute("TelegraphActiveUntil")
+                        if type(activeUntil) == "number" and (activeUntil - srvNow) > 0 and (activeUntil - srvNow) <= 3.0 then
+                            scheduleFromEffect(model, act, activeUntil - srvNow, "Glint:" .. kStr, false, 3.0)
+                            return
+                        end
+                        for _, ex in ipairs(PE.pending) do
+                            if not ex.cancelled and ex.attacker == model and (ex.priority or 1) >= 2 then
+                                return
+                            end
+                        end
                         local dur = (type(duration) == "number" and duration > 0.03) and duration or 0.35
                         scheduleFromEffect(model, act, dur, "Glint:" .. kStr, false, dur + 0.08)
                     end)
@@ -5026,16 +5468,50 @@ do
                         local now = os.clock()
                         local impactClock = now - (getPingSec() * 0.5)
                         S.parry.perfectParryCount = (S.parry.perfectParryCount or 0) + 1
-                        -- Instantly release Block & face lock & zero cooldowns so multi-hit / Phase 2 / 3-bandit chains NEVER drop!
-                        PE.blockToken = PE.blockToken + 1
-                        PE.parryWindowActive = false
-                        releaseFaceLock()
-                        fireCharRemote("Block", false)
-                        PE.lastDefendGlobal = 0
-                        table.clear(PE.lastDefendByAttacker)
-
                         local ctx = PE.lastDefendCtx
                         local att = (ctx and (now - ctx.at) <= 0.6 and ctx.attacker) or findNearestActiveAttacker(24)
+
+                        PE.lastDefendGlobal = 0
+                        table.clear(PE.lastDefendByAttacker)
+                        PE.faceLockHitAt = math.huge
+
+                        local nextImminentAtt = nil
+                        local myHrp = getHRP()
+                        for _, pend in ipairs(PE.pending) do
+                            if not pend.cancelled and pend.actionType == "Block" and (pend.attacker ~= att or att == nil) and pend.hitAt then
+                                local r = pend.hitAt - now
+                                if r >= -0.02 and r <= 0.095 then
+                                    local aPos = pend.attacker and getModelPosition(pend.attacker) or nil
+                                    if not myHrp or not aPos or (aPos - myHrp.Position).Magnitude <= 16 then
+                                        nextImminentAtt = pend.attacker
+                                        break
+                                    end
+                                end
+                            end
+                        end
+
+                        local keepCovered = (PE.windowCoveredUntil and (PE.windowCoveredUntil - now) > 0.01 and (PE.windowCoveredUntil - now) <= 0.12)
+                            or (nextImminentAtt ~= nil)
+                        if keepCovered then
+                            if nextImminentAtt then
+                                faceAttacker(nextImminentAtt, 0.12)
+                            end
+                            PE.blockToken = PE.blockToken + 1
+                            local covToken = PE.blockToken
+                            PE.windowCoveredUntil = 0
+                            task.delay(0.075, function()
+                                if S.live and not S.unloading and PE.blockToken == covToken then
+                                    PE.parryWindowActive = false
+                                    fireCharRemote("Block", false)
+                                end
+                            end)
+                        else
+                            PE.windowCoveredUntil = 0
+                            PE.blockToken = PE.blockToken + 1
+                            PE.parryWindowActive = false
+                            releaseFaceLock()
+                            fireCharRemote("Block", false)
+                        end
                         -- Phase-lock any pending multi-hit chain from this attacker to exact observed parry impact!
                         if att then
                             for _, pend in ipairs(PE.pending) do
@@ -5166,6 +5642,11 @@ do
                     local aPos = getModelPosition(model)
                     local checkR = math.max(effRange, S.parry.range or 28) + (entry.lunge or 2) + 12
                     if not hrp or not aPos or (aPos - hrp.Position).Magnitude > checkR then return end
+                    if S.parry.parryProjectiles and entry.isProjCast and not entry.isGunM1 and not entry.aoe then
+                        if Vector3.new(aPos.X - hrp.Position.X, 0, aPos.Z - hrp.Position.Z).Magnitude > 11.5 then
+                            return
+                        end
+                    end
 
                     local tLen, tSpd = 0, 1
                     pcall(function()
@@ -5202,6 +5683,7 @@ do
                         fallbackSec = estSec,
                         hitAt = now + estSec,
                         actionType = effAction,
+                        forceDodge = entry.forceDodge == true,
                         source = "Anim:" .. tostring(entry.name or idStr),
                         priority = 2,
                         hasGroundGeo = false,
@@ -5209,7 +5691,11 @@ do
                         width = effWidth,
                         lunge = entry.lunge or 1.6,
                         isDashMove = entry.isDashMove == true,
+                        dashSpeed = entry.dashSpeed,
+                        dashMaxDur = entry.dashMaxDur,
+                        contactRange = entry.contactRange,
                         isChargeSkill = entry.isChargeSkill == true,
+                        chargeReleaseDelay = entry.chargeReleaseDelay,
                         isProjCast = entry.isProjCast == true,
                         deferToProjWhenCharged = entry.deferToProjWhenCharged == true,
                         projVel = entry.projVel,
@@ -5248,6 +5734,15 @@ do
                 local hasGeo = hasFreshGroundTelegraph(model)
                 local actAnim = PE.activeAnims[model]
                 local entry = actAnim and actAnim.entry or nil
+                local gtSnap = hasGeo and snapshotGroundTelegraph(model, gtRange) or nil
+                local isCircleGeo = (gtSnap and gtSnap.lowShape == "circle") or false
+                local isAoe = isCircleGeo or (not gtSnap and entry and entry.aoe == true) or false
+                local isDash = (entry and entry.isDashMove == true)
+                    or (gtSnap and gtSnap.lowShape == "box" and gtSnap.range >= 20 and not (entry and entry.isProjCast)) or false
+                local effAct = (entry and entry.forceDodge) and "Dodge" or act
+                if not isDash then
+                    hitAt = hitAt + 0.020
+                end
                 local holdUntil = serverToClock(model:GetAttribute("TelegraphHoldUntil"))
                 local holdSec = (holdUntil and holdUntil > hitAt)
                     and math.clamp(holdUntil - hitAt + 0.08, 0.12, 0.34)
@@ -5260,16 +5755,23 @@ do
                     animId = actAnim and actAnim.id or nil,
                     animName = entry and entry.name or nil,
                     hitAt = hitAt,
-                    actionType = act,
+                    actionType = effAct,
+                    forceDodge = entry and entry.forceDodge == true,
                     source = "Telegraph:" .. kind,
                     priority = 3,
+                    fromTelegraph = true,
+                    gtSnapshot = gtSnap,
+                    holdUntil = holdUntil,
                     hasGroundGeo = hasGeo,
-                    range = hasGeo and math.max(S.parry.range or 28, gtRange + 6) or (entry and entry.range or 10.5),
-                    width = (not hasGeo and entry and entry.width) or 7.2,
-                    lunge = (not hasGeo and entry and entry.lunge) or 2.0,
-                    isDashMove = (not hasGeo and entry and entry.isDashMove == true) or false,
-                    aoe = hasGeo or (entry and entry.aoe == true) or false,
-                    requireFacing = not (hasGeo or (entry and entry.aoe == true)),
+                    range = (gtSnap and gtSnap.range) or (entry and entry.range or 10.5),
+                    width = (gtSnap and gtSnap.width) or (entry and entry.width) or 7.2,
+                    lunge = (not gtSnap and entry and entry.lunge) or 2.0,
+                    isDashMove = isDash,
+                    dashSpeed = entry and entry.dashSpeed,
+                    dashMaxDur = entry and entry.dashMaxDur,
+                    contactRange = entry and entry.contactRange,
+                    aoe = isAoe,
+                    requireFacing = not isAoe,
                     holdSec = holdSec,
                 })
             end
@@ -5330,41 +5832,58 @@ do
                     handleEntityGroundPath(model)
                 end))
 
-                -- Layer 3 Fallback: Generic ServerState swing (low priority=1, only fires if unknown AnimID & not charging!)
+                -- Layer 3 Fallback: Generic ServerState swing (low priority=1, deferred 75ms, disabled for Boss skills!)
                 addConn(model:GetAttributeChangedSignal("ServerState"):Connect(function()
                     if not S.live or S.unloading or not S.parry.autoParry or not S.parry.parryMelee then return end
                     local state = model:GetAttribute("ServerState")
                     if state ~= "Attacking" and state ~= "CriticalAttacking" and state ~= "Skill" then return end
                     if not isAttackerAliveAndActive(model) then return end
+                    if state == "Skill" and (model:GetAttribute("MobRank") == "Boss" or model:GetAttribute("BossFatigueMax") ~= nil or model:GetAttribute("BossShares") ~= nil) then
+                        return
+                    end
                     if state == "Skill" and model:GetAttribute("SkillCharge") == true then return end
                     if state == "CriticalAttacking" and model:GetAttribute("HoldingCritical") == true then return end
-                    local actNow = PE.activeAnims[model]
-                    if actNow and actNow.entry and (os.clock() - (actNow.startedAt or 0)) <= 0.65 then
-                        if state == "Skill" and actNow.entry.isSkill then return end
-                        if state == "Attacking" and not actNow.entry.isSkill then return end
-                    end
 
-                    local mRange = (state == "Skill") and (S.parry.range or 18) or 9.6
-                    local hrp = getHRP()
-                    local aPos = getModelPosition(model)
-                    if not hrp or not aPos or (aPos - hrp.Position).Magnitude > (mRange + 6) then return end
+                    local delayWait = 0.075
+                    task.delay(delayWait, function()
+                        if not S.live or S.unloading or E.FourBluesLoadEpoch ~= loadEpoch or not S.parry.autoParry or not S.parry.parryMelee then return end
+                        if not model.Parent or model:GetAttribute("ServerState") ~= state then return end
+                        if not isAttackerAliveAndActive(model) then return end
+                        if hasFreshGroundTelegraph(model) then return end
+                        local actNow = PE.activeAnims[model]
+                        if actNow and actNow.entry and (os.clock() - (actNow.startedAt or 0)) <= 0.70 then
+                            if state == "Skill" and actNow.entry.isSkill then return end
+                            if state == "Attacking" and not actNow.entry.isSkill then return end
+                        end
+                        for _, ex in ipairs(PE.pending) do
+                            if not ex.cancelled and ex.attacker == model and (ex.priority or 1) >= 2 then
+                                return
+                            end
+                        end
 
-                    local windupMs = (state == "CriticalAttacking") and (S.parry.critWindupMs or 420)
-                        or (state == "Skill" and 400 or (S.parry.m1WindupMs or 360))
-                    enqueueThreat({
-                        attacker = model,
-                        hitAt = os.clock() + math.max(0.12, windupMs / 1000),
-                        actionType = "Block",
-                        source = "Fallback:" .. state,
-                        priority = 1,
-                        hasGroundGeo = false,
-                        range = mRange,
-                        width = 6.8,
-                        lunge = (state == "CriticalAttacking" or state == "Skill") and 4.5 or 1.6,
-                        isDashMove = (state == "CriticalAttacking"),
-                        aoe = (state == "Skill"),
-                        requireFacing = (state ~= "Skill"),
-                    })
+                        local mRange = (state == "Skill") and (S.parry.range or 18) or 9.6
+                        local hrp = getHRP()
+                        local aPos = getModelPosition(model)
+                        if not hrp or not aPos or (aPos - hrp.Position).Magnitude > (mRange + 6) then return end
+
+                        local windupMs = (state == "CriticalAttacking") and (S.parry.critWindupMs or 420)
+                            or (state == "Skill" and 400 or (S.parry.m1WindupMs or 360))
+                        enqueueThreat({
+                            attacker = model,
+                            hitAt = os.clock() + math.max(0.08, (windupMs / 1000) - delayWait),
+                            actionType = "Block",
+                            source = "Fallback:" .. state,
+                            priority = 1,
+                            isFallback = true,
+                            hasGroundGeo = false,
+                            range = mRange,
+                            width = 6.8,
+                            lunge = (state == "CriticalAttacking" or state == "Skill") and 4.5 or 1.6,
+                            isDashMove = (state == "CriticalAttacking"),
+                            aoe = (state == "Skill"),
+                            requireFacing = (state ~= "Skill"),
+                        })
+                    end)
                 end))
             end
 
@@ -5560,7 +6079,9 @@ do
                     hookTargetLock(duMod, "Windup2F", 0.59, "Sniper:DoubleUp2F", 1, 0)
                     hookTargetLock(duMod, "Windup2R", 0.69, "Sniper:DoubleUp2R", 2, 0.217)
                     hookTargetLock(findMod(skRoot, "Sniper", "Bomb Dial"), "Windup", 0.49, "Sniper:BombDialLock", 1, 0)
-                    hookTargetLock(findMod(skRoot, "Spearwing", "Jetstream"), "Air1", 0.20, "Spearwing:JetstreamAir", 1, 0)
+                    local jetMod = findMod(skRoot, "Spearwing", "Jetstream")
+                    hookTargetLock(jetMod, "Air1", 0.38, "Spearwing:JetstreamAir", 1, 0)
+                    hookTargetLock(jetMod, "Air11", 0.38, "Spearwing:JetstreamAir11", 1, 0)
 
                     hookModFn(findMod(skRoot, "Rush", "Twin Mistral"), "Windup", function(caster, targets)
                         local myC = getChar()
@@ -5586,7 +6107,43 @@ do
                         end)
                     end
 
-                    hookWindupBox(findMod(skRoot, "Three Sword", "Purgatory"), "Windup", 0.58, "3SS:Purgatory", 30, 12, 14, true, false, 1, 0)
+                    hookWindupBox(jetMod, "Windup", 0.34, "Spearwing:JetstreamGround", 26.0, 7.4, 15.0, true, false, 1, 0)
+                    hookWindupBox(findMod(skRoot, "Three Sword", "Purgatory"), "Windup", 0.58, "3SS:Purgatory", 30, 9.5, 14, true, false, 1, 0)
+                    hookModFn(findMod(skRoot, "Three Sword", "One Thousand Worlds"), "DisableVacuum", function(caster)
+                        if caster and caster ~= getChar() then
+                            enqueueThreat({
+                                attacker = caster, hitAt = os.clock() + 0.12, actionType = "Block",
+                                source = "3SS:OTWRelease", priority = 4, hasGroundGeo = false,
+                                range = 34.0, width = 7.8, lunge = 22.0, contactRange = 8.0, dashSpeed = 155,
+                                isDashMove = true, aoe = false, requireFacing = true,
+                            })
+                        end
+                    end)
+                    hookModFn(findMod(skRoot, "Spearwing", "Nimbus"), "Windup", function(caster)
+                        if caster and caster ~= getChar() then
+                            local hum = caster:FindFirstChildOfClass("Humanoid")
+                            if hum and hum.FloorMaterial == Enum.Material.Air then
+                                enqueueThreat({
+                                    attacker = caster, hitAt = os.clock() + 0.30, actionType = "Block",
+                                    source = "Spearwing:NimbusAirWindup", priority = 3, hasGroundGeo = false,
+                                    range = 12.0, width = 10.5, lunge = 3.0, isDashMove = false,
+                                    aoe = true, requireFacing = false,
+                                })
+                            end
+                        end
+                    end)
+                    hookModFn(findMod(skRoot, "Spearwing", "Whirlwind"), "AirWind", function(caster, stage)
+                        if caster and caster ~= getChar() then
+                            local hits = math.clamp(tonumber(stage) or 1, 1, 4)
+                            enqueueThreat({
+                                attacker = caster, hitAt = os.clock() + 0.24, actionType = "Block",
+                                source = "Spearwing:WhirlwindAir", priority = 3, hasGroundGeo = false,
+                                range = 16.0, width = 14.5, lunge = 7.0, contactRange = 9.0, dashSpeed = 75,
+                                isDashMove = true, aoe = true, requireFacing = false,
+                                multiHits = hits, multiInterval = 0.14,
+                            })
+                        end
+                    end)
                     hookWindupBox(findMod(skRoot, "Two Sword", "Paradise Waterfall"), "Windup", 0.42, "2SS:ParadiseWaterfall", 26, 9.5, 14, true, false, 1, 0)
                     hookWindupBox(findMod(skRoot, "Rush", "Still Wind"), "Windup", 0.40, "Rush:StillWind", 24, 9.5, 14, true, false, 2, 0.13)
 
@@ -5607,6 +6164,28 @@ do
                     hookTargetLock(findMod(skRoot, "FishmanKarate", "Shark-Skin Palm"), "Turned", 0.18, "FK:SharkSkinTurned", 1, 0)
                     hookTargetLock(findMod(skRoot, "Muay Thai", "Wayfinder"), "Gyro", 0.30, "MuayThai:WayfinderLock", 1, 0)
                     hookWindupBox(findMod(skRoot, "Rokushiki", "Rokuogan"), "Foreshadow", 0.30, "Rokushiki:RokuoganBlast", 24, 24, 0, false, true, 1, 0)
+
+                    local blCollierMod = findMod(skRoot, "Black Leg", "Collier")
+                    hookModFn(blCollierMod, "Dash", function(caster)
+                        if caster and caster ~= getChar() then
+                            enqueueThreat({
+                                attacker = caster, hitAt = os.clock() + 0.18, actionType = "Block",
+                                source = "BlackLeg:CollierDash", priority = 3, hasGroundGeo = false,
+                                range = 17.5, width = 6.8, lunge = 10.0, contactRange = 7.5, dashSpeed = 85,
+                                isDashMove = true, aoe = false, requireFacing = true,
+                            })
+                        end
+                    end)
+                    hookModFn(blCollierMod, "Windup2", function(caster)
+                        if caster and caster ~= getChar() then
+                            enqueueThreat({
+                                attacker = caster, hitAt = os.clock() + 0.24, actionType = "Block",
+                                source = "BlackLeg:CollierAir", priority = 3, hasGroundGeo = false,
+                                range = 16.5, width = 10.0, lunge = 8.0, contactRange = 8.5, dashSpeed = 80,
+                                isDashMove = true, aoe = true, requireFacing = false,
+                            })
+                        end
+                    end)
 
                     local sdMod = findMod(skRoot, "Conqueror", "Spirit Domination")
                     hookModFn(sdMod, "Charge", function(caster, _, _, rangesTbl)
@@ -5633,15 +6212,287 @@ do
                     end, true)
 
                     -- 4. Logia / Tremor Fruit Hooks
+                    local tremorCoilAt = setmetatable({}, { __mode = "k" })
+                    local gekishinMod = findMod(skRoot, "Tremor", "Gekishin")
+                    hookModFn(gekishinMod, "Coil", function(caster)
+                        if caster and caster ~= getChar() then
+                            tremorCoilAt[caster] = os.clock()
+                        end
+                    end)
+                    hookModFn(gekishinMod, "LetGo", function(caster)
+                        if not caster or caster == getChar() then return end
+                        local held = math.clamp(os.clock() - (tremorCoilAt[caster] or os.clock()), 0, 1.0)
+                        tremorCoilAt[caster] = nil
+                        if held >= 0.50 then
+                            local act = classifyTelegraphKind("Guardbreak") or "Block"
+                            enqueueThreat({
+                                attacker = caster, hitAt = os.clock() + 0.14, actionType = act,
+                                source = "Tremor:KaishinFull", priority = 4, hasGroundGeo = false,
+                                range = 46, width = 16, lunge = 2, aoe = false, requireFacing = true,
+                            })
+                        elseif held >= 0.26 then
+                            enqueueThreat({
+                                attacker = caster, hitAt = os.clock() + 0.14, actionType = "Block",
+                                source = "Tremor:KaishinHalf", priority = 4, hasGroundGeo = false,
+                                range = 30, width = 9.5, lunge = 2, aoe = false, requireFacing = true,
+                            })
+                        else
+                            enqueueThreat({
+                                attacker = caster, hitAt = os.clock() + 0.12, actionType = "Block",
+                                source = "Tremor:GekishinLow", priority = 4, hasGroundGeo = false,
+                                range = 12, width = 6.5, lunge = 2, aoe = false, requireFacing = true,
+                            })
+                        end
+                    end)
+                    hookModFn(gekishinMod, "Step", function(caster, cf, studs, stepSec)
+                        if caster and caster ~= getChar() and typeof(cf) == "CFrame" then
+                            scheduleRayLane(caster, cf.Position, cf.LookVector, math.max(tonumber(studs) or 10, 6) + 6, tonumber(stepSec) or 0.10, 4.0, "Tremor:GekishinStep", "Block", false)
+                        end
+                    end)
+                    hookModFn(gekishinMod, "Dive", function(caster, fromVec, toVec, diveSec)
+                        if caster and caster ~= getChar() and typeof(fromVec) == "Vector3" and typeof(toVec) == "Vector3" then
+                            local delta = toVec - fromVec
+                            local dur = math.clamp(tonumber(diveSec) or 0.30, 0.08, 1.2)
+                            scheduleRayLane(caster, fromVec, delta, math.max(delta.Magnitude, 8), dur, 5.5, "Tremor:QuakeHammerDive", "Block", false)
+                            scheduleFixedZone(caster, toVec, os.clock() + dur, 10.5, "Tremor:QuakeHammerLand", "Block")
+                        end
+                    end)
+
+                    hookModFn(findMod(skRoot, "Tremor", "Helmet Splitter"), "Lunge", function(caster, cf, dist, dur)
+                        if caster and caster ~= getChar() and typeof(cf) == "CFrame" then
+                            scheduleRayLane(caster, cf.Position, cf.LookVector, math.max(tonumber(dist) or 8, 6) + 4, math.clamp(tonumber(dur) or 0.15, 0.06, 0.6), 4.5, "Tremor:HelmetSplitterLunge", "Dodge", false)
+                        end
+                    end)
+
+                    hookModFn(findMod(skRoot, "Tremor", "Tremor Wave"), "Windup", function(caster)
+                        if caster and caster ~= getChar() then
+                            local aPos = getModelPosition(caster)
+                            if aPos then
+                                scheduleFixedZone(caster, aPos, os.clock() + 0.35, 12.0, "Tremor:Wave", "Block")
+                            end
+                        end
+                    end)
+
+                    hookModFn(findMod(skRoot, "Tremor", "Shima Yurashi"), "Charge", function(caster, startSrv)
+                        if not caster or caster == getChar() or type(startSrv) ~= "number" then return end
+                        task.spawn(function()
+                            local deadline = os.clock() + 1.3
+                            while os.clock() < deadline and S.live and not S.unloading and caster.Parent and caster:GetAttribute("SkillCharge") == true do
+                                local u = math.clamp((Workspace:GetServerTimeNow() - startSrv) / 1.0, 0, 1)
+                                local r = 22 + 18 * u + 2.5
+                                for _, pend in ipairs(PE.pending) do
+                                    if not pend.cancelled and pend.attacker == caster and pend.animId == "82596115744180" then
+                                        pend.range = r
+                                        pend.width = r
+                                    end
+                                end
+                                task.wait(0.08)
+                            end
+                        end)
+                    end)
+
+                    hookModFn(findMod(skRoot, "Tremor", "Shake the World"), "Charge", function(caster, startSrv)
+                        if not caster or caster == getChar() or type(startSrv) ~= "number" then return end
+                        task.spawn(function()
+                            local deadline = os.clock() + 1.3
+                            while os.clock() < deadline and S.live and not S.unloading and caster.Parent and caster:GetAttribute("SkillCharge") == true do
+                                local u = math.clamp((Workspace:GetServerTimeNow() - startSrv) / 1.0, 0, 1)
+                                local r = 20 + 8 * u + 2.5
+                                for _, pend in ipairs(PE.pending) do
+                                    if not pend.cancelled and pend.attacker == caster and pend.animId == "102674284735105" then
+                                        pend.range = r
+                                        pend.width = r
+                                    end
+                                end
+                                task.wait(0.08)
+                            end
+                        end)
+                    end)
+
+                    hookModFn(findMod(skRoot, "Tremor", "Sea Quake"), "Hit", function(caster, cf, charge)
+                        if not caster or caster == getChar() or typeof(cf) ~= "CFrame" then return end
+                        for _, pend in ipairs(PE.pending) do
+                            if not pend.cancelled and pend.attacker == caster and pend.animId == "84882108242262" then
+                                pend.cancelled = true
+                            end
+                        end
+                        local c = (type(charge) == "number") and charge or 0
+                        local u = math.clamp(c, 0, 1)
+                        local grow = math.min(1 + math.clamp(c - 1, 0, 15) * 0.2, 3)
+                        local startDist = 54 + 72 * u
+                        local scale = (1.8 + 1.2 * u) * grow
+                        local wallHalfW = (30 * scale) * 0.5
+                        local eruptR = (36 + 24 * u) * grow
+                        local travelSec = startDist / 90
+                        scheduleRayLane(caster, cf.Position + cf.RightVector * startDist, -cf.RightVector, startDist, travelSec, wallHalfW, "Tremor:SeaQuakeWallR", "Dodge", false)
+                        scheduleRayLane(caster, cf.Position - cf.RightVector * startDist, cf.RightVector, startDist, travelSec, wallHalfW, "Tremor:SeaQuakeWallL", "Dodge", false)
+                        scheduleFixedZone(caster, cf.Position, os.clock() + travelSec, eruptR + 2.5, "Tremor:SeaQuakeErupt", "Dodge")
+                    end)
+
+                    hookModFn(findMod(skRoot, "Tremor", "Bedrock"), "Counter", function(caster)
+                        if caster and caster ~= getChar() then
+                            local aPos = getModelPosition(caster)
+                            if aPos then
+                                scheduleFixedZone(caster, aPos, os.clock() + 0.24, 12.0, "Tremor:BedrockCounter", "Dodge")
+                            end
+                        end
+                    end)
+
+                    local function cancelCasterAnims(caster, idSet)
+                        if not caster or type(idSet) ~= "table" then return end
+                        for _, pend in ipairs(PE.pending) do
+                            if not pend.cancelled and pend.attacker == caster and pend.animId and idSet[pend.animId] then
+                                pend.cancelled = true
+                            end
+                        end
+                    end
+
                     hookModFn(findMod(skRoot, "Flame", "Kagerou"), "Reappear", function(caster, _, toCF, target)
                         if caster and caster ~= getChar() and typeof(toCF) == "CFrame" then
-                            local r = (target == getChar()) and 14 or 10
+                            local r = (target == getChar()) and 9.5 or 7.5
                             scheduleFixedZone(caster, toCF.Position, os.clock() + 0.15, r, "Flame:KagerouCounter", "Block")
                         end
                     end)
                     hookModFn(findMod(skRoot, "Flame", "Flame Emperor"), "SelfNova", function(caster, targetCF, radius)
                         if caster and caster ~= getChar() and typeof(targetCF) == "CFrame" then
                             scheduleFixedZone(caster, targetCF.Position, os.clock() + 0.18, (tonumber(radius) or 40) + 2, "Flame:SelfNova", "Dodge")
+                        end
+                    end)
+
+                    local hikenMod = findMod(skRoot, "Flame", "Hiken")
+                    hookModFn(hikenMod, "Jet", function(caster, cf, studs, slideSec)
+                        if caster and caster ~= getChar() and typeof(cf) == "CFrame" and type(studs) == "number" then
+                            cancelCasterAnims(caster, { ["130573545447950"] = true })
+                            scheduleRayLane(caster, cf.Position, cf.LookVector, math.max(studs, 4) + 2.5, math.clamp(tonumber(slideSec) or 0.14, 0.08, 0.45), 3.1, "Flame:HikenJet", "Block", false)
+                        end
+                    end)
+                    hookModFn(hikenMod, "Column", function(caster, cf, len, wid, isGiant)
+                        if caster and caster ~= getChar() and typeof(cf) == "CFrame" and type(len) == "number" and type(wid) == "number" then
+                            cancelCasterAnims(caster, { ["88016865476685"] = true, ["108668474428096"] = true, ["130573545447950"] = true })
+                            local travelSec = math.max(len / 220, 0.10)
+                            local act = isGiant and (classifyTelegraphKind("Guardbreak") or "Dodge") or "Block"
+                            scheduleRayLane(caster, cf.Position, cf.LookVector, len, travelSec, (wid * 0.5) + 0.7, isGiant and "Flame:HikenGiant" or "Flame:HikenColumn", act, false)
+                        end
+                    end)
+
+                    hookModFn(findMod(skRoot, "Flame", "Flame Hibashira"), "Mark", function(caster, cf, radius)
+                        if caster and caster ~= getChar() and typeof(cf) == "CFrame" then
+                            cancelCasterAnims(caster, { ["74079901145978"] = true })
+                            scheduleFixedZone(caster, cf.Position, os.clock() + 0.20, math.clamp(tonumber(radius) or 5, 3, 14) + 1.5, "Flame:HibashiraMark", "Block")
+                        end
+                    end)
+
+                    local enjomoMod = findMod(skRoot, "Flame", "Enjomo")
+                    local enjomoSweptAt = setmetatable({}, { __mode = "k" })
+                    local function checkEnjomoRing(caster, centerPos, radius, eta, label)
+                        if not caster or caster == getChar() or typeof(centerPos) ~= "Vector3" then return end
+                        local hrp = getHRP()
+                        if not hrp then return end
+                        local dXZ = Vector3.new(hrp.Position.X - centerPos.X, 0, hrp.Position.Z - centerPos.Z).Magnitude
+                        local dY = math.abs(hrp.Position.Y - centerPos.Y)
+                        if math.abs(dXZ - radius) <= 3.7 and dY <= 10.5 then
+                            enqueueThreat({
+                                attacker = caster, fixedPos = centerPos, hitAt = os.clock() + eta,
+                                actionType = "Block", source = label, priority = 4, hasGroundGeo = true,
+                                range = radius + 4.5, aoe = true, requireFacing = false,
+                            })
+                        end
+                    end
+                    hookModFn(enjomoMod, "Sweep", function(caster, sweepSec, radius)
+                        if caster and caster ~= getChar() then
+                            cancelCasterAnims(caster, { ["127534823530383"] = true })
+                            local aPos = getModelPosition(caster)
+                            if aPos then
+                                local r = math.clamp(tonumber(radius) or 18, 12, 24)
+                                local eta = math.clamp(tonumber(sweepSec) or 0.35, 0.08, 1.0)
+                                enjomoSweptAt[caster] = os.clock()
+                                checkEnjomoRing(caster, aPos, r, eta, "Flame:EnjomoRing")
+                            end
+                        end
+                    end)
+                    hookModFn(enjomoMod, "Rise", function(caster, pos, dur, radius)
+                        if caster and caster ~= getChar() and typeof(pos) == "Vector3" then
+                            cancelCasterAnims(caster, { ["127534823530383"] = true })
+                            if (os.clock() - (enjomoSweptAt[caster] or 0)) > 0.6 then
+                                checkEnjomoRing(caster, pos, math.clamp(tonumber(radius) or 18, 12, 24), 0.04, "Flame:EnjomoRise")
+                            end
+                        end
+                    end)
+
+                    hookModFn(findMod(skRoot, "Flame", "Flame Entei"), "Hurl", function(caster, startPos, endPos, radius, flightSec)
+                        if caster and caster ~= getChar() and typeof(startPos) == "Vector3" and typeof(endPos) == "Vector3" then
+                            cancelCasterAnims(caster, { ["113740938407349"] = true })
+                            local r = math.clamp(tonumber(radius) or 10, 4, 95)
+                            local delta = endPos - startPos
+                            local dist = delta.Magnitude
+                            local dur = (type(flightSec) == "number" and flightSec > 0) and math.clamp(flightSec, 0.06, 2.5) or math.clamp(dist / 80, 0.08, 2.0)
+                            scheduleRayLane(caster, startPos, delta, math.max(dist, 4), dur, math.max(r * 0.35 + 2.0, 4.5), "Flame:EnteiFlight", "Dodge", false)
+                            scheduleFixedZone(caster, endPos, os.clock() + dur, r + 2.5, "Flame:EnteiBurst", "Dodge")
+                        end
+                    end)
+
+                    hookModFn(findMod(skRoot, "Flame", "Flame Higan"), "Final", function(caster, cf, endPos)
+                        if caster and caster ~= getChar() and typeof(cf) == "CFrame" and typeof(endPos) == "Vector3" then
+                            local delta = endPos - cf.Position
+                            local len = math.clamp(delta.Magnitude, 4, 24)
+                            local dur = math.max(len / 320, 0.05)
+                            scheduleRayLane(caster, cf.Position, delta, len, dur, 2.8, "Flame:HiganFinal", "Block", false)
+                        end
+                    end)
+
+                    hookWindupBox(findMod(skRoot, "Flame", "Flame Jujika"), "Windup", 0.35, "Flame:Jujika", 11.0, 8.0, 3.0, false, false, 1, 0)
+
+                    local hotarubiMod = findMod(skRoot, "Flame", "Hotarubi")
+                    local hotarubiStickUntil = setmetatable({}, { __mode = "k" })
+                    local hotarubiStickDedupe = setmetatable({}, { __mode = "k" })
+                    hookModFn(hotarubiMod, "Release", function(caster, token, launchSrv, fromVec, dirVec, charge, seed, targets)
+                        if caster and caster ~= getChar() then
+                            cancelCasterAnims(caster, { ["132440292280976"] = true })
+                            local myC = getChar()
+                            if myC and type(targets) == "table" and table.find(targets, myC) then
+                                local c = math.clamp(tonumber(charge) or 0, 0, 1)
+                                local flight = 0.42 - 0.08 * c
+                                local acqR = 28 + 12 * c
+                                enqueueThreat({
+                                    attacker = caster, hitAt = os.clock() + flight, actionType = "Block",
+                                    source = "Flame:HotarubiSwarm", priority = 4, hasGroundGeo = true,
+                                    range = acqR + 6, aoe = true, requireFacing = false,
+                                    multiHits = 3, multiInterval = 0.12,
+                                })
+                            end
+                        end
+                    end)
+                    hookModFn(hotarubiMod, "Stick", function(caster, token, moteIdx, victim, fuseSec)
+                        local myC = getChar()
+                        if myC and caster and caster ~= myC and victim == myC then
+                            local fuse = (type(fuseSec) == "number" and fuseSec > 0) and fuseSec or 0.5
+                            local now = os.clock()
+                            hotarubiStickUntil[caster] = now + fuse
+                            if (now - (hotarubiStickDedupe[caster] or 0)) >= 0.16 then
+                                hotarubiStickDedupe[caster] = now
+                                enqueueThreat({
+                                    attacker = caster, hitAt = now + fuse, actionType = "Block",
+                                    source = "Flame:HotarubiStick", priority = 4, hasGroundGeo = true,
+                                    range = 80, aoe = true, requireFacing = false,
+                                })
+                            end
+                        end
+                    end)
+                    hookModFn(hotarubiMod, "Snap", function(caster, token)
+                        if caster and caster ~= getChar() then
+                            local now = os.clock()
+                            local stuck = hotarubiStickUntil[caster] and now <= (hotarubiStickUntil[caster] + 0.25)
+                            local hrp = getHRP()
+                            local aPos = getModelPosition(caster)
+                            local dist = (hrp and aPos) and (hrp.Position - aPos).Magnitude or 999
+                            if stuck or dist <= 42 then
+                                hotarubiStickUntil[caster] = nil
+                                enqueueThreat({
+                                    attacker = caster, hitAt = now + 0.08, actionType = "Block",
+                                    source = "Flame:HotarubiSnap", priority = 4, hasGroundGeo = true,
+                                    range = 80, aoe = true, requireFacing = false,
+                                })
+                            end
                         end
                     end)
 
@@ -6187,7 +7038,8 @@ do
             return params
         end
 
-        local function predictProjIntercept(proj, pPos, myPos, now)
+        local function predictProjIntercept(proj, pPos, myPos, now, myVelXZ)
+            myVelXZ = myVelXZ or Vector3.zero
             local remLife = math.max(0.02, proj.expiresAt - now)
             local elapsed = math.max(0, now - proj.startedAt)
 
@@ -6284,8 +7136,11 @@ do
                 local d = toMe.Magnitude
                 local spd = math.max(15, proj.liveSpd or proj.vel)
                 if d <= (spd * remLife + hitR + 4.0) then
-                    local eta = math.max(0, (d - effL) / spd) + delayWait
-                    local flatDir = Vector3.new(toMe.X, 0, toMe.Z)
+                    local relSpd = math.max(10, spd - (d > 0.05 and myVelXZ:Dot(toMe.Unit) or 0))
+                    local eta = math.max(0, (d - effL) / relSpd) + delayWait
+                    local predMyPos = myPos + myVelXZ * math.clamp(eta, 0, 0.30)
+                    local predToMe = predMyPos - pPos
+                    local flatDir = Vector3.new(predToMe.X, 0, predToMe.Z)
                     flatDir = (flatDir.Magnitude > 0.05) and flatDir.Unit or Vector3.new(0, 0, 1)
                     local right = Vector3.new(-flatDir.Z, 0, flatDir.X)
                     return true, eta, right, hitR + 5.0
@@ -6356,17 +7211,21 @@ do
             local dir = proj.dir
             local spd = math.max(10, proj.liveSpd or proj.vel)
             local maxTravel = spd * math.max(0.02, remLife - delayWait)
-            local toMe = myPos - pPos
+            local relSpd = math.max(10, spd - myVelXZ:Dot(dir))
+            local along0 = (myPos - pPos):Dot(dir)
+            local estEta = math.clamp(math.max(0, (along0 - effL) / relSpd) + delayWait, 0, 0.30)
+            local predMyPos = (myVelXZ.Magnitude > 1.5) and (myPos + myVelXZ * estEta) or myPos
+            local toMe = predMyPos - pPos
             local along = toMe:Dot(dir)
 
             if not proj.onlyExplosion and along >= -2.5 and along <= (maxTravel + effL + 2.0) then
                 local closest = pPos + dir * math.max(0, along)
-                local diff = myPos - closest
+                local diff = predMyPos - closest
                 local perpXZ = Vector3.new(diff.X, 0, diff.Z).Magnitude
                 local perpY = math.abs(diff.Y)
                 if perpXZ <= (effW + latPad) and perpY <= (effH + 2.6) then
                     -- CRITICAL: Subtract effL (depth along flight axis), NOT effW (width)! Fixes Sea Quake 400ms early fire!
-                    local eta = math.max(0, (along - effL) / spd) + delayWait
+                    local eta = math.max(0, (along - effL) / relSpd) + delayWait
                     local flatDir = Vector3.new(dir.X, 0, dir.Z)
                     if flatDir.Magnitude < 0.05 then flatDir = Vector3.new(0, 0, 1) else flatDir = flatDir.Unit end
                     local right = Vector3.new(-flatDir.Z, 0, flatDir.X)
@@ -6674,7 +7533,7 @@ do
                 local now = os.clock()
                 local hrp = getHRP()
                 local pingSec = S.parry.pingComp and getPingSec() or 0
-                local leadSec = math.clamp(((S.parry.leadMs or 65) / 1000) + (pingSec * 0.52), 0.035, 0.34)
+                local leadSec = math.clamp(((S.parry.leadMs or 38) / 1000) + (pingSec * 0.45), 0.030, 0.28)
 
                 for key, proj in pairs(PE.activeProjectiles) do
                     local dead = (now > proj.expiresAt)
@@ -6709,7 +7568,10 @@ do
                     elseif hrp and S.parry.autoParry and S.parry.parryProjectiles and not proj.parried then
                         local moveElapsed = math.max(0, (now - proj.startedAt) - (proj.delayStep or 0))
                         pPos = pPos or (proj.origin + proj.dir * (proj.vel * moveElapsed))
-                        local inPath, eta, evadeDir, exitDist = predictProjIntercept(proj, pPos, hrp.Position, now)
+                        local rawMyVel = hrp.AssemblyLinearVelocity
+                        local myVelXZ = Vector3.new(rawMyVel.X, 0, rawMyVel.Z)
+                        if myVelXZ.Magnitude > 120 then myVelXZ = Vector3.zero end
+                        local inPath, eta, evadeDir, exitDist = predictProjIntercept(proj, pPos, hrp.Position, now, myVelXZ)
                         if inPath and eta then
                             if S.parry.pauseM1ForParry and eta <= 0.36 then
                                 S.parry.parryingUntil = math.max(S.parry.parryingUntil or 0, now + eta + 0.14)
@@ -6726,6 +7588,7 @@ do
                                     holdSec = holdT,
                                     facePos = pPos, evadeDir = evadeDir, exitDist = exitDist, hb = "Proj",
                                     multiHit = (ms ~= nil) or isVolley,
+                                    impactAt = now + eta,
                                 })
                                 if fired then
                                     proj.parried = true
@@ -7107,7 +7970,7 @@ do
                                         if lane.hitAtServer >= (srvNow - 0.16) then
                                             local inL, evDir, exDist = evalGroundLane(lane, hrp.Position)
                                             local center = lane.originPos + lane.fwd * (lane.range * 0.5 + lane.offset)
-                                            drawBoxZone(center, lane.fwd, lane.range + 5.2, lane.width + 5.2, col, inL)
+                                            drawBoxZone(center, lane.fwd, lane.range + 3.6, lane.width + 3.2, col, inL)
                                             allocLabel(center + Vector3.new(0, 3.0, 0), string.format("Path[%s] %.2fs | %s", kind, math.max(0, lane.hitAtServer - srvNow), inL and "IN" or "OUT"), col)
                                             if inL and actType == "Dodge" then drawEvadeArrow(hrp, evDir, exDist) end
                                             pathDrawn = true
@@ -7141,48 +8004,32 @@ do
                             local aState = model:GetAttribute("ServerState")
                             local stateAttacking = (aState == "Attacking" or aState == "CriticalAttacking" or aState == "Skill")
 
-                            if gtFresh then
-                                local kind = tostring(model:GetAttribute("TelegraphKind") or "Parryable")
+                            local gtViz = snapshotGroundTelegraph(model, 16)
+                            if gtViz then
+                                local kind = tostring(gtViz.kind or "Parryable")
                                 local actType = classifyTelegraphKind(kind)
                                 local col = getKindColor(kind, actType)
-                                local inBox, evadeDir, _, _, exitDist = evalAttackHitbox(model, nil, true, false)
+                                local inBox, evadeDir, _, _, exitDist = evalAttackHitbox(model, nil, gtViz.lowShape == "circle", gtViz.lowShape ~= "circle", nil, nil, nil, nil, gtViz)
 
-                                local originAttr = model:GetAttribute("GroundTelegraphOrigin")
-                                local originPos = (typeof(originAttr) == "CFrame") and originAttr.Position or aPos
-                                local baseLook = (typeof(originAttr) == "CFrame") and originAttr.LookVector
-                                    or (aHrp and aHrp.CFrame.LookVector or Vector3.new(0, 0, -1))
-                                local fwd = Vector3.new(baseLook.X, 0, baseLook.Z)
-                                if fwd.Magnitude < 0.01 then fwd = Vector3.new(0, 0, -1) else fwd = fwd.Unit end
-                                local bearing = tonumber(model:GetAttribute("GroundTelegraphBearing")) or 0
-                                local lowShape = string.lower(shape)
-                                if (lowShape == "cone" or typeof(originAttr) ~= "CFrame") and math.abs(bearing) > 0.01 then
-                                    fwd = (CFrame.fromAxisAngle(Vector3.yAxis, -math.rad(bearing)):VectorToWorldSpace(fwd))
-                                    fwd = Vector3.new(fwd.X, 0, fwd.Z).Unit
-                                end
-                                local offsetAttr = model:GetAttribute("GroundTelegraphOffset")
-                                local scalarOff = 0
-                                if type(offsetAttr) == "number" then
-                                    scalarOff = offsetAttr
-                                elseif typeof(offsetAttr) == "Vector3" and offsetAttr.Magnitude > 0.01 then
-                                    originPos = CFrame.lookAt(originPos, originPos + fwd):PointToWorldSpace(offsetAttr)
-                                end
-
-                                local anchor = string.lower(tostring(model:GetAttribute("GroundTelegraphOriginAnchor") or "forward"))
-                                local gtRange = tonumber(model:GetAttribute("GroundTelegraphRange")) or 16
-                                local gtWidth = tonumber(model:GetAttribute("GroundTelegraphWidth")) or 10
-                                local gtArc = tonumber(model:GetAttribute("GroundTelegraphArcDegrees")) or 90
-                                local pad = 2.6
+                                local lowShape = gtViz.lowShape
+                                local originPos = gtViz.originPos
+                                local fwd = gtViz.fwd
+                                local scalarOff = gtViz.scalarOff
+                                local anchor = gtViz.anchor
+                                local gtRange = gtViz.range
+                                local gtWidth = gtViz.width
+                                local gtArc = gtViz.arcDeg
 
                                 if lowShape == "box" or lowShape == "rectangle" or lowShape == "line" then
                                     local boxCenter = (anchor ~= "mob" and anchor ~= "center") and (originPos + fwd * (gtRange * 0.5 + scalarOff)) or originPos
-                                    drawBoxZone(boxCenter, fwd, gtRange + pad * 2, gtWidth + pad * 2, col, inBox)
+                                    drawBoxZone(boxCenter, fwd, gtRange + 3.6, gtWidth + 3.2, col, inBox)
                                 elseif lowShape == "cone" or lowShape == "wedge" or lowShape == "arc" then
-                                    drawConeZone(originPos + fwd * scalarOff, fwd, gtRange + pad, gtArc, col, inBox)
+                                    drawConeZone(originPos + fwd * scalarOff, fwd, gtRange + 1.8, gtArc, col, inBox)
                                 else
-                                    drawCircleZone(originPos + fwd * scalarOff, gtRange + pad, col, inBox)
+                                    drawCircleZone(originPos + fwd * scalarOff, gtRange + 1.8, col, inBox)
                                 end
-                                local remStr = (type(activeUntil) == "number") and string.format("%.2fs", math.max(0, activeUntil - srvNow)) or "-"
-                                allocLabel(originPos + Vector3.new(0, 3.2, 0), string.format("%s [%s] %s | %s", shape, kind, remStr, inBox and "IN" or "OUT"), col)
+                                local remStr = (type(gtViz.activeUntil) == "number") and string.format("%.2fs", math.max(0, gtViz.activeUntil - srvNow)) or "-"
+                                allocLabel(originPos + Vector3.new(0, 3.2, 0), string.format("%s [%s] %s | %s", gtViz.shape, kind, remStr, inBox and "IN" or "OUT"), col)
                                 if inBox and actType == "Dodge" then drawEvadeArrow(hrp, evadeDir, exitDist) end
                                 drawnCount = drawnCount + 1
 
@@ -7204,14 +8051,15 @@ do
                                 local aLook = aHrp and aHrp.CFrame.LookVector or Vector3.new(0, 0, -1)
                                 local fwd = Vector3.new(aLook.X, 0, aLook.Z)
                                 if fwd.Magnitude < 0.01 then fwd = Vector3.new(0, 0, -1) else fwd = fwd.Unit end
-                                local lungeAdd = (S.parry.predictVelocity and predRem > 0.01 and isDash) and lunge or 0
+                                local lungeAdd = (S.parry.predictVelocity and predRem > 0.01 and isDash and rng < 16) and lunge or 0
 
                                 if isAoe then
-                                    drawCircleZone(aPos, rng * math.max(1, scale * 0.85) + 1.8 + (lungeAdd * 0.5), col, inBox)
+                                    drawCircleZone(aPos, rng * math.max(1, scale * 0.85) + 1.6 + (lungeAdd * 0.5), col, inBox)
                                 else
                                     local reach = rng * math.max(1, scale * 0.88) + lungeAdd
                                     local backOverlap = 1.8 * scale
-                                    local boxW = wid * math.max(1, scale * 0.88) + 2.8
+                                    local sidePad = (wid <= 5.0) and 1.0 or (isDash and 1.2 or 1.6)
+                                    local boxW = wid * math.max(1, scale * 0.88) + sidePad
                                     drawBoxZone(aPos + fwd * ((reach - backOverlap) * 0.5), fwd, reach + backOverlap, boxW, col, inBox)
                                 end
                                 local remStr = remVal and string.format("%.2fs", math.max(0, remVal)) or "live"
@@ -7233,7 +8081,10 @@ do
                         end
                         local moveElapsed = math.max(0, (now - proj.startedAt) - (proj.delayStep or 0))
                         pPos = pPos or (proj.origin + proj.dir * (proj.vel * moveElapsed))
-                        local inPath, eta, evadeDir, exitDist = predictProjIntercept(proj, pPos, hrp.Position, now)
+                        local rawMyVel = hrp.AssemblyLinearVelocity
+                        local myVelXZ = Vector3.new(rawMyVel.X, 0, rawMyVel.Z)
+                        if myVelXZ.Magnitude > 120 then myVelXZ = Vector3.zero end
+                        local inPath, eta, evadeDir, exitDist = predictProjIntercept(proj, pPos, hrp.Position, now, myVelXZ)
                         local isHeavy = proj.heavy and S.parry.dodgeHeavyProj
                         local pCol = inPath and (isHeavy and Color3.fromRGB(255, 55, 80) or Color3.fromRGB(0, 255, 220)) or Color3.fromRGB(140, 180, 255)
                         local d = math.max(2, proj.radius * 2)
@@ -18800,7 +19651,7 @@ local function buildUI()
     })
     parryRight:AddSlider("FBParryLead", {
         Text = "Parry Lead Time",
-        Default = 65,
+        Default = 38,
         Min = 10,
         Max = 180,
         Rounding = 0,
@@ -18888,7 +19739,7 @@ local function buildUI()
             end
         end,
     }):AddKeyPicker("FBLockOnKey", {
-        Default = "T",
+        Default = "F4",
         Mode = "Toggle",
         SyncToggleState = true,
         Text = "Lock-On",
